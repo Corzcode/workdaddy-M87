@@ -1,0 +1,763 @@
+'use strict';
+
+// Local, cross-account session search. The index is a private SQLite database
+// (never the official session DB); transcript text is read locally only.
+// All failures degrade to empty results so the daemon can keep serving.
+
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+
+const SCHEMA_VERSION = '1';
+const BODY_MAX_CHARS = 1000000;
+const TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024;
+const INDEX_BATCH_SIZE = 8;
+const DB_SOFT_MAX_BYTES = 512 * 1024 * 1024;
+const DEBOUNCE_MS = 500;
+const DEFAULT_LIMIT = 20;
+const MAX_LIMIT = 50;
+const MIN_FTS_QUERY_CHARS = 3;
+
+const TEXT_KEYS = new Set(['text', 'content', 'markdown']);
+// Tool payloads and attachment binaries can be very large and are not
+// conversation text; skip those subtrees entirely.
+const SKIP_KEYS = new Set([
+  'tool', 'tools', 'tool_use', 'toolUse', 'tool_result', 'toolResult',
+  'tool_results', 'toolResults', 'toolUseResult', 'toolCalls', 'tool_calls',
+  'toolCall', 'tool_call', 'function', 'input', 'arguments',
+  'attachments', 'attachment', 'images', 'image', 'base64', 'blob', 'binary',
+  'bytes', 'fileData', 'file_data', 'result', 'results',
+]);
+
+function loadNodeSqlite() {
+  try {
+    return require('node:sqlite');
+  } catch (_) {
+    return null;
+  }
+}
+
+function sanitizeErrorMessage(error) {
+  const text = String(error && error.message ? error.message : error || 'unknown error');
+  return text.replace(/(?:[A-Za-z]:)?[\\/][^\s'",;)]+/g, '<path>').slice(0, 240);
+}
+
+// SQLite text bindings must not contain NUL characters.
+function cleanText(value) {
+  return value == null ? null : String(value).replace(/\0/g, '');
+}
+
+function normalizeTimestamp(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) return null;
+  // Official timestamps are milliseconds; tolerate second-precision values.
+  return number < 1e12 ? Math.round(number * 1000) : Math.round(number);
+}
+
+function validSessionId(id) {
+  return typeof id === 'string' && !!id && !/[/\\\x00]/.test(id) && id !== '.' && id !== '..';
+}
+
+function ftsPhrase(query) {
+  // A quoted phrase avoids FTS5 operator injection from user input.
+  return '"' + query.replace(/"/g, '""') + '"';
+}
+
+function likePattern(query) {
+  return '%' + query.replace(/[\\%_]/g, (ch) => '\\' + ch) + '%';
+}
+
+function composeTitleSnippet(row) {
+  const title = row.customTitle || row.title || '';
+  const cwd = row.cwd || '';
+  if (title && cwd) return title + ' — ' + cwd;
+  return title || cwd;
+}
+
+// Extract only conversational strings from a transcript record. Tool arguments,
+// tool results and binary payloads are skipped by key.
+function extractRecordText(record, out, state, depth) {
+  if (state.total >= BODY_MAX_CHARS || depth > 20) return;
+  if (!record || typeof record !== 'object') return;
+  if (Array.isArray(record)) {
+    for (const item of record) {
+      if (state.total >= BODY_MAX_CHARS) return;
+      extractRecordText(item, out, state, depth + 1);
+    }
+    return;
+  }
+  for (const key of Object.keys(record)) {
+    if (state.total >= BODY_MAX_CHARS) return;
+    if (SKIP_KEYS.has(key)) continue;
+    const value = record[key];
+    if (TEXT_KEYS.has(key)) collectText(value, out, state, depth + 1);
+    else extractRecordText(value, out, state, depth + 1);
+  }
+}
+
+function collectText(value, out, state, depth) {
+  if (state.total >= BODY_MAX_CHARS || depth > 20) return;
+  if (typeof value === 'string') {
+    if (!value) return;
+    const remaining = BODY_MAX_CHARS - state.total;
+    if (remaining <= 0) return;
+    const text = value.length > remaining ? value.slice(0, remaining) : value;
+    out.push(text);
+    state.total += text.length + 1;
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (state.total >= BODY_MAX_CHARS) return;
+      collectText(item, out, state, depth + 1);
+    }
+    return;
+  }
+  if (!value || typeof value !== 'object') return;
+  for (const key of Object.keys(value)) {
+    if (state.total >= BODY_MAX_CHARS) break;
+    if (SKIP_KEYS.has(key)) continue;
+    if (TEXT_KEYS.has(key)) collectText(value[key], out, state, depth + 1);
+  }
+}
+
+async function readTranscriptBody(file) {
+  const state = { total: 0 };
+  const chunks = [];
+  const stream = fs.createReadStream(file, { encoding: 'utf8' });
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  try {
+    for await (const line of rl) {
+      if (state.total >= BODY_MAX_CHARS) break;
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let record;
+      try { record = JSON.parse(trimmed); }
+      catch (_) { continue; } // Partially written or corrupt line: skip it.
+      extractRecordText(record, chunks, state, 0);
+    }
+  } finally {
+    try { rl.close(); } catch (_) {}
+    try { stream.destroy(); } catch (_) {}
+  }
+  return chunks.join('\n');
+}
+
+function createSessionSearch(options = {}) {
+  const dbPath = options.dbPath ? String(options.dbPath) : '';
+  const dataRoot = options.dataRoot ? path.resolve(String(options.dataRoot)) : '';
+  const listSessions = typeof options.listSessions === 'function' ? options.listSessions : null;
+  const log = typeof options.log === 'function' ? options.log : () => {};
+  const dbMaxBytes = Number.isFinite(Number(options.dbMaxBytes)) && Number(options.dbMaxBytes) > 0
+    ? Number(options.dbMaxBytes) : DB_SOFT_MAX_BYTES;
+  const sqliteModule = Object.prototype.hasOwnProperty.call(options, 'nodeSqlite')
+    ? options.nodeSqlite
+    : loadNodeSqlite();
+
+  let db = null;
+  let initialized = false;
+  let ftsEnabled = false;
+  let state = 'idle';
+  let ftsBroken = false;
+  let closed = false;
+  let started = false;
+  let startPromise = null;
+  let totalSessions = 0;
+  let updatedAt = null;
+  let bodyLimitedLogged = false;
+  const sessionCache = new Map();
+  const pendingTimers = new Map();
+  // 删除墓碑：删除期间可能已有一次增量索引在读取文件，读完后不能把已删除
+  // 的会话重新写回索引。force=true 供测试/显式重建绕过。
+  const removedIds = new Set();
+
+  function safeLog(message) {
+    try { log('[session-search] ' + message); } catch (_) {}
+  }
+
+  function fail(message, error) {
+    safeLog(message + ': ' + sanitizeErrorMessage(error));
+  }
+
+  function databaseBytes() {
+    if (!dbPath || dbPath === ':memory:') return 0;
+    try { return fs.statSync(dbPath).size; } catch (_) { return 0; }
+  }
+
+  function schemaSql() {
+    return [
+      'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)',
+      'CREATE TABLE IF NOT EXISTS docs (' +
+        'id INTEGER PRIMARY KEY AUTOINCREMENT, ' +
+        'session_id TEXT UNIQUE, uid TEXT, title TEXT, custom_title TEXT, cwd TEXT, ' +
+        'updated_at INTEGER, indexed_at INTEGER, source_mtime INTEGER, source_size INTEGER, doc_chars INTEGER)',
+      'CREATE INDEX IF NOT EXISTS docs_uid ON docs(uid)',
+      'CREATE INDEX IF NOT EXISTS docs_updated_at ON docs(updated_at)',
+      "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '" + SCHEMA_VERSION + "')",
+    ].join(';\n') + ';';
+  }
+
+  function enableFts() {
+    try {
+      db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(title, body, tokenize='trigram')");
+      ftsEnabled = true;
+      ftsBroken = false;
+    } catch (error) {
+      ftsEnabled = false;
+      fail('FTS5 不可用，回退 LIKE', error);
+    }
+  }
+
+  function openDatabase() {
+    if (!dbPath) throw new Error('缺少索引数据库路径');
+    if (dbPath !== ':memory:') fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const database = new sqliteModule.DatabaseSync(dbPath);
+    database.exec(schemaSql());
+    // The index stores local conversation text; keep it owner-only on POSIX.
+    try { fs.chmodSync(dbPath, 0o600); } catch (_) {}
+    return database;
+  }
+
+  function removeSidecarFiles() {
+    for (const suffix of ['-wal', '-shm']) {
+      try { fs.rmSync(dbPath + suffix, { force: true }); } catch (_) {}
+    }
+  }
+
+  function rebuildDatabase() {
+    const backup = dbPath + '.corrupt-' + Date.now();
+    let renamed = false;
+    try { fs.renameSync(dbPath, backup); renamed = true; }
+    catch (_) { try { fs.rmSync(dbPath, { force: true }); } catch (_) {} }
+    removeSidecarFiles();
+    const database = new sqliteModule.DatabaseSync(dbPath);
+    database.exec(schemaSql());
+    try { fs.chmodSync(dbPath, 0o600); } catch (_) {}
+    if (renamed) safeLog('索引库损坏，已重建');
+    return database;
+  }
+
+  async function initialize() {
+    if (closed) return status();
+    if (initialized) return status();
+    if (!sqliteModule || typeof sqliteModule.DatabaseSync !== 'function') {
+      state = 'degraded';
+      initialized = true;
+      safeLog('node:sqlite 不可用，跨账号检索已降级');
+      return status();
+    }
+    try {
+      db = openDatabase();
+      ftsEnabled = false;
+      enableFts();
+      initialized = true;
+      // start() marks the instance as building before it awaits initialization;
+      // do not let the successful open hide an in-progress background scan.
+      if (state !== 'building') state = 'ready';
+      try {
+        const row = db.prepare("SELECT value FROM meta WHERE key = 'updated_at'").get();
+        updatedAt = row && row.value ? Number(row.value) || null : null;
+      } catch (_) { updatedAt = null; }
+    } catch (error) {
+      fail('索引库初始化失败，尝试重建', error);
+      try {
+        if (db) { try { db.close(); } catch (_) {} }
+        db = null;
+        db = rebuildDatabase();
+        ftsEnabled = false;
+        enableFts();
+        initialized = true;
+        if (state !== 'building') state = 'ready';
+      } catch (rebuildError) {
+        fail('索引库重建失败，已降级', rebuildError);
+        if (db) { try { db.close(); } catch (_) {} }
+        db = null;
+        initialized = true;
+        state = 'degraded';
+      }
+    }
+    return status();
+  }
+
+  function docCount() {
+    if (!db) return 0;
+    try {
+      const row = db.prepare('SELECT COUNT(*) AS n FROM docs').get();
+      return Number(row && row.n) || 0;
+    } catch (error) {
+      fail('统计索引数量失败', error);
+      return 0;
+    }
+  }
+
+  function status() {
+    return {
+      state,
+      started: !!started,
+      indexed: docCount(),
+      total: Math.max(totalSessions, 0),
+      ftsEnabled: !!ftsEnabled,
+      updatedAt,
+    };
+  }
+
+  async function loadSessions() {
+    if (!listSessions) return [];
+    try {
+      const value = await Promise.resolve(listSessions());
+      return Array.isArray(value) ? value : [];
+    } catch (error) {
+      fail('读取会话列表失败', error);
+      return [];
+    }
+  }
+
+  function cacheSessions(sessions) {
+    sessionCache.clear();
+    for (const session of sessions) {
+      if (!session || typeof session !== 'object') continue;
+      if (!validSessionId(session.id)) continue;
+      sessionCache.set(session.id, session);
+    }
+  }
+
+  function normalizeSession(session) {
+    return {
+      id: session.id,
+      uid: session.user_id == null ? null : String(session.user_id),
+      title: session.title == null ? null : String(session.title),
+      customTitle: session.custom_title == null ? null : String(session.custom_title),
+      cwd: session.cwd == null ? null : String(session.cwd),
+      updatedAt: normalizeTimestamp(session.updated_at != null ? session.updated_at : session.last_activity_at),
+    };
+  }
+
+  async function projectDirectories() {
+    if (!dataRoot) return [];
+    let entries;
+    try { entries = await fs.promises.readdir(path.join(dataRoot, 'projects'), { withFileTypes: true }); }
+    catch (error) {
+      if (error && error.code !== 'ENOENT') fail('读取项目目录失败', error);
+      return [];
+    }
+    const dirs = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      dirs.push(path.join(dataRoot, 'projects', entry.name));
+    }
+    return dirs;
+  }
+
+  async function locateTranscript(sessionId, projectDirs) {
+    if (!validSessionId(sessionId)) return null;
+    const dirs = projectDirs || await projectDirectories();
+    for (const dir of dirs) {
+      const file = path.join(dir, sessionId + '.jsonl');
+      try {
+        const info = await fs.promises.lstat(file);
+        if (!info.isFile() || info.isSymbolicLink()) continue;
+        return { file, stat: info };
+      } catch (_) { /* not in this project directory */ }
+    }
+    return null;
+  }
+
+  function existingSource(sessionId) {
+    if (!db) return null;
+    try {
+      return db.prepare(
+        'SELECT source_mtime, source_size, uid, title, custom_title, cwd FROM docs WHERE session_id = ?'
+      ).get(sessionId) || null;
+    } catch (error) {
+      fail('读取索引状态失败', error);
+      return null;
+    }
+  }
+
+  function writeDoc(doc) {
+    if (!db) return false;
+    const now = Date.now();
+    const title = cleanText(doc.title);
+    const customTitle = cleanText(doc.customTitle);
+    const cwd = cleanText(doc.cwd);
+    const uid = cleanText(doc.uid);
+    const body = cleanText(doc.body) || '';
+    const ftsTitle = [title, customTitle, cwd].filter(Boolean).join('\n');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = db.prepare('SELECT id FROM docs WHERE session_id = ?').get(doc.id);
+      let docId;
+      if (existing) {
+        docId = Number(existing.id);
+        db.prepare(
+          'UPDATE docs SET uid = ?, title = ?, custom_title = ?, cwd = ?, updated_at = ?, ' +
+          'indexed_at = ?, source_mtime = ?, source_size = ?, doc_chars = ? WHERE id = ?'
+        ).run(uid, title, customTitle, cwd, doc.updatedAt, now,
+          doc.sourceMtime, doc.sourceSize, body.length, docId);
+      } else {
+        const result = db.prepare(
+          'INSERT INTO docs(session_id, uid, title, custom_title, cwd, updated_at, indexed_at, source_mtime, source_size, doc_chars) ' +
+          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        ).run(doc.id, uid, title, customTitle, cwd, doc.updatedAt, now,
+          doc.sourceMtime, doc.sourceSize, body.length);
+        docId = Number(result.lastInsertRowid);
+      }
+      if (ftsEnabled) {
+        try {
+          db.prepare('DELETE FROM docs_fts WHERE rowid = ?').run(docId);
+          db.prepare('INSERT INTO docs_fts(rowid, title, body) VALUES (?, ?, ?)')
+            .run(docId, ftsTitle, body);
+        } catch (error) {
+          // A damaged FTS table must not block metadata updates. Disable FTS
+          // for this process and let searches fall back to LIKE.
+          ftsEnabled = false;
+          ftsBroken = true;
+          fail('FTS 写入失败，回退 LIKE', error);
+          try { db.prepare('DELETE FROM docs_fts WHERE rowid = ?').run(docId); } catch (_) {}
+        }
+      }
+      db.exec('COMMIT');
+      return true;
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch (_) {}
+      fail('写入索引失败', error);
+      return false;
+    }
+  }
+
+  async function indexSessionNow(sessionId, indexOptions = {}) {
+    await initialize();
+    if (!db || closed) return { indexed: false, reason: 'unavailable' };
+    if (!validSessionId(sessionId)) return { indexed: false, reason: 'invalid-id' };
+    // force 表示显式重建，可覆盖删除墓碑；普通增量索引仍必须尊重删除。
+    if (indexOptions.force) removedIds.delete(sessionId);
+    if (!indexOptions.force && removedIds.has(sessionId)) return { indexed: false, reason: 'removed' };
+
+    let session = sessionCache.get(sessionId) || null;
+    // 标题、账号归属、工作区都可能在没有改动消息文件的情况下变化。
+    // 增量索引必须重新读取会话元数据，否则会一直使用首次缓存里的旧标题/旧账号。
+    if (!session || indexOptions.refreshMetadata !== false) {
+      const sessions = await loadSessions();
+      cacheSessions(sessions);
+      totalSessions = sessions.length;
+      session = sessionCache.get(sessionId) || null;
+    }
+    if (!session) return { indexed: false, reason: 'missing-session' };
+
+    const meta = normalizeSession(session);
+    const projectDirs = indexOptions.projectDirs || await projectDirectories();
+    const transcript = await locateTranscript(sessionId, projectDirs);
+
+    const sourceMtime = transcript ? Math.round(transcript.stat.mtimeMs) : null;
+    const sourceSize = transcript ? transcript.stat.size : null;
+
+    if (!indexOptions.force) {
+      const known = existingSource(sessionId);
+      // Rename/migrate changes session metadata without touching the transcript.
+      const metadataSame = !!known &&
+        String(known.uid == null ? '' : known.uid) === String(meta.uid == null ? '' : meta.uid) &&
+        String(known.title == null ? '' : known.title) === String(meta.title == null ? '' : meta.title) &&
+        String(known.custom_title == null ? '' : known.custom_title) === String(meta.customTitle == null ? '' : meta.customTitle) &&
+        String(known.cwd == null ? '' : known.cwd) === String(meta.cwd == null ? '' : meta.cwd);
+      if (known && metadataSame && known.source_mtime != null && sourceMtime != null &&
+          Number(known.source_mtime) === sourceMtime && Number(known.source_size) === sourceSize) {
+        return { indexed: false, reason: 'unchanged' };
+      }
+      if (known && metadataSame && sourceMtime == null && known.source_mtime == null) {
+        return { indexed: false, reason: 'unchanged' };
+      }
+    }
+
+    let body = '';
+    const dbBytes = databaseBytes();
+    const bodyAllowed = !!transcript && transcript.stat.size <= TRANSCRIPT_MAX_BYTES && dbBytes <= dbMaxBytes;
+    if (transcript && !bodyAllowed && dbBytes > dbMaxBytes && !bodyLimitedLogged) {
+      bodyLimitedLogged = true;
+      safeLog('索引库达到软上限，后续只索引标题/工作区');
+    }
+    if (bodyAllowed) {
+      try { body = await readTranscriptBody(transcript.file); }
+      catch (error) { fail('读取会话消息失败', error); body = ''; }
+    }
+
+    const ok = writeDoc({
+      id: sessionId,
+      uid: meta.uid,
+      title: meta.title,
+      customTitle: meta.customTitle,
+      cwd: meta.cwd,
+      updatedAt: meta.updatedAt,
+      sourceMtime,
+      sourceSize,
+      body: body || '',
+    });
+    return ok ? { indexed: true, reason: 'indexed' } : { indexed: false, reason: 'write-failed' };
+  }
+
+  async function start() {
+    if (closed) return status();
+    // One full scan per process. A scheduled incremental index may have opened
+    // the database already, so "initialized" alone cannot prove a full scan ran.
+    if (started) return startPromise || status();
+    started = true;
+    // Publish "building" synchronously so an immediate search request reports
+    // index construction instead of an empty, seemingly complete index.
+    if (state !== 'degraded') state = 'building';
+    await initialize();
+    if (!db) return status();
+
+    startPromise = (async () => {
+      const startedAt = Date.now();
+      let failures = 0;
+      const sessions = await loadSessions();
+      cacheSessions(sessions);
+      totalSessions = sessions.length;
+      const ids = [...sessionCache.keys()];
+      safeLog('开始后台索引: 会话=' + ids.length);
+      const projectDirs = await projectDirectories();
+      try {
+        for (let i = 0; i < ids.length; i += INDEX_BATCH_SIZE) {
+          if (closed || !db) break;
+          const batch = ids.slice(i, i + INDEX_BATCH_SIZE);
+          for (const id of batch) {
+            if (closed || !db) break;
+            try { await indexSessionNow(id, { projectDirs, refreshMetadata: false }); }
+            catch (error) { failures += 1; fail('索引会话失败', error); }
+          }
+          // Yield to the event loop between batches so live requests stay responsive.
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        if (db) {
+          updatedAt = Date.now();
+          try {
+            db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('updated_at', ?)").run(String(updatedAt));
+          } catch (_) { /* meta persistence is best-effort */ }
+        }
+        safeLog('全量索引完成: 文档=' + docCount() + ' 失败=' + failures + ' 耗时=' + (Date.now() - startedAt) + 'ms');
+      } finally {
+        if (!closed && db) state = 'ready';
+        startPromise = null;
+      }
+      return status();
+    })();
+    return startPromise;
+  }
+
+  function scheduleSession(sessionId) {
+    if (!validSessionId(sessionId) || closed) return false;
+    const previous = pendingTimers.get(sessionId);
+    if (previous) clearTimeout(previous);
+    const timer = setTimeout(() => {
+      pendingTimers.delete(sessionId);
+      indexSessionNow(sessionId).catch((error) => fail('延迟索引失败', error));
+    }, DEBOUNCE_MS);
+    if (typeof timer.unref === 'function') timer.unref();
+    pendingTimers.set(sessionId, timer);
+    return true;
+  }
+
+  function removeSession(sessionId) {
+    const pending = pendingTimers.get(sessionId);
+    if (pending) { clearTimeout(pending); pendingTimers.delete(sessionId); }
+    removedIds.add(sessionId);
+    if (!db) return false;
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const row = db.prepare('SELECT id FROM docs WHERE session_id = ?').get(sessionId);
+        if (row && ftsEnabled) db.prepare('DELETE FROM docs_fts WHERE rowid = ?').run(Number(row.id));
+        db.prepare('DELETE FROM docs WHERE session_id = ?').run(sessionId);
+        db.exec('COMMIT');
+      } catch (error) {
+        try { db.exec('ROLLBACK'); } catch (_) {}
+        throw error;
+      }
+      return true;
+    } catch (error) {
+      fail('删除索引失败', error);
+      return false;
+    }
+  }
+
+  // 共享会话池切换账号后，会话物理 id 不变但归属账号已迁移。直接更新索引中
+  // 的 uid，并清掉旧元数据缓存，避免后续增量索引把旧账号写回去。
+  function adoptOwner(sessionIds, uid) {
+    if (!db) return 0;
+    const ids = (Array.isArray(sessionIds) ? sessionIds : [sessionIds])
+      .map((id) => String(id == null ? '' : id).trim())
+      .filter(validSessionId);
+    if (!ids.length) return 0;
+    const owner = cleanText(uid);
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const update = db.prepare('UPDATE docs SET uid = ? WHERE session_id = ?');
+        let changed = 0;
+        for (const id of ids) {
+          changed += Number(update.run(owner, id).changes) || 0;
+          sessionCache.delete(id);
+        }
+        db.exec('COMMIT');
+        return changed;
+      } catch (error) {
+        try { db.exec('ROLLBACK'); } catch (_) {}
+        throw error;
+      }
+    } catch (error) {
+      fail('更新索引归属失败', error);
+      return 0;
+    }
+  }
+
+  function buildFilters(account, workspace, from, to) {
+    const where = [];
+    const params = [];
+    if (account) { where.push('d.uid = ?'); params.push(String(account)); }
+    if (workspace) { where.push('d.cwd = ?'); params.push(String(workspace)); }
+    if (from != null) { where.push('d.updated_at >= ?'); params.push(from); }
+    if (to != null) { where.push('d.updated_at <= ?'); params.push(to); }
+    return { where, params };
+  }
+
+  function mapRow(row) {
+    const snippet = (row.snippet && String(row.snippet).trim()) || composeTitleSnippet({
+      title: row.title, customTitle: row.customTitle, cwd: row.cwd,
+    });
+    return {
+      sessionId: row.sessionId,
+      uid: row.uid,
+      title: row.title,
+      customTitle: row.customTitle,
+      cwd: row.cwd,
+      updatedAt: row.updatedAt == null ? null : Number(row.updatedAt),
+      snippet,
+    };
+  }
+
+  function searchFts(query, filters, limit, offset) {
+    const sqlFilter = filters.where.length ? ' AND ' + filters.where.join(' AND ') : '';
+    const rows = db.prepare(
+      'SELECT d.session_id AS sessionId, d.uid AS uid, d.title AS title, d.custom_title AS customTitle, ' +
+      'd.cwd AS cwd, d.updated_at AS updatedAt, ' +
+      "snippet(docs_fts, 1, '', '', '…', 24) AS snippet " +
+      'FROM docs_fts JOIN docs d ON d.id = docs_fts.rowid ' +
+      'WHERE docs_fts MATCH ?' + sqlFilter + ' ' +
+      'ORDER BY bm25(docs_fts) ASC LIMIT ? OFFSET ?'
+    ).all(ftsPhrase(query), ...filters.params, limit, offset);
+    const countRow = db.prepare(
+      'SELECT COUNT(*) AS n FROM docs_fts JOIN docs d ON d.id = docs_fts.rowid ' +
+      'WHERE docs_fts MATCH ?' + sqlFilter
+    ).get(ftsPhrase(query), ...filters.params);
+    return { rows, total: Number(countRow && countRow.n) || 0 };
+  }
+
+  function searchLike(query, filters, limit, offset) {
+    const pattern = likePattern(query);
+    const likeSql = "(d.title LIKE ? ESCAPE '\\' OR d.custom_title LIKE ? ESCAPE '\\' OR d.cwd LIKE ? ESCAPE '\\')";
+    const sqlFilter = filters.where.length ? ' AND ' + filters.where.join(' AND ') : '';
+    const likeParams = [pattern, pattern, pattern];
+    const rows = db.prepare(
+      'SELECT d.session_id AS sessionId, d.uid AS uid, d.title AS title, d.custom_title AS customTitle, ' +
+      'd.cwd AS cwd, d.updated_at AS updatedAt, NULL AS snippet ' +
+      'FROM docs d WHERE ' + likeSql + sqlFilter + ' ' +
+      'ORDER BY d.updated_at DESC LIMIT ? OFFSET ?'
+    ).all(...likeParams, ...filters.params, limit, offset);
+    const countRow = db.prepare(
+      'SELECT COUNT(*) AS n FROM docs d WHERE ' + likeSql + sqlFilter
+    ).get(...likeParams, ...filters.params);
+    return { rows, total: Number(countRow && countRow.n) || 0 };
+  }
+
+  function normalizeQuery(value) {
+    if (typeof value !== 'string') return '';
+    return value.replace(/\0/g, '').trim();
+  }
+
+  function normalizeBound(value) {
+    if (value == null || value === '') return null;
+    const number = Number(value);
+    return Number.isFinite(number) ? Math.round(number) : null;
+  }
+
+  function search(input = {}) {
+    const query = normalizeQuery(input.q);
+    const account = typeof input.account === 'string' && input.account.trim() ? input.account.trim() : null;
+    const workspace = typeof input.workspace === 'string' && input.workspace.trim() ? input.workspace.trim() : null;
+    const from = normalizeBound(input.from);
+    const to = normalizeBound(input.to);
+    const rawLimit = Number.parseInt(input.limit, 10);
+    const limit = Number.isFinite(rawLimit) ? Math.min(MAX_LIMIT, Math.max(1, rawLimit)) : DEFAULT_LIMIT;
+    const rawOffset = Number.parseInt(input.offset, 10);
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, rawOffset) : 0;
+
+    const indexed = docCount();
+    const currentState = state;
+    const sessions = Math.max(totalSessions, 0);
+    if (!query) {
+      return { ok: true, state: currentState, mode: 'simple', indexed, sessions, total: 0, results: [] };
+    }
+    if (!db || state === 'degraded') {
+      // While the index is still opening, report the real lifecycle state so
+      // callers can show "building" rather than a false "degraded" result.
+      return { ok: true, state: currentState, mode: 'simple', indexed: 0, sessions, total: 0, results: [] };
+    }
+
+    const filters = buildFilters(account, workspace, from, to);
+    const tryFts = query.length >= MIN_FTS_QUERY_CHARS && ftsEnabled && !ftsBroken;
+    try {
+      if (tryFts) {
+        try {
+          const { rows, total } = searchFts(query, filters, limit, offset);
+          if (rows.length || total > 0) {
+            return { ok: true, state: currentState, mode: 'fts', indexed, sessions, total, results: rows.map(mapRow) };
+          }
+        } catch (error) {
+          // A malformed MATCH expression must not break search: fall through to LIKE.
+          ftsBroken = true;
+          fail('FTS 查询失败，回退 LIKE', error);
+        }
+      }
+      const { rows, total } = searchLike(query, filters, limit, offset);
+      return { ok: true, state: currentState, mode: 'simple', indexed, sessions, total, results: rows.map(mapRow) };
+    } catch (error) {
+      fail('检索失败', error);
+      return { ok: false, state: currentState, mode: 'simple', indexed, sessions, total: 0, results: [] };
+    }
+  }
+
+  function close() {
+    closed = true;
+    for (const timer of pendingTimers.values()) {
+      try { clearTimeout(timer); } catch (_) {}
+    }
+    pendingTimers.clear();
+    sessionCache.clear();
+    if (db) {
+      try { db.close(); } catch (_) {}
+      db = null;
+    }
+    initialized = false;
+    state = 'idle';
+    return true;
+  }
+
+  return {
+    initialize,
+    start,
+    scheduleSession,
+    removeSession,
+    adoptOwner,
+    indexSessionNow,
+    search,
+    status,
+    close,
+    // Test/inspection helper.
+    get ftsEnabled() { return ftsEnabled; },
+  };
+}
+
+module.exports = {
+  createSessionSearch,
+  BODY_MAX_CHARS,
+  TRANSCRIPT_MAX_BYTES,
+};

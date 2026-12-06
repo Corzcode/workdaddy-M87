@@ -859,6 +859,46 @@ function writeMeta(dataDir, meta) {
   try { fs.chmodSync(mf, 0o600); } catch (_) {}
 }
 
+// ===== 共享会话池设置 =====
+// 池模式下所有账号共用同一批物理会话，切换账号只转移 user_id。设置保存在
+// meta.sharedSessionPool；关闭开关不改动任何会话数据，只停止后续归属转移。
+function normalizeSharedSessionPool(raw) {
+  const value = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const deduped = value.deduped && typeof value.deduped === 'object' && !Array.isArray(value.deduped) ? value.deduped : {};
+  const count = (item) => {
+    const number = Number(item);
+    return Number.isFinite(number) && number > 0 ? Math.round(number) : 0;
+  };
+  return {
+    enabled: value.enabled === true,
+    enabledAt: count(value.enabledAt) || null,
+    disabledAt: count(value.disabledAt) || null,
+    backupDir: typeof value.backupDir === 'string' ? value.backupDir : '',
+    autoCopyAllDisabled: value.autoCopyAllDisabled === true,
+    deduped: {
+      removed: count(deduped.removed),
+      kept: count(deduped.kept),
+      branches: count(deduped.branches),
+      freedBytes: count(deduped.freedBytes),
+      at: count(deduped.at) || null,
+    },
+  };
+}
+
+function readSharedSessionPool(dataDir) {
+  const meta = readMeta(dataDir);
+  return normalizeSharedSessionPool(meta.sharedSessionPool);
+}
+
+function writeSharedSessionPool(dataDir, patch) {
+  const meta = readMeta(dataDir);
+  const current = normalizeSharedSessionPool(meta.sharedSessionPool);
+  const next = normalizeSharedSessionPool(Object.assign({}, current, patch || {}));
+  meta.sharedSessionPool = next;
+  writeMeta(dataDir, meta);
+  return next;
+}
+
 /** 使用稳定路径键，不要求路径当前存在（空间可能已被移动或卸载）。 */
 function canonicalWorkspace(cwd) {
   let value = String(cwd || '').trim();
@@ -1318,6 +1358,104 @@ function moveAutoCopySession(dataDir, fromUid, toUid, sessionId) {
   addLineageMember(lineage, to, id);
   writeMeta(dataDir, meta);
   return true;
+}
+
+// 共享池去重后批量摘除 lineage 成员（删除副本或让分支副本独立），一次写盘。
+function removeAutoCopyLineageMembers(dataDir, items) {
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) return 0;
+  const meta = readMeta(dataDir);
+  const previous = meta.autoCopy;
+  const config = ensureAutoCopyMeta(meta);
+  let changed = config !== previous;
+  let removed = 0;
+  const touchedLineages = new Set();
+  for (const item of list) {
+    const lineageId = String(item && item.lineageId || '').trim();
+    const uid = String(item && item.uid || '').trim();
+    const id = String(item && item.id || '').trim();
+    const lineage = lineageId ? config.sessions[lineageId] : null;
+    if (!lineage || !uid || !id) continue;
+    const before = Array.isArray(lineage.members) ? lineage.members.length : 0;
+    lineage.members = (lineage.members || []).filter((member) => !(member && String(member.uid || '') === uid && String(member.id || '') === id));
+    if (config.sessionIndex[uid] && config.sessionIndex[uid][id] === lineageId) delete config.sessionIndex[uid][id];
+    if (config.sessionIndex[uid] && !Object.keys(config.sessionIndex[uid]).length) delete config.sessionIndex[uid];
+    const mappingKey = autoCopyRuleKey(lineageId, uid);
+    if (config.copies[mappingKey] && String(config.copies[mappingKey].targetId || '') === id) delete config.copies[mappingKey];
+    if (before !== lineage.members.length) { changed = true; removed++; }
+    touchedLineages.add(lineageId);
+  }
+  for (const lineageId of touchedLineages) {
+    const lineage = config.sessions[lineageId];
+    if (lineage && (!Array.isArray(lineage.members) || !lineage.members.length)) {
+      delete config.sessions[lineageId];
+      for (const key of Object.keys(config.copies || {})) {
+        try {
+          const parts = JSON.parse(key);
+          if (Array.isArray(parts) && parts[0] === lineageId) delete config.copies[key];
+        } catch (_) {}
+      }
+      changed = true;
+    }
+  }
+  if (changed) {
+    config.duplicates = collectAutoCopyDuplicates(config);
+    writeMeta(dataDir, meta);
+  }
+  return removed;
+}
+
+// 共享池切换账号后，把会话在自动同步元数据中的归属一起迁到目标账号，
+// 避免旧 uid 的 lineage 索引在关闭池模式后再次把会话复制出去。
+function adoptAutoCopySessions(dataDir, targetUid, sessionIds) {
+  const memberKey = (uid, id) => String(uid || '').trim() + '\u0000' + String(id || '').trim();
+  const target = String(targetUid || '').trim();
+  const ids = Array.isArray(sessionIds) ? new Set(sessionIds.map((id) => String(id || '').trim()).filter(Boolean)) : null;
+  if (!target) return 0;
+  const meta = readMeta(dataDir);
+  const previous = meta.autoCopy;
+  const config = ensureAutoCopyMeta(meta);
+  let changed = config !== previous;
+  let moved = 0;
+  for (const uid of Object.keys(config.sessionIndex || {})) {
+    if (uid === target) continue;
+    const index = config.sessionIndex[uid];
+    for (const id of Object.keys(index || {})) {
+      if (ids && !ids.has(id)) continue;
+      const lineageId = index[id];
+      const lineage = config.sessions[lineageId];
+      if (!lineage) { delete index[id]; changed = true; continue; }
+      delete index[id];
+      if (!config.sessionIndex[target]) config.sessionIndex[target] = {};
+      config.sessionIndex[target][id] = lineageId;
+      // 同一物理会话 id 只保留一个成员；目标账号原有的同 id 成员先移除。
+      lineage.members = (lineage.members || []).filter((member) =>
+        !(member && String(member.id || '') === id && String(member.uid || '') === target));
+      let found = false;
+      for (const member of lineage.members) {
+        if (member && String(member.id || '') === id) { member.uid = target; found = true; }
+      }
+      const seen = new Set();
+      lineage.members = lineage.members.filter((member) => {
+        if (!member) return false;
+        const key = memberKey(member.uid, member.id);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      if (!found) addLineageMember(lineage, target, id);
+      // 目标账号现在持有原会话本身，不再是“复制到目标”的映射。
+      delete config.copies[autoCopyRuleKey(lineageId, target)];
+      moved++;
+      changed = true;
+    }
+    if (!Object.keys(index).length) delete config.sessionIndex[uid];
+  }
+  if (changed) {
+    config.duplicates = collectAutoCopyDuplicates(config);
+    writeMeta(dataDir, meta);
+  }
+  return moved;
 }
 
 function removeAutoCopySession(dataDir, uid, sessionId) {
@@ -2215,6 +2353,8 @@ module.exports = {
   getAutoCopyConfigStats,
   getAutoCopyRules,
   dedupeAutoCopySessionRows,
+  readSharedSessionPool,
+  writeSharedSessionPool,
   setAutoCopyRule,
   setAutoCopyAllSessions,
   isAutoCopySessionSelected,
@@ -2228,6 +2368,8 @@ module.exports = {
   mergeAutoCopyLineages,
   addAutoCopySessionMember,
   removeAutoCopySessionMember,
+  removeAutoCopyLineageMembers,
+  adoptAutoCopySessions,
   moveAutoCopySession,
   removeAutoCopySession,
   removeAutoCopyAccount,

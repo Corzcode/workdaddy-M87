@@ -154,36 +154,6 @@ function conversationMessagesToMarkdown(messages) {
   return turns.join('\n\n---\n\n');
 }
 
-// Activity signals contain no key, text, target or pointer coordinates.
-function createUsageActivity(options) {
-  var doc = options.document, win = options.window;
-  var alive = true, last = null, lastDay = '';
-  function notify(event) {
-    if (!alive || doc.visibilityState !== 'visible' || !doc.hasFocus()) return;
-    if (event && event.isTrusted !== true) return;
-    var time = options.now();
-    var day = new Date(time + 8 * 3600000).toISOString().slice(0, 10);
-    if (last !== null && lastDay === day && time - last < 3600000) return;
-    last = time; lastDay = day;
-    try { Promise.resolve(options.send()).catch(function () {}); } catch (_) {}
-  }
-  doc.addEventListener('pointerdown', notify, true);
-  doc.addEventListener('keydown', notify, true);
-  doc.addEventListener('visibilitychange', notify, true);
-  win.addEventListener('focus', notify, true);
-  notify();
-  return {
-    notify: notify,
-    destroy: function () {
-      alive = false;
-      doc.removeEventListener('pointerdown', notify, true);
-      doc.removeEventListener('keydown', notify, true);
-      doc.removeEventListener('visibilitychange', notify, true);
-      win.removeEventListener('focus', notify, true);
-    },
-  };
-}
-
 // 侧边栏索引分组的纯逻辑部分：从行的 id 里取所属空间，并判断这一行该不该留。
 // 行 id 形如 grouped-sub-space:<spaceId>::card::<conversationId> / ::header。
 // 分组前缀取到第一个 :: 为止：卡片的 "::card::<id>" 和标题的 "::header" 因此归到同一个空间。
@@ -2044,7 +2014,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   var AC_SUPPORTED = true;
   // 客户端身份只控制真实的 profile 差异；DOM 与队列能力由 WBS_COMPAT 独立判断。
   var WBS_PROFILE_IS_AI = PROFILE_ID === 'workbuddy-ai';
-  var WBS_BRAND = CAPS.appName || (WBS_PROFILE_IS_AI ? 'WorkDaddy AI' : 'WorkDaddy');
+  // 本仓库是 workdaddy-M87 修复更新分支：只改 UI 展示名，安装目录/更新包名仍沿用内部名称。
+  var WBS_BRAND = PROFILE_ID === 'workbuddy-cn'
+    ? 'workdaddy-M87'
+    : (CAPS.appName || (WBS_PROFILE_IS_AI ? 'WorkDaddy AI' : 'WorkDaddy'));
   var WBS_PANEL_TITLE = CAPS.apiTransport === 'cdp' ? 'WorkDaddy' : WBS_BRAND;
 
   // IDE 与 Agents 共用下方的 WorkDaddy 面板；旧浮层不再调用。
@@ -2353,6 +2326,23 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   var WBS_ACCOUNT_NOTE_HOVER_KEY = 'workdaddy.account.noteHover.' + PROFILE_ID;
   var WBS_GROWTH_PLAN_HOVER_KEY = 'workdaddy.account.growthPlanHover.' + PROFILE_ID;
   var WBS_I18N_EN = {
+    '搜索全部账号的会话内容…': 'Search sessions across all accounts…',
+    '搜索全部账号的会话内容': 'Search sessions across all accounts',
+    '清除搜索': 'Clear search',
+    '搜索中…': 'Searching…',
+    '搜索关键词过长': 'Search query is too long',
+    '索引构建中，结果可能不完整': 'Index is building; results may be incomplete',
+    '已索引 ': 'Indexed ',
+    '索引不可用': 'Search index unavailable',
+    '简单匹配（仅标题/工作区） · 共 ': 'Simple match (title/workspace only) · ',
+    ' 条结果': ' results',
+    '没有匹配的会话': 'No matching sessions',
+    '索引不可用，暂时无法检索会话内容': 'Index unavailable; session content cannot be searched',
+    '索引构建中，请稍后重试': 'Index is building; try again shortly',
+    '打开会话': 'Open session',
+    '无法自动打开其他账号的会话，请先切换到该账号': 'Cannot open another account’s session automatically. Switch to that account first',
+    '正在切换到会话所属账号…': 'Switching to the session owner…',
+    '会话未出现在列表中，请在会话列表中查找。': 'The session is not in the list yet. Find it in the session list.',
     '未分组': 'Ungrouped',
     '分组': 'Group',
     '管理分组': 'Manage groups',
@@ -2484,6 +2474,26 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '同步定时任务设置失败: ': 'Could not save scheduled task sync: ',
     '开启后，切换账号时会自动同步当前账号的全部会话，包括之后新增的会话。': 'When enabled, switching accounts automatically syncs all sessions for the current account, including new sessions added later.',
     '选择切换账号时是否自动同步会话。此设置之后也可以在「会话」页面修改。': 'Choose whether to sync sessions automatically when switching accounts. You can change this later on the “Sessions” page.',
+    '共享会话池': 'Shared session pool',
+    '所有账号共用同一套会话和工作区，切换账号时只转移归属，不复制文件': 'All accounts share one set of sessions and workspaces. Switching accounts transfers ownership without copying files.',
+    '开启共享会话池': 'Enable shared session pool',
+    '关闭共享会话池': 'Disable shared session pool',
+    '备份并开启': 'Back up and enable',
+    '开启后，所有账号共用同一套会话和工作区：切换账号只转移会话归属，不复制文件，磁盘只保留一份。': 'When enabled, all accounts share the same sessions and workspaces. Switching accounts only transfers ownership; no files are copied and only one copy stays on disk.',
+    '首次开启会先备份 workbuddy.db 和 meta.json，然后合并历史同步产生的重复副本（每组保留一份），并删除其余副本的数据库记录和消息文件。此操作不可撤销。': 'The first enable backs up workbuddy.db and meta.json, merges duplicate copies created by past syncs (keeping one per group), and deletes the remaining rows and message files. This cannot be undone.',
+    '分支副本会保留为独立会话；WorkBuddy 云端可能看到会话在不同账号间转移，属预期行为。如果云端同步异常，可用备份恢复。': 'Branch copies remain as independent sessions. The WorkBuddy cloud may see sessions move between accounts; this is expected. If cloud sync breaks, restore from the backup.',
+    '开启后，自动同步所有会话和会话复制操作将停用。': 'Automatic full sync and session copy operations are disabled while the pool is on.',
+    '共享池已开启，自动同步已停用': 'Shared pool is on; auto-sync is disabled',
+    '共享池已开启，自动同步已停用；点击关闭（不会改动会话数据）': 'Shared pool is on and auto-sync is disabled. Click to turn it off (session data will not be changed).',
+    '已开启共享会话池': 'Shared session pool enabled',
+    '已关闭共享会话池；会话数据未改动': 'Shared session pool disabled; session data was not changed',
+    '开启共享池失败: ': 'Could not enable the shared pool: ',
+    '关闭共享池失败: ': 'Could not disable the shared pool: ',
+    '共享池': 'Shared pool',
+    '单份存储': 'Single copy',
+    '会话已随账号转移': 'sessions moved with the account',
+    '但会话归属迁移失败：': ' but session ownership migration failed: ',
+    '正在开启共享会话池…': 'Enabling shared session pool…',
     '保存失败，请重试': 'Save failed, please try again',
     '所选账号全部会话的大小，不受时间和大小筛选影响': 'Total size of all sessions for the selected account, regardless of time and size filters',
     '会话大小（消息和附件）': 'Session size (messages and attachments)',
@@ -2687,7 +2697,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '发现新版本': 'New version available', '立即更新': 'Update now', '有新版本可用，点击更新。': 'A new version is available. Click Update.', '有新版': 'New version', '新版': 'New version', '更新': 'Update', '任务已更新': 'Task updated', '更新自动化任务？': 'Update automation task?', '确认用公开仓库中的新版覆盖本地任务？': 'Replace the local task with the newer public version?', '覆盖': 'Replace', '用量统计会随会话完成逐步更新。': 'Usage totals update as sessions finish.', '下载中…': 'Downloading…', '正在打开…': 'Opening…', '安装程序已打开': 'Installer opened', '打开安装程序': 'Open installer', '安装中…': 'Installing…', '重启中…': 'Restarting…', '已完成': 'Completed', '重试更新': 'Retry update',
     '安全传输': 'Secure transfer', '选择内容': 'Select content', '选择账号': 'Select accounts', '选择目标账号': 'Select target account', '选择目标账号…': 'Select a target account…', '密码': 'Password', '请输入密码': 'Enter password', '密码不能为空': 'Password cannot be empty', '请至少选择一项': 'Select at least one item', '处理中…': 'Processing…', '新版文件请输入密码': 'Enter the password for the new file', '新版文件必须输入密码；旧版导出文件可留空。': 'New files require a password; older exports may be left blank.', '新版文件请输入密码；已有的相同短语会自动跳过。': 'Enter the password for the new file; duplicate phrases are skipped.',
     '电脑休眠': 'Computer sleep', '允许电脑休眠': 'Allow computer sleep', '持续禁止休眠': 'Keep awake', '所有会话结束允许休眠': 'Allow sleep when all sessions end', '系统默认，空闲后正常休眠': 'System default; sleep normally when idle', '保持唤醒，防黑屏锁屏': 'Stay awake to prevent screen lock', '任一会话运行中都保持唤醒': 'Stay awake while any session is running', '允许显示器休眠': 'Allow display sleep', '禁止休眠时，是否允许显示器单独黑屏': 'When sleep is blocked, allow the display to turn off',
-    '发送错误诊断': 'Send error diagnostics', '推荐开启': 'Recommended', '由环境变量控制': 'Controlled by environment variable', '默认开启 · 设置读取失败': 'Enabled by default · failed to read setting', '保存中…': 'Saving…', '此开关控制脱敏错误诊断。匿名安装数和日活独立统计（随机安装标识、系统、架构、版本、客户端类型及出口国家），不受此开关影响。不包含账号、会话内容、Token 或 API Key。': 'This switch controls redacted error diagnostics. Anonymous installation and daily active counts are collected independently (random installation ID, system, architecture, version, client type, and network country). No accounts, session content, tokens, or API keys.', '查看错误诊断说明': 'View diagnostics details', '问题反馈': 'Report an issue', '会话监听日志': 'Session monitor log', '仅保存在当前页面内存': 'Stored only in this page memory',
+    '保存本地错误诊断': 'Save local error diagnostics', '仅本机': 'Local only', '由环境变量控制': 'Controlled by environment variable', '默认开启 · 设置读取失败': 'Enabled by default · failed to read setting', '保存中…': 'Saving…', '远程错误上报已关闭。此开关仅控制是否把脱敏后的错误详情写入本机诊断日志；不包含账号、会话内容、Token 或 API Key，也不会上传任何服务器。': 'Remote error reporting is disabled. This switch only controls whether redacted error details are written to the local diagnostic log. No accounts, session content, tokens, or API keys are included, and nothing is uploaded.', '仅写入本机诊断日志，不上传服务器': 'Writes local diagnostic logs only; nothing is uploaded', '已关闭，仅保留基础日志': 'Off; only basic logs are kept', '查看本地诊断说明': 'View local diagnostics details', '问题反馈': 'Report an issue', '会话监听日志': 'Session monitor log', '仅保存在当前页面内存': 'Stored only in this page memory',
     '权限免打扰': 'Permission quiet mode', '异常中断会话': 'Continue interrupted sessions', '决策弹窗': 'Decision prompts', '用弹窗提问': 'Ask with a dialog', '确认弹窗自动允许': 'Auto-allow confirmation dialogs', '自动同步所有会话': 'Auto-sync all sessions', '会话消息索引': 'Message index', '引用消息文本': 'Quote message text', '选择登录方式': 'Choose a login method', '假退出': 'Soft logout', '无感登录': 'Seamless login',
     '未设置': 'Not set', '当前使用中': 'Currently active', '停止生成': 'Stop generating', '正常重启': 'Restart normally', '清空日志': 'Clear log', '开发者工具': 'Developer tools', '隐藏功能': 'Hidden feature', '卡死': 'Stuck', '任务': 'Task', '空间': 'Workspace', '全部': 'All', '今天': 'Today', '近 7 天': 'Last 7 days', '近 30 天': 'Last 30 days', '企业配额': 'Enterprise quota', '积分到期分布': 'Credit expiry distribution',
     '连接新服务…': 'Connecting to service…', '等待中': 'Waiting', '运行中': 'Running', '空闲': 'Idle', '已中断': 'Interrupted', '已停止': 'Stopped', '未确认': 'Unconfirmed', '等待确认': 'Waiting for confirmation', '等待新回复': 'Waiting for a new reply', '等待会话': 'Waiting for session', '等待允许': 'Waiting for approval', '整理中': 'Organizing', '恢复中': 'Restoring', '即将完成…': 'Finishing…', '已继续': 'Continued', '检测到会话异常中断，即将自动发送「': 'An interrupted session was detected. Sending “', '自动发送失败，请手动点击发送': 'Automatic send failed. Please click Send manually', '底层发送失败，请手动发送': 'Underlying send failed. Please send manually',
@@ -2706,9 +2716,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 视频壁纸（毛玻璃主题的背景层）
     '视频壁纸': 'Video wallpaper', 'MP4 / WebM · 自动静音循环': 'MP4 / WebM · muted loop', '点击或拖拽上传视频': 'Click or drag to upload a video', '点击选择视频，或拖拽到此处': 'Click to choose a video, or drag it here', '最大 128MB；选择图片壁纸会自动移除视频': 'Up to 128MB. Choosing an image wallpaper removes the video.', '移除视频壁纸': 'Remove video wallpaper', '当前视频 · ': 'Current video · ', '仅支持 MP4 / WebM 视频': 'MP4 / WebM videos only', '视频不能超过': 'Video must be under ', '正在上传视频壁纸…': 'Uploading video wallpaper…', '视频壁纸已应用': 'Video wallpaper applied', '视频已保存，但没能显示在界面上；请确认编码为 H.264 / VP9，或重新应用主题': 'Video saved but not displayed. Check that it is H.264 / VP9, or reapply the theme.', '上传视频壁纸失败': 'Video wallpaper upload failed', '已移除视频壁纸': 'Video wallpaper removed', '移除视频壁纸失败': 'Could not remove video wallpaper',
     '未命名账号': 'Unnamed account', '未命名模型': 'Unnamed model', '未命名': 'Unnamed', '未知错误': 'Unknown error', '未知': 'Unknown', '有效期未知': 'Expiry unknown', '未找到输入框': 'Composer not found', '输入框内容为空': 'Composer is empty', '当前输入框暂不支持引用插入': 'The current composer does not support quote insertion', '引用插入失败，请重试': 'Could not insert quote. Please try again', '短语不能为空': 'Quick phrase cannot be empty', '请输入快捷短语': 'Enter a quick phrase', '删除快捷短语': 'Delete quick phrase', '编辑快捷短语': 'Edit quick phrase', '新增快捷短语': 'Add quick phrase', '确定删除': 'Confirm deletion', '确认永久删除': 'Confirm permanent deletion',
-    '本机回环 CDP 注入 · 不改官方安装包': 'Local CDP injection · official app untouched', 'WorkBuddy 桌面端增强助手 workdaddy 修复更新分支：多账号独立备份、点切即用；免打扰模式让 AI 无人值守跑长任务；跨账号会话迁移、异常中断自动续接；暂存/快捷提示词；毛玻璃主题与更多实用功能，账号与配置全部留在本机。本机回环 CDP 注入': 'WorkBuddy desktop enhancement assistant, workdaddy maintenance branch: independent multi-account backups with one-click switching; No-Disturb mode for unattended long AI tasks; cross-account session migration and interrupted-task resume; stashed/quick prompts; frosted-glass themes and more, with accounts and settings kept locally. Local loopback CDP injection', '问题反馈': 'Report an issue',
+    '本机回环 CDP 注入 · 不改官方安装包': 'Local CDP injection · official app untouched', 'WorkBuddy 桌面端增强助手 {brand} 修复更新分支：多账号独立备份、点切即用；免打扰模式让 AI 无人值守跑长任务；跨账号会话迁移、异常中断自动续接；暂存/快捷提示词；毛玻璃主题与更多实用功能，账号与配置全部留在本机。本机回环 CDP 注入': 'WorkBuddy desktop enhancement assistant, {brand} maintenance branch: independent multi-account backups with one-click switching; No-Disturb mode for unattended long AI tasks; cross-account session migration and interrupted-task resume; stashed/quick prompts; frosted-glass themes and more, with accounts and settings kept locally. Local loopback CDP injection', '问题反馈': 'Report an issue',
     // —— 覆盖度补齐（分区域，模板条目支持 {name} 占位，匹配时最长优先）——
-    '(无标题)': 'Untitled', 'GitHub 仓库': 'GitHub repository', '去 GitHub Issues 反馈问题': 'Report an issue on GitHub', '在 GitHub 上给 WorkDaddy 点 Star': 'Star WorkDaddy on GitHub', '，点击打开面板，可拖动': ' – click to open the panel, draggable', 'WorkDaddy，点击打开面板，可拖动': 'WorkDaddy – click to open the panel, draggable', '如果 WorkDaddy 对你有帮助，欢迎在 GitHub 点个 Star。你的支持会让这个小项目持续更新。': 'If WorkDaddy helps you, please star it on GitHub. Your support keeps this small project alive.',
+    '(无标题)': 'Untitled', 'GitHub 仓库': 'GitHub repository', '去 GitHub Issues 反馈问题': 'Report an issue on GitHub', '在 GitHub 上给 {brand} 点 Star': 'Star {brand} on GitHub', '，点击打开面板，可拖动': ' – click to open the panel, draggable', '{brand}，点击打开面板，可拖动': '{brand} – click to open the panel, draggable', '如果 {brand} 对你有帮助，欢迎在 GitHub 点个 Star。你的支持会让这个小项目持续更新。': 'If {brand} helps you, please star it on GitHub. Your support keeps this small project alive.',
     '元素检查': 'Inspect element', '元素检查不可用：内部模块未加载': 'Element inspector unavailable: internal module not loaded', '元素拾取器尚未加载': 'Element picker is not loaded',
     'DOM 元素检查器': 'DOM element inspector', '复制元素': 'Copy element', '关闭元素检查器': 'Close element inspector', '已复制元素': 'Element copied', '未找到可检查元素': 'No inspectable element found', '检查失败：': 'Inspection failed: ', '拾取模式：移动鼠标高亮元素，点击选中（Esc 退出）': 'Pick mode: move to highlight an element, click to select (Esc to exit)',
     '到期时间': 'Expiry', '剩余': 'Remaining', '剩余时间计算中': 'Calculating remaining time', '积分': 'Credits', '积分节点': 'Credit node', '积分查询超时': 'Credit query timed out', '个人版': 'Personal', '企业': 'Enterprise', '基础用量': 'Base usage', '赠送与加量包': 'Gift & bonus packs', '其他积分': 'Other credits', '即将过期': 'Expiring soon', '已过期': 'Expired',
@@ -2917,6 +2927,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '无可同步的目标账号（已排除会话所属账号）': 'No target accounts to sync to (the session owner account is excluded)',
     '删除后会话将从列表中移除，该账号下的本地消息文件将被永久删除，此操作不可恢复。': 'The sessions are removed from the list and their local message files are permanently deleted; this cannot be undone.',
     '删除后会话将从列表中移除，本账号的会话及同步到其他账号的同源会话（本地消息文件）都将被永久删除，此操作不可恢复。': 'The sessions are removed from the list. These sessions and their synced counterparts in other accounts (local message files) are permanently deleted; this cannot be undone.',
+    '清理已删除': 'Clean deleted',
+    '永久清理官方客户端已标记删除的会话': 'Permanently clean sessions marked deleted by the official client',
+    '永久清理已删除会话？': 'Permanently clean deleted sessions?',
+    '官方客户端的“删除”只写入 deleted_at 标记，会话行和消息/附件文件仍留在本机。此操作会永久删除这些已标记删除的会话及其本地文件，不可恢复；正常会话不受影响。': 'Deleting in the official client only writes a deleted_at marker; the session row and its message/attachment files remain on this machine. This permanently removes those marked sessions and their local files. It cannot be undone; normal sessions are unaffected.',
+    '永久清理': 'Clean permanently',
+    '清理中…': 'Cleaning…',
+    '没有需要清理的已删除会话': 'No deleted sessions to clean',
+    '已永久清理 ': 'Permanently cleaned ',
+    '清理失败: ': 'Cleanup failed: ',
+    '当前 daemon 还是旧版本，未加载清理接口。请完全退出并重新打开 WorkDaddy 后重试。': 'The running daemon is outdated and does not provide the cleanup endpoint. Fully quit and reopen WorkDaddy, then try again.',
     '将删除': 'Delete', ' 个会话，涉及': ' sessions across',
     '正在核对删除范围…': 'Checking the deletion scope…',
     '无法核对删除范围，请关闭后重试。': 'Cannot verify the deletion scope. Close this dialog and try again.',
@@ -2952,7 +2972,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '没有可导出的会话': 'No sessions to export', '未选择会话': 'No session selected', '导入文件中没有会话数据': 'No session data found in the import file',
     'WorkBuddy 通知组件未就绪': 'WorkBuddy notification component is not ready',
     '通知组件未加载': 'Notification component not loaded', '通知组件已关闭': 'Notification component closed',
-    '暂不支持 iframe 内的输入或点击，请使用主页面定位器': 'Input and clicks inside iframes are unsupported; use a main-page locator', 'HTTP 响应超过 1 MiB': 'HTTP response exceeds 1 MiB', '任务不兼容': 'Incompatible task', '任务与当前 WorkDaddy 不兼容，请升级或使用适配版本': 'This task is incompatible with this WorkDaddy. Update or use a compatible version.', '排队中': 'Queued', '页面加载': 'Page load', '账号切换后': 'After account switch', '让 WorkBuddy 帮我创建': 'Create with WorkBuddy', '自动化需求': 'Automation requirements', '描述触发时机和需要执行的操作，WorkBuddy 会生成任务并添加到自动化列表。': 'Describe when to trigger and what to do. WorkBuddy will create the task in your automation list.', '例如：每次打开面板时，显示一条欢迎提示。': 'For example: show a welcome notification whenever the panel opens.', '将在新的 WorkBuddy 会话中创建': 'Creates in a new WorkBuddy conversation', '自动化需求必须是 1–6000 字的文本': 'Automation requirements must contain 1–6000 characters',
+    '暂不支持 iframe 内的输入或点击，请使用主页面定位器': 'Input and clicks inside iframes are unsupported; use a main-page locator', 'HTTP 响应超过 1 MiB': 'HTTP response exceeds 1 MiB', '任务不兼容': 'Incompatible task', '任务与当前 {brand} 不兼容，请升级或使用适配版本': 'This task is incompatible with this {brand}. Update or use a compatible version.', '排队中': 'Queued', '页面加载': 'Page load', '账号切换后': 'After account switch', '让 WorkBuddy 帮我创建': 'Create with WorkBuddy', '自动化需求': 'Automation requirements', '描述触发时机和需要执行的操作，WorkBuddy 会生成任务并添加到自动化列表。': 'Describe when to trigger and what to do. WorkBuddy will create the task in your automation list.', '例如：每次打开面板时，显示一条欢迎提示。': 'For example: show a welcome notification whenever the panel opens.', '将在新的 WorkBuddy 会话中创建': 'Creates in a new WorkBuddy conversation', '自动化需求必须是 1–6000 字的文本': 'Automation requirements must contain 1–6000 characters',
     '一键创建': 'Quick create', '主账号': 'Primary', '设为主账号': 'Set as primary account', '已设为主账号，自动化任务可据此识别主账号': 'Primary account set. Automations can use it to identify your primary account.',
     '原输入框草稿已保存到暂存': 'Your previous draft was saved to Stash.',
     '设置主账号失败': 'Failed to set primary account',
@@ -3004,7 +3024,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // —— 第十五批：面板入口描述与连接状态 ——
     '首次加载时间较长，请等候': 'The first load may take a little longer. Please wait.',
     '面板入口：': 'Panel entry:', '右下角机器人按钮': 'Bottom-right robot button', '已连接': 'Connected', '未连接': 'Not connected',
-    'Token 用量': 'Token usage', '正在读取统计…': 'Loading statistics…', '搜索': 'Search', '重置': 'Reset', '调用': 'Calls', '输入': 'Input', '输出': 'Output', '导入方式': 'Import method', '复制提示词': 'Copy prompt', '导入 WorkDaddy 加密文件': 'Import WorkDaddy encrypted file', '导入 WorkDaddy 导出的账号备份，选择文件后输入导出密码。': 'Import an account backup exported by WorkDaddy, then enter its export password.', '导入 JSON 文件': 'Import JSON file', '可以导入其他工具导出的明文账号。请先让 WorkBuddy 按指定格式整理，再选择生成的 JSON 文件。': 'Import plain-text accounts exported by another tool. Ask WorkBuddy to convert them to the required format, then choose the generated JSON file.', '把其他工具导出的账号文本发给 WorkBuddy，让它只输出符合 WorkDaddy 格式的 JSON，然后复制保存为文件。': 'Send the account text exported by another tool to WorkBuddy. Ask it to output only WorkDaddy-compatible JSON, then save it as a file.', '提示词已复制': 'Prompt copied', '选择文件': 'Choose file',
+    'Token 用量': 'Token usage', '正在读取统计…': 'Loading statistics…', '搜索': 'Search', '重置': 'Reset', '调用': 'Calls', '输入': 'Input', '输出': 'Output', '导入方式': 'Import method', '复制提示词': 'Copy prompt', '导入 {brand} 加密文件': 'Import {brand} encrypted file', '导入 {brand} 导出的账号备份，选择文件后输入导出密码。': 'Import an account backup exported by {brand}, then enter its export password.', '导入 JSON 文件': 'Import JSON file', '可以导入其他工具导出的明文账号。请先让 WorkBuddy 按指定格式整理，再选择生成的 JSON 文件。': 'Import plain-text accounts exported by another tool. Ask WorkBuddy to convert them to the required format, then choose the generated JSON file.', '把其他工具导出的账号文本发给 WorkBuddy，让它只输出符合 {brand} 格式的 JSON，然后复制保存为文件。': 'Send the account text exported by another tool to WorkBuddy. Ask it to output only {brand}-compatible JSON, then save it as a file.', '提示词已复制': 'Prompt copied', '选择文件': 'Choose file',
     '缓存读取': 'Cache read', '缓存写入': 'Cache write',
     ' 个文件，解析失败': ' files, parse failures', ' 行': ' lines', '暂无可统计的 Token 用量': 'No Token usage found', '会话用量': 'Conversation usage', '本会话用量': 'This conversation usage', '本会话用量明细': 'Conversation usage details', '暂无已完成用量': 'No completed usage yet', '等待会话完成': 'Waiting for the session to finish', '读取中…': 'Loading…', '未知模型': 'Unknown model', '总计': 'Total', '在会话底部显示 Token、积分和模型汇总': 'Show Token, credits and model summary at the bottom of conversations',
     '当前积分段已用完': 'The current credit segment is used up', '积分将在': ' credits expire in', '到期': ' expires', '要切换账号吗？': 'Switch account?', '可以切换到账号': 'Can switch to account', '检测到积分到期时间最临近的账号': 'The account with the nearest credit expiry is', '积分将于': ' credits expire within', '内过期': '', '较长时间': 'a long time', ' 小时 ': ' hr ', ' 分': ' min',
@@ -3197,7 +3217,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
   var accountMaskEnabled = false;
   try { accountMaskEnabled = localStorage.getItem(WBS_ACCOUNT_MASK_KEY) === '1'; } catch (_) {}
-  var state = { accounts: [], current: null, open: false, batchRunning: false, creditRunId: 0, creditRefreshGeneration: {}, activityRunId: 0, dailyProgressRunId: 0, dailyProgressForceNext: false, dailyProgressRefreshing: {}, dailyProgressRefreshErrors: {}, dailyClaimedExpanded: {}, streakClaiming: {}, creditRemaining: 0, creditSummaryValue: null, mask: accountMaskEnabled, rotationNotice: null, rotationPromptDay: '', sessionCopyNotice: null, sessionCopyDetailsModal: null, sessionCopyNoticePollTimer: null, sessionCopyNoticeChecked: false, sessionCopyNoticeActiveAttempts: 0 };
+  var state = { accounts: [], current: null, open: false, batchRunning: false, sharedPoolEnabled: false, creditRunId: 0, creditRefreshGeneration: {}, activityRunId: 0, dailyProgressRunId: 0, dailyProgressForceNext: false, dailyProgressRefreshing: {}, dailyProgressRefreshErrors: {}, dailyClaimedExpanded: {}, streakClaiming: {}, creditRemaining: 0, creditSummaryValue: null, mask: accountMaskEnabled, rotationNotice: null, rotationPromptDay: '', sessionCopyNotice: null, sessionCopyDetailsModal: null, sessionCopyNoticePollTimer: null, sessionCopyNoticeChecked: false, sessionCopyNoticeActiveAttempts: 0 };
   var currentBuild = null;
   // 当前注入的 daemon 版本号（由 daemon.js 注入时把 __WBS_VERSION__ 替换为 DAEMON_VERSION）
   // 「关于」tab 直接展示，升级 daemon 后这里自动同步
@@ -3719,10 +3739,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       document.body.appendChild(node);
       if (nativePanelMount) nativePanelMount.keep(node);
     }
-    var usageActivity = createUsageActivity({ document: document, window: window,
-      now: Date.now,
-      send: function () { return api('/api/usage', { method: 'POST' }); } });
-    registerDisposer(function () { usageActivity.destroy(); });
     var alive = true;
     var buildTimeouts = [];
     var buildIntervals = [];
@@ -4692,7 +4708,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     if (versionLine) {
       var wbVersion = wbsClientVersion(navigator.userAgent);
       var pluginVersion = WBS_VERSION && WBS_VERSION.indexOf('__WBS_') !== 0 ? WBS_VERSION : '';
-      versionLine.textContent = CAPS.apiTransport === 'cdp' ? '(v' + pluginVersion + ' for ' + WBS_BRAND + ')' : wbVersion ? wbVersion + (pluginVersion ? ' (' + pluginVersion + ')' : '') : (pluginVersion ? '(' + pluginVersion + ')' : '');
+      // 面板只展示本工具版本；官方客户端版本收进悬浮提示，避免左上角出现两个版本号。
+      var shownVersion = pluginVersion || wbVersion || '';
+      versionLine.textContent = shownVersion ? 'v' + shownVersion : '';
+      versionLine.title = wbVersion ? '官方客户端版本 ' + wbVersion : '';
     }
     listen(window, 'workdaddy:automation-toast', function (event) {
       var detail = event && event.detail && typeof event.detail === 'object' ? event.detail : {};
@@ -4927,6 +4946,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 会话用量开关使用 renderer localStorage，默认开启，不依赖 daemon 状态。
     var FORK_ENABLED_KEY = 'workdaddy.session.forkEnabled';
     var FORK_OPEN_KEY = 'workdaddy.session.pendingForkOpen.' + PROFILE_ID;
+    var SEARCH_OPEN_KEY = 'workdaddy.session.pendingSearchOpen.' + PROFILE_ID;
     function readMessageNavigationEnabled() {
       try { return localStorage.getItem(MESSAGE_NAV_ENABLED_KEY) !== '0'; } catch (_) { return true; }
     }
@@ -6384,13 +6404,37 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
     }, true);
     var pendingFork = null;
+    var pendingOpenKey = FORK_OPEN_KEY;
     try {
       pendingFork = JSON.parse(sessionStorage.getItem(FORK_OPEN_KEY) || 'null');
       if (!pendingFork || !/^[0-9a-f-]{36}$/i.test(pendingFork.id) || !Number.isSafeInteger(pendingFork.at) ||
           Date.now() - pendingFork.at > 45000 || pendingFork.at > Date.now()) pendingFork = null;
       if (!pendingFork) sessionStorage.removeItem(FORK_OPEN_KEY);
     } catch (_) { pendingFork = null; }
-    if (pendingFork) {
+    if (!pendingFork) {
+      try {
+        var pendingSearchOpen = JSON.parse(sessionStorage.getItem(SEARCH_OPEN_KEY) || 'null');
+        var validSearchOpen = pendingSearchOpen && typeof pendingSearchOpen.id === 'string' && pendingSearchOpen.id.length > 0 &&
+          pendingSearchOpen.id.length <= 200 && !/[/\\\x00]/.test(pendingSearchOpen.id);
+        if (validSearchOpen && Number.isSafeInteger(pendingSearchOpen.at) &&
+            Date.now() - pendingSearchOpen.at <= 60000 && pendingSearchOpen.at <= Date.now()) {
+          pendingFork = pendingSearchOpen;
+          pendingOpenKey = SEARCH_OPEN_KEY;
+        } else {
+          sessionStorage.removeItem(SEARCH_OPEN_KEY);
+        }
+      } catch (_) {
+        try { sessionStorage.removeItem(SEARCH_OPEN_KEY); } catch (__) {}
+      }
+    }
+    if (pendingFork && pendingOpenKey === SEARCH_OPEN_KEY) {
+      // 搜索结果跨账号打开：账号切换已完成，交给官方会话激活 API 处理。
+      // 它不依赖侧边栏分组是否展开，并会在会话资源完成水合前持续重试。
+      var pendingSearchId = pendingFork.id;
+      pendingFork = null;
+      try { sessionStorage.removeItem(SEARCH_OPEN_KEY); } catch (_) {}
+      setBuildTimeout(function () { openCopiedSession(pendingSearchId); }, 600);
+    } else if (pendingFork) {
       var forkOpenStarted = Date.now();
       var forkOpenTimer = setBuildInterval(function () {
         if (!pendingFork) { clearInterval(forkOpenTimer); return; }
@@ -6398,17 +6442,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         for (var i = 0; i < items.length; i++) {
           if (items[i].getAttribute('data-conversation-id') !== pendingFork.id) continue;
           var card = items[i].querySelector('.conversation-agent-card') || items[i];
-          try { sessionStorage.removeItem(FORK_OPEN_KEY); } catch (_) {}
+          try { sessionStorage.removeItem(pendingOpenKey); } catch (_) {}
           pendingFork = null;
           clearInterval(forkOpenTimer);
           card.click();
           return;
         }
         if (Date.now() - forkOpenStarted > 15000) {
-          try { sessionStorage.removeItem(FORK_OPEN_KEY); } catch (_) {}
+          try { sessionStorage.removeItem(pendingOpenKey); } catch (_) {}
           pendingFork = null;
           clearInterval(forkOpenTimer);
-          toast('新会话未出现在列表中，请在会话列表中查找。', true, root);
+          toast('会话未出现在列表中，请在会话列表中查找。', true, root);
         }
       }, 500);
     }
@@ -9072,10 +9116,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       mask.innerHTML = '<div class="wbs-login-modal wbs-import-choice-modal" role="dialog" aria-modal="true" aria-labelledby="wbs-account-import-choice-title">' +
         '<div class="wbs-login-modal-title" id="wbs-account-import-choice-title">导入账号</div>' +
         '<div class="wbs-login-body" role="radiogroup" aria-label="导入方式">' +
-        '<label class="wbs-login-option selected" data-import-way="encrypted"><input type="radio" name="wbs-import-way" value="encrypted" checked><span class="wbs-login-option-copy"><span class="wbs-login-option-title">导入 WorkDaddy 加密文件</span><span class="wbs-login-option-desc">导入 WorkDaddy 导出的账号备份，选择文件后输入导出密码。</span></span></label>' +
+        '<label class="wbs-login-option selected" data-import-way="encrypted"><input type="radio" name="wbs-import-way" value="encrypted" checked><span class="wbs-login-option-copy"><span class="wbs-login-option-title">导入 ' + esc(WBS_BRAND) + ' 加密文件</span><span class="wbs-login-option-desc">导入 ' + esc(WBS_BRAND) + ' 导出的账号备份，选择文件后输入导出密码。</span></span></label>' +
         '<label class="wbs-login-option" data-import-way="plain-json"><input type="radio" name="wbs-import-way" value="plain-json"><span class="wbs-login-option-copy"><span class="wbs-login-option-title">导入 JSON 文件</span><span class="wbs-login-option-desc">可以导入其他工具导出的明文账号。请先让 WorkBuddy 按指定格式整理，再选择生成的 JSON 文件。</span></span></label>' +
         '</div>' +
-        '<div class="wbs-import-json-hint" hidden>把其他工具导出的账号文本发给 WorkBuddy，让它只输出符合 WorkDaddy 格式的 JSON，然后复制保存为文件。</div>' +
+        '<div class="wbs-import-json-hint" hidden>把其他工具导出的账号文本发给 WorkBuddy，让它只输出符合 ' + esc(WBS_BRAND) + ' 格式的 JSON，然后复制保存为文件。</div>' +
         '<div class="wbs-modal-actions"><button class="wbs-modal-btn" type="button" data-import-copy>复制提示词</button><button class="wbs-modal-btn" type="button" data-import-cancel>取消</button><button class="wbs-modal-btn wbs-modal-ok" type="button" data-import-confirm>选择文件</button></div>' +
         '</div>';
       (panel || root).appendChild(mask);
@@ -10237,7 +10281,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         applyI18n(mask);
       }
       function showEditor(task) {
-        if (task && task.compatible === false) { toast('任务与当前 WorkDaddy 不兼容，请升级或使用适配版本', true, root); return; }
+        if (task && task.compatible === false) { toast('任务与当前 ' + WBS_BRAND + ' 不兼容，请升级或使用适配版本', true, root); return; }
         hideEditor();
         var mask = document.createElement('div');
         mask.id = 'wbs-auto-editor-mask';
@@ -10452,7 +10496,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     }
 
     // ===== 会话 pane（构建：账号/时间筛选 + 按空间分组[默认2条/展开全部] + 刷新 + 批量操作[迁移/删除]）=====
-    var sessionsState = { uid: undefined, currentUid: '', range: 'all', minBytes: 0, totalBytes: null, list: [], selected: {}, wsExpanded: {}, accounts: [], batchMode: false, autoCopy: null, autoCopyAll: false, autoSyncAutomations: false, autoSyncAutomationsBusy: false, autoCopyJob: null, autoCopyPollTimer: null };
+    var sessionsState = {
+      uid: undefined, currentUid: '', range: 'all', minBytes: 0, totalBytes: null, list: [], selected: {}, wsExpanded: {}, accounts: [],
+      batchMode: false, autoCopy: null, autoCopyAll: false, autoSyncAutomations: false, autoSyncAutomationsBusy: false, autoCopyJob: null, autoCopyPollTimer: null,
+      sharedPool: null, sharedPoolBusy: false,
+      searchQuery: '', searchResults: [], searchState: '', searchMode: '', searchIndexed: 0, searchSessions: 0, searchHitTotal: 0, searchTimer: null, searchSerial: 0, searching: false
+    };
     function isTaskSessionRecordUI(s) {
       // 任务（未选择项目/一次性）会话：以官方 is_playground=1 为准。
       // 普通工作区也用 WorkBuddy\\YYYY-MM-DD-HH-MM-SS 命名，仅凭 cwd 无法区分。
@@ -10496,7 +10545,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var route = sessionCopyAccountLabel(job.sourceUid, job.sourceName) + ' → ' + sessionCopyAccountLabel(job.targetUid, job.targetName);
       var detail = route;
       if (active && job.currentLabel) detail += ' · ' + job.currentLabel;
-      else if (job.status === 'done') detail += ' · 新同步 ' + (Number(job.copied) || 0) + '，已存在 ' + (Number(job.skipped) || 0);
+      else if (job.status === 'done') detail += ' · 新同步 ' + (Number(job.copied) || 0) + '，跳过 ' + (Number(job.skipped) || 0) + '（空会话/超大会话/已存在）';
       else if (job.status === 'conflict') detail += ' · ' + (Number(job.conflicts) || 1) + ' 个会话已分叉，已保留双方内容';
       else if (job.status === 'partial') detail += ' · 有 ' + ((Number(job.failed) || 0) + (Number(job.partial) || 0)) + ' 项需要留意';
       else if (job.status === 'error') detail += ' · ' + (job.error || '同步任务异常中断，请稍后重新同步');
@@ -10527,6 +10576,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       sessionsPane.dataset.built = '1';
       sessionsPane.innerHTML =
         '<div class="wbs-pcard">' +
+        '<div class="wbs-sess-search-row">' +
+        '<input class="wbs-sess-search" id="wbs-sess-search" type="search" placeholder="搜索全部账号的会话内容…" aria-label="搜索全部账号的会话内容" autocomplete="off" spellcheck="false">' +
+        '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-search-clear" title="清除搜索" hidden>清除搜索</button>' +
+        '<span class="wbs-sess-search-status" id="wbs-sess-search-status" role="status" aria-live="polite"></span>' +
+        '</div>' +
+        '<div class="wbs-sess-search-results" id="wbs-sess-search-results" hidden></div>' +
         '<div class="wbs-sess-filters">' +
         '<div class="wbs-sess-filter-row wbs-sess-account-filter"><span class="wbs-sess-flabel">账号</span><select class="wbs-sess-select" id="wbs-sess-account-select" title="选择要查看的账号"><option value="">加载中…</option></select></div>' +
         '<div class="wbs-sess-filter-row wbs-sess-size-filter"><span class="wbs-sess-flabel">大小</span><div class="wbs-usage-segment wbs-sess-seg" id="wbs-sess-size-seg" role="group" aria-label="筛选会话大小">' +
@@ -10542,7 +10597,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '</div></div>' +
         '</div>' +
         '<div class="wbs-sess-toolbar">' +
-        '<button class="wbs-sess-auto-all" type="button" id="wbs-sess-auto-all" role="checkbox" aria-checked="false" aria-label="自动同步所有会话" title="切换账号时自动同步当前账号的所有会话，包括之后新增的会话">' +
+        '<button class="wbs-sess-auto-all" type="button" id="wbs-sess-auto-all" role="checkbox" aria-checked="false" aria-label="自动同步所有会话" title="切换账号时自动同步当前账号的所有会话，包括之后新增的会话；超过 100 MB 的会话自动跳过，可手动同步">' +
         '<span class="wbs-sess-auto-all-box" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="12" height="12" rx="2"/><path class="wbs-sess-auto-all-check" d="m4.5 8 2.2 2.2L11.5 5.5"/></svg></span>' +
         '<span class="wbs-sess-auto-all-label">自动同步所有会话</span>' +
         '</button>' +
@@ -10550,9 +10605,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<span class="wbs-sess-auto-all-box" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="12" height="12" rx="2"/><path class="wbs-sess-auto-all-check" d="m4.5 8 2.2 2.2L11.5 5.5"/></svg></span>' +
         '<span class="wbs-sess-auto-all-label">同步定时任务</span>' +
         '</button>' +
+        '<button class="wbs-sess-auto-all" type="button" id="wbs-sess-shared-pool" role="checkbox" aria-checked="false" aria-label="共享会话池" title="所有账号共用同一套会话和工作区，切换账号时只转移归属，不复制文件">' +
+        '<span class="wbs-sess-auto-all-box" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="12" height="12" rx="2"/><path class="wbs-sess-auto-all-check" d="m4.5 8 2.2 2.2L11.5 5.5"/></svg></span>' +
+        '<span class="wbs-sess-auto-all-label">共享会话池</span>' +
+        '</button>' +
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-batch">批量操作</button>' +
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-import" title="从加密文件导入会话">' + IMPORT_ICON + '<span>导入</span></button>' +
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-duplicates" title="检查重复同步副本">重复副本</button>' +
+        '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-purge" title="永久清理官方客户端已标记删除的会话">清理已删除</button>' +
         '<span class="wbs-sess-count" id="wbs-sess-count"></span>' +
         '<div class="wbs-sess-batchbar" id="wbs-sess-batchbar" style="display:none">' +
         '<button class="wbs-sess-bbtn wbs-sess-check-all" type="button" id="wbs-sess-check-all">全选</button>' +
@@ -10695,20 +10755,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         sel.innerHTML = html;
         // 恢复当前筛选：uid=undefined(当前账号,value="") / ''(全部,value="*") / 具体 uid
         sel.value = sessionsState.uid === '' ? '*' : (sessionsState.uid || '');
-        sel.addEventListener('change', function () {
+        sel.onchange = function () {
           var v = sel.value;
           // 约定：空字符串=当前账号(不传 uid)，星号→传空串=全部账号
           sessionsState.uid = (v === '') ? undefined : (v === '*' ? '' : v);
           sessionsState.selected = {};
           loadSessions();
-        });
+          if (sessionsState.searchQuery) scheduleSessionSearch(0);
+        };
       }).catch(function () {});
     }
 
     function canRefreshSessions() {
       return alive && state.open && !document.hidden && sessionsPane && sessionsPane.classList.contains('active') &&
         !sessionsState.batchMode && !Object.keys(sessionsState.selected || {}).some(function (id) { return sessionsState.selected[id]; }) &&
-        !sessionsState.autoCopyAllBusy && !sessionsState.autoSyncAutomationsBusy &&
+        !sessionsState.autoCopyAllBusy && !sessionsState.autoSyncAutomationsBusy && !sessionsState.sharedPoolBusy &&
         !(sessionsState.exportJob && sessionsState.exportJob.running) &&
         !(sessionsState.autoCopyJob && /^(queued|running)$/.test(sessionsState.autoCopyJob.status)) &&
         !Array.from(root.querySelectorAll('.wbs-modal-mask, .wbs-panel-modal-mask')).some(function (mask) {
@@ -10725,7 +10786,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!listEl) return;
       var silent = !!(options && options.silent);
       if (silent && (!canRefreshSessions() || sessionsState.loading)) return;
-      var snapshot = silent ? JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.autoCopyAll]) : null;
+      var snapshot = silent ? JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.autoCopyAll, !!(sessionsState.sharedPool && sessionsState.sharedPool.enabled)]) : null;
       var serial = sessionsState.readSerial = (sessionsState.readSerial || 0) + 1;
       sessionsState.loading = true;
       if (!silent) listEl.innerHTML = '<div class="wbs-empty">加载中…</div>';
@@ -10735,10 +10796,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return api(url).then(function (d) {
         if (!alive || serial !== sessionsState.readSerial || (silent && !canRefreshSessions())) return;
         // A local rule toggle may finish before this older read returns.
-        if (silent && snapshot !== JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.autoCopyAll])) return;
+        if (silent && snapshot !== JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.autoCopyAll, !!(sessionsState.sharedPool && sessionsState.sharedPool.enabled)])) return;
         var nextList = (d && d.sessions) || [];
         var nextAutoCopy = (d && d.autoCopy) || null;
-        if (silent && snapshot === JSON.stringify([nextList, d && d.totalBytes, nextAutoCopy, !!(d && d.autoCopyAll)])) return;
+        if (silent && snapshot === JSON.stringify([nextList, d && d.totalBytes, nextAutoCopy, !!(d && d.autoCopyAll), !!(d && d.sharedPool && d.sharedPool.enabled)])) return;
         // Capture at response time so scrolling during the request is retained.
         var listScroll = listEl.scrollTop, bodyScroll = body.scrollTop;
         // 任务会话（is_playground=1）保留在列表中，由渲染层归入「任务」分组展示与操作。
@@ -10746,6 +10807,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         sessionsState.totalBytes = d && d.totalBytes;
         sessionsState.autoCopy = nextAutoCopy;
         sessionsState.autoCopyAll = !!(d && d.autoCopyAll);
+        sessionsState.sharedPool = (d && d.sharedPool) || { enabled: false };
         if (!silent) {
           sessionsState.selected = {};
           sessionsState.wsExpanded = {};
@@ -10770,6 +10832,162 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
     }
 
+    function searchRangeFrom() {
+      var range = sessionsState.range || 'all';
+      if (range === 'today') { var d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); }
+      if (range === '7d') return Date.now() - 7 * 24 * 3600 * 1000;
+      if (range === '30d') return Date.now() - 30 * 24 * 3600 * 1000;
+      return 0;
+    }
+    function setSessionSearchStatus(text) {
+      var node = sessionsPane && sessionsPane.querySelector('#wbs-sess-search-status');
+      if (node) node.textContent = text || '';
+    }
+    function clearSessionSearch() {
+      if (sessionsState.searchTimer) { clearTimeout(sessionsState.searchTimer); sessionsState.searchTimer = null; }
+      sessionsState.searchSerial++;
+      sessionsState.searchQuery = '';
+      sessionsState.searchResults = [];
+      sessionsState.searching = false;
+      var input = sessionsPane && sessionsPane.querySelector('#wbs-sess-search');
+      if (input && input.value) input.value = '';
+      var clearBtn = sessionsPane && sessionsPane.querySelector('#wbs-sess-search-clear');
+      if (clearBtn) clearBtn.hidden = true;
+      var box = sessionsPane && sessionsPane.querySelector('#wbs-sess-search-results');
+      if (box) { box.hidden = true; box.innerHTML = ''; }
+      var list = sessionsPane && sessionsPane.querySelector('#wbs-sess-list');
+      if (list) list.hidden = false;
+      setSessionSearchStatus('');
+    }
+    function scheduleSessionSearch(delay) {
+      if (sessionsState.searchTimer) clearTimeout(sessionsState.searchTimer);
+      sessionsState.searchTimer = setBuildTimeout(runSessionSearch, typeof delay === 'number' ? delay : 300);
+    }
+    function runSessionSearch() {
+      if (!sessionsPane) return;
+      sessionsState.searchTimer = null;
+      var input = sessionsPane.querySelector('#wbs-sess-search');
+      var raw = input ? String(input.value || '') : '';
+      var q = raw.trim();
+      var clearBtn = sessionsPane.querySelector('#wbs-sess-search-clear');
+      if (clearBtn) clearBtn.hidden = !raw;
+      if (!q) { clearSessionSearch(); return; }
+      if (q.length > 200) { setSessionSearchStatus('搜索关键词过长'); return; }
+      sessionsState.searchQuery = q;
+      var serial = ++sessionsState.searchSerial;
+      sessionsState.searching = true;
+      setSessionSearchStatus('搜索中…');
+      var url = '/api/search?q=' + encodeURIComponent(q) + '&limit=50';
+      if (sessionsState.uid) url += '&account=' + encodeURIComponent(sessionsState.uid);
+      var from = searchRangeFrom();
+      if (from) url += '&from=' + from;
+      api(url).then(function (result) {
+        if (!alive || serial !== sessionsState.searchSerial || !sessionsState.searchQuery) return;
+        sessionsState.searching = false;
+        sessionsState.searchResults = (result && result.results) || [];
+        sessionsState.searchState = String(result && result.state || '');
+        sessionsState.searchMode = String(result && result.mode || '');
+        sessionsState.searchIndexed = Number(result && result.indexed) || 0;
+        sessionsState.searchSessions = Number(result && result.sessions) || 0;
+        sessionsState.searchHitTotal = Number(result && result.total) || 0;
+        renderSessionSearchResults();
+      }).catch(function (error) {
+        if (!alive || serial !== sessionsState.searchSerial) return;
+        sessionsState.searching = false;
+        setSessionSearchStatus('搜索失败：' + (error.message || error));
+      });
+    }
+    function openSessionSearchResult(id, uid) {
+      var sessionId = String(id || '').trim();
+      if (!sessionId) return;
+      // 共享池内所有会话都属于当前账号，索引里的旧 uid 不应再触发切号。
+      if (isSharedPoolEnabledUI()) {
+        openCopiedSession(sessionId);
+        return;
+      }
+      var owner = String(uid || '').trim();
+      var currentUid = String(sessionsState.currentUid || (state.current && state.current.uid) || '');
+      if (!owner || owner === currentUid) {
+        openCopiedSession(sessionId);
+        return;
+      }
+      try {
+        sessionStorage.setItem(SEARCH_OPEN_KEY, JSON.stringify({ id: sessionId, at: Date.now() }));
+      } catch (_) {
+        toast('无法自动打开其他账号的会话，请先切换到该账号', true, root);
+        return;
+      }
+      toast('正在切换到会话所属账号…', false, root);
+      api('/api/switch', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ uid: owner, reload: true }),
+      }).catch(function (error) {
+        try { sessionStorage.removeItem(SEARCH_OPEN_KEY); } catch (_) {}
+        toast('切换失败：' + (error.message || error), true, root);
+      });
+    }
+    function renderSessionSearchResults() {
+      var box = sessionsPane && sessionsPane.querySelector('#wbs-sess-search-results');
+      var list = sessionsPane && sessionsPane.querySelector('#wbs-sess-list');
+      if (!box || !list) return;
+      var q = sessionsState.searchQuery;
+      if (!q) { box.hidden = true; box.innerHTML = ''; list.hidden = false; setSessionSearchStatus(''); return; }
+      list.hidden = true;
+      box.hidden = false;
+      var status = '';
+      if (sessionsState.searchState === 'building') {
+        status = '索引构建中，结果可能不完整' + (sessionsState.searchIndexed ? '（已索引 ' + sessionCopyCountText(sessionsState.searchIndexed) + ' 个会话）' : '');
+      } else if (sessionsState.searchState === 'degraded') {
+        status = '索引不可用';
+      } else if (sessionsState.searchMode === 'simple') {
+        status = '简单匹配（仅标题/工作区） · 共 ' + sessionCopyCountText(sessionsState.searchHitTotal) + ' 条结果';
+      } else {
+        status = '共 ' + sessionCopyCountText(sessionsState.searchHitTotal) + ' 条结果';
+      }
+      setSessionSearchStatus(status);
+      var results = sessionsState.searchResults || [];
+      if (!results.length) {
+        var emptyText = sessionsState.searchState === 'degraded' ? '索引不可用，暂时无法检索会话内容'
+          : (sessionsState.searchState === 'building' ? '索引构建中，请稍后重试' : '没有匹配的会话');
+        box.innerHTML = '<div class="wbs-sess-search-empty">' + esc(emptyText) + '</div>';
+        return;
+      }
+      var groups = {}, order = [];
+      results.forEach(function (item) {
+        if (!item || !item.sessionId) return;
+        var uid = String(item.uid || '');
+        var cwd = String(item.cwd || '');
+        var key = uid + '::' + cwd;
+        if (!groups[key]) { groups[key] = { uid: uid, cwd: cwd, items: [] }; order.push(key); }
+        groups[key].items.push(item);
+      });
+      var html = '';
+      order.forEach(function (key) {
+        var group = groups[key];
+        html += '<div class="wbs-sess-search-group">' +
+          '<div class="wbs-sess-search-group-head">' +
+          '<span class="wbs-sess-search-group-name" title="' + escAttr(group.cwd) + '">' + esc(sessionCopyAccountLabel(group.uid)) + (group.cwd ? ' · ' + esc(shortWs(group.cwd)) : '') + '</span>' +
+          '<span class="wbs-sess-group-count">' + group.items.length + '</span>' +
+          '</div>';
+        group.items.forEach(function (item) {
+          var title = item.customTitle || item.title || '(无标题)';
+          html += '<button class="wbs-sess-search-hit" type="button" data-search-id="' + escAttr(item.sessionId) + '" data-search-uid="' + escAttr(item.uid || '') + '" title="打开会话">' +
+            '<span class="wbs-sess-search-hit-title">' + esc(title) + '</span>' +
+            '<span class="wbs-sess-search-hit-snippet">' + esc(item.snippet || '') + '</span>' +
+            '<span class="wbs-sess-search-hit-meta">' + esc(fmtHumanTime(item.updatedAt)) + '</span>' +
+            '</button>';
+        });
+        html += '</div>';
+      });
+      box.innerHTML = html;
+      box.onclick = function (event) {
+        var hit = event.target && event.target.closest ? event.target.closest('.wbs-sess-search-hit') : null;
+        if (!hit) return;
+        event.preventDefault();
+        openSessionSearchResult(hit.getAttribute('data-search-id'), hit.getAttribute('data-search-uid'));
+      };
+    }
+
     function loadAutomationSyncSetting() {
       api('/api/automations/auto-sync').then(function (result) {
         sessionsState.autoSyncAutomations = !!(result && result.enabled);
@@ -10791,6 +11009,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!listEl) return;
       updateAutoCopyAllButton();
       if (typeof updateAutomationSyncButton === 'function') updateAutomationSyncButton();
+      if (typeof updateSharedPoolButton === 'function') updateSharedPoolButton();
       if (!filteredSessions().length) {
         listEl.innerHTML = '<div class="wbs-empty">当前筛选下没有会话</div>';
         updateSessionSummary(countEl);
@@ -10800,11 +11019,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // [会话单条同步] 行内即时同步按钮：无需进批量模式，点击直接打开目标账号弹窗。
       // SVG 内联保持自包含（测试 VM 按 renderSessions 源码切片执行，闭包外变量不可见）。
       function sessSyncButton(s) {
+        if (isSharedPoolEnabledUI()) return '';
         return '<button class="wbs-sess-sync" type="button" data-id="' + escAttr(s.id) + '" title="同步到其他账号" aria-label="同步到其他账号">' +
           '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3l4 4-4 4"/><path d="M20 7H8"/><path d="M8 21l-4-4 4-4"/><path d="M4 17h12"/></svg></button>';
       }
       function autoCopyButton(kind, key, uid, enabled, inherited) {
-        if (sessionsState.autoCopyAll || !canEditAutoCopy(uid)) return '';
+        if (isSharedPoolEnabledUI() || sessionsState.autoCopyAll || !canEditAutoCopy(uid)) return '';
         var title = inherited ? '随空间自动同步' : (enabled ? '取消自动同步' : '切换账号时自动同步');
         var disabled = inherited ? ' disabled' : '';
         return '<button class="wbs-sess-auto' + (enabled ? ' active' : '') + (inherited ? ' inherited' : '') + '" type="button" data-auto-kind="' + kind + '" data-auto-key="' + escAttr(key) + '" data-auto-uid="' + escAttr(uid) + '" aria-label="' + escAttr(title) + '" title="' + escAttr(title) + '" aria-pressed="' + (enabled ? 'true' : 'false') + '"' + disabled + '><span class="wbs-sess-auto-label">自动同步</span><span class="wbs-sess-auto-switch' + (enabled ? ' on' : '') + '" aria-hidden="true"><span></span></span></button>';
@@ -10897,17 +11117,41 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function updateSessionSummary(countEl) {
       if (!countEl) return;
       countEl.innerHTML = '<span class="wbs-sess-summary-tag">共 <strong>' + sessionCopyCountText(filteredSessions().length) + '</strong> 个会话</span>' +
-        '<span class="wbs-sess-summary-tag wbs-sess-summary-auto">自动同步 <strong>' + sessionCopyCountText(activeAutoCopyCount()) + '</strong></span>' +
+        (isSharedPoolEnabledUI()
+          ? '<span class="wbs-sess-summary-tag wbs-sess-summary-auto">' + esc('共享池') + ' <strong>' + esc('单份存储') + '</strong></span>'
+          : '<span class="wbs-sess-summary-tag wbs-sess-summary-auto">自动同步 <strong>' + sessionCopyCountText(activeAutoCopyCount()) + '</strong></span>') +
         '<span class="wbs-sess-summary-tag wbs-sess-summary-size" title="所选账号全部会话的大小，不受时间和大小筛选影响">总大小 <strong>' + sessionCopySizeText(sessionsState.totalBytes) + '</strong></span>';
+    }
+    function isSharedPoolEnabledUI() {
+      return !!(sessionsState.sharedPool && sessionsState.sharedPool.enabled);
     }
     function updateAutoCopyAllButton() {
       if (!sessionsPane) return;
       var button = sessionsPane.querySelector('#wbs-sess-auto-all');
       if (!button) return;
+      var poolEnabled = isSharedPoolEnabledUI();
       var enabled = !!sessionsState.autoCopyAll;
-      button.disabled = !!sessionsState.batchMode || !!sessionsState.autoCopyAllBusy;
+      button.style.display = poolEnabled ? 'none' : '';
+      button.disabled = poolEnabled || !!sessionsState.batchMode || !!sessionsState.autoCopyAllBusy;
       button.classList.toggle('active', enabled);
       button.setAttribute('aria-checked', enabled ? 'true' : 'false');
+    }
+    function updateSharedPoolButton() {
+      if (!sessionsPane) return;
+      var button = sessionsPane.querySelector('#wbs-sess-shared-pool');
+      if (!button) return;
+      if (sessionsState.sharedPool && sessionsState.sharedPool.supported === false) {
+        button.style.display = 'none';
+        return;
+      }
+      button.style.display = '';
+      var enabled = isSharedPoolEnabledUI();
+      button.disabled = !!sessionsState.batchMode || !!sessionsState.sharedPoolBusy;
+      button.classList.toggle('active', enabled);
+      button.setAttribute('aria-checked', enabled ? 'true' : 'false');
+      button.setAttribute('title', enabled
+        ? '共享池已开启，自动同步已停用；点击关闭（不会改动会话数据）'
+        : '所有账号共用同一套会话和工作区，切换账号时只转移归属，不复制文件');
     }
     function updateAutomationSyncButton() {
       if (!sessionsPane) return;
@@ -10956,13 +11200,109 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         sessionsState.autoCopyAll = !!(response && response.autoCopyAll);
         sessionsState.autoCopyAllBusy = false;
         renderSessions();
-        toast(sessionsState.autoCopyAll ? '已开启自动同步所有会话' : '已关闭自动同步所有会话', false, root);
+        toast(sessionsState.autoCopyAll ? '已开启自动同步所有会话（超过 100 MB 的会话自动跳过）' : '已关闭自动同步所有会话', false, root);
       }).catch(function (e) {
         sessionsState.autoCopyAll = previous;
         sessionsState.autoCopyAllBusy = false;
         renderSessions();
         toast('自动同步所有会话设置失败: ' + (e.message || e), true, root);
       });
+    }
+    function toggleSharedPool(enabled) {
+      if (!sessionsPane || sessionsState.sharedPoolBusy) return;
+      var titleEl = sessionsPane.querySelector('#wbs-sess-modal-title');
+      var body = sessionsPane.querySelector('#wbs-sess-modal-body');
+      var okBtn = sessionsPane.querySelector('#wbs-sess-modal-ok');
+      var cancelBtn = sessionsPane.querySelector('#wbs-sess-modal-cancel');
+      sessionsState.sharedPoolBusy = true;
+      updateSharedPoolButton();
+      if (enabled && titleEl && body && okBtn) {
+        titleEl.textContent = '正在开启共享会话池…';
+        body.textContent = '正在备份、合并重复副本和重复工作区，并迁移会话归属，请稍候…';
+        okBtn.textContent = '正在开启共享会话池…';
+        okBtn.disabled = true;
+        okBtn.classList.add('is-loading');
+        okBtn.setAttribute('aria-busy', 'true');
+        // 开启过程包含备份与删除，不能中途关闭弹窗让人误以为已取消。
+        if (cancelBtn) cancelBtn.disabled = true;
+        showSessModal(true);
+        if (cancelBtn) cancelBtn.focus();
+      }
+      api('/api/sessions/shared-pool', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          enabled: !!enabled,
+          confirm: enabled === true,
+          keepSessionId: enabled ? acSwitchConversationId() : '',
+        }),
+      }).then(function (result) {
+        sessionsState.sharedPoolBusy = false;
+        sessionsState.sharedPool = (result && result.sharedPool) || { enabled: !!enabled };
+        if (enabled) sessionsState.autoCopyAll = false;
+        updateSharedPoolButton();
+        updateAutoCopyAllButton();
+        renderSessions();
+        updateSessCount();
+        if (enabled) {
+          var deduped = (result && result.deduped) || {};
+          var removed = Number(deduped.removed) || 0;
+          var freed = sessionCopySizeText(Number(deduped.freedBytes) || 0);
+          var spaceMerged = Number(result && result.migrated && result.migrated.spaceDedupe && result.migrated.spaceDedupe.removed) || 0;
+          toast('已开启共享会话池' +
+            (removed ? '（合并 ' + removed + ' 个重复副本，释放 ' + freed + '）' : '') +
+            (spaceMerged ? '；合并 ' + spaceMerged + ' 个重复工作区' : ''), false, root);
+        } else {
+          toast('已关闭共享会话池；会话数据未改动', false, root);
+        }
+        showSessModal(false);
+        if (cancelBtn) cancelBtn.disabled = false;
+        if (okBtn) {
+          okBtn.classList.remove('is-loading');
+          okBtn.removeAttribute('aria-busy');
+          okBtn.disabled = false;
+        }
+        if (enabled && result && result.openSessionId) {
+          setBuildTimeout(function () { openCopiedSession(result.openSessionId); }, 800);
+        }
+        if (enabled) {
+          // 开启后所有会话已归到当前账号，切回「当前账号」筛选避免看到空列表。
+          sessionsState.uid = undefined;
+          var accountSelect = sessionsPane && sessionsPane.querySelector('#wbs-sess-account-select');
+          if (accountSelect) accountSelect.value = '';
+        }
+        loadSessions();
+      }).catch(function (e) {
+        sessionsState.sharedPoolBusy = false;
+        updateSharedPoolButton();
+        if (cancelBtn) cancelBtn.disabled = false;
+        toast((enabled ? '开启共享池失败: ' : '关闭共享池失败: ') + (e.message || e), true, root);
+        // 失败后恢复为可重试的确认弹窗，而不是停在“正在开启”的文案上。
+        if (enabled) confirmSharedPoolEnable();
+      });
+    }
+    function confirmSharedPoolEnable() {
+      if (!sessionsPane || sessionsState.sharedPoolBusy) return;
+      var titleEl = sessionsPane.querySelector('#wbs-sess-modal-title');
+      var body = sessionsPane.querySelector('#wbs-sess-modal-body');
+      var okBtn = sessionsPane.querySelector('#wbs-sess-modal-ok');
+      var cancelBtn = sessionsPane.querySelector('#wbs-sess-modal-cancel');
+      if (!titleEl || !body || !okBtn || !cancelBtn) return;
+      titleEl.textContent = '开启共享会话池';
+      body.innerHTML =
+        '<div>' + esc('开启后，所有账号共用同一套会话和工作区：切换账号只转移会话归属，不复制文件，磁盘只保留一份。') + '</div>' +
+        '<div>' + esc('首次开启会先备份 workbuddy.db 和 meta.json，然后合并历史同步产生的重复副本（每组保留一份），并删除其余副本的数据库记录和消息文件。此操作不可撤销。') + '</div>' +
+        '<div>' + esc('同一项目路径下由多个账号产生的重复工作区也会自动合并，保留一条并重新关联会话。') + '</div>' +
+        '<div>' + esc('分支副本会保留为独立会话；WorkBuddy 云端可能看到会话在不同账号间转移，属预期行为。如果云端同步异常，可用备份恢复。') + '</div>' +
+        '<div>' + esc('开启后，自动同步所有会话和会话复制操作将停用。') + '</div>';
+      okBtn.textContent = '备份并开启';
+      okBtn.disabled = false;
+      okBtn.classList.remove('is-loading');
+      okBtn.removeAttribute('aria-busy');
+      if (cancelBtn) cancelBtn.disabled = false;
+      showSessModal(true);
+      okBtn.onclick = function () { toggleSharedPool(true); };
+      cancelBtn.focus();
     }
     function shortWs(w) {
       var parts = String(w || '').replace(/\\/g, '/').split('/').filter(Boolean);
@@ -11102,7 +11442,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var ex = sessionsPane.querySelector('#wbs-sess-export');
       var dl = sessionsPane.querySelector('#wbs-sess-delete');
       var da = sessionsPane.querySelector('#wbs-sess-delete-all');
-      if (cp) cp.style.display = n ? '' : 'none';
+      var poolEnabled = isSharedPoolEnabledUI();
+      if (cp) cp.style.display = n && !poolEnabled ? '' : 'none';
       if (ex) ex.style.display = n ? '' : 'none';
       if (dl) dl.style.display = n ? '' : 'none';
       if (da) da.style.display = n ? '' : 'none';
@@ -11139,14 +11480,28 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 批量模式保留顶部筛选和工具栏，禁用控件并在下方显示批量操作。
     function setSessBatchBar(on) {
       var bar = sessionsPane.querySelector('#wbs-sess-batchbar');
-      sessionsPane.querySelectorAll('.wbs-sess-filters button,.wbs-sess-filters select,#wbs-sess-batch,#wbs-sess-import,#wbs-sess-duplicates').forEach(function (control) {
+      sessionsPane.querySelectorAll('.wbs-sess-filters button,.wbs-sess-filters select,#wbs-sess-batch,#wbs-sess-import,#wbs-sess-duplicates,#wbs-sess-purge,#wbs-sess-search,#wbs-sess-search-clear').forEach(function (control) {
         control.disabled = !!on;
       });
       updateAutoCopyAllButton();
+      if (typeof updateSharedPoolButton === 'function') updateSharedPoolButton();
       if (bar) bar.style.display = on ? 'flex' : 'none';
     }
 
     function wireSessionsPane() {
+      var searchInput = sessionsPane.querySelector('#wbs-sess-search');
+      var searchClear = sessionsPane.querySelector('#wbs-sess-search-clear');
+      if (searchInput) {
+        searchInput.addEventListener('input', function () { scheduleSessionSearch(300); });
+        searchInput.addEventListener('keydown', function (event) {
+          if (event.key === 'Escape') { event.preventDefault(); clearSessionSearch(); }
+          if (event.key === 'Enter') { event.preventDefault(); scheduleSessionSearch(0); }
+        });
+      }
+      if (searchClear) searchClear.addEventListener('click', function () {
+        clearSessionSearch();
+        if (searchInput) searchInput.focus();
+      });
       var exportCard = sessionsPane.querySelector('#wbs-sess-export-progress');
       if (exportCard) {
         sessionsState.exportModal = exportCard;
@@ -11216,6 +11571,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           toggleAutomationSync(autoAutomationBtn.getAttribute('aria-checked') !== 'true');
         });
       }
+      var sharedPoolBtn = sessionsPane.querySelector('#wbs-sess-shared-pool');
+      if (sharedPoolBtn) {
+        sharedPoolBtn.addEventListener('click', function () {
+          if (sessionsState.sharedPoolBusy) return;
+          if (isSharedPoolEnabledUI()) toggleSharedPool(false);
+          else confirmSharedPoolEnable();
+        });
+      }
       // 时间 Segment 组件
       var rangeSeg = sessionsPane.querySelector('#wbs-sess-range-seg');
       if (rangeSeg) {
@@ -11231,6 +11594,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           sessionsState.selected = {};
           sessionsState.wsExpanded = {};
           loadSessions();
+          if (sessionsState.searchQuery) scheduleSessionSearch(0);
         });
       }
       // 批量操作：禁用顶部控件，退出通过「取消」按钮。
@@ -11352,6 +11716,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       var duplicatesBtn = sessionsPane.querySelector('#wbs-sess-duplicates');
       if (duplicatesBtn) duplicatesBtn.addEventListener('click', openSessionDuplicatesModal);
+      var purgeBtn = sessionsPane.querySelector('#wbs-sess-purge');
+      if (purgeBtn) purgeBtn.addEventListener('click', openPurgeDeletedModal);
       // 删除选中（批量栏按钮）：直接弹删除确认框（真实删除，弹窗内已警示不可恢复）
       var delBtn = sessionsPane.querySelector('#wbs-sess-delete');
       if (delBtn) {
@@ -11594,6 +11960,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 迁移弹窗：选目标账号
     // 复制弹窗：选目标账号（复制，非迁移——原会话保留）
     function openCopyModal(ids) {
+      if (isSharedPoolEnabledUI()) {
+        toast('共享会话池已开启，所有账号已共用同一份会话，无需复制', true, root);
+        return;
+      }
       var titleEl = sessionsPane.querySelector('#wbs-sess-modal-title');
       var body = sessionsPane.querySelector('#wbs-sess-modal-body');
       var okBtn = sessionsPane.querySelector('#wbs-sess-modal-ok');
@@ -11654,6 +12024,57 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
     }
     // 删除弹窗：确认框（真实删除，弹窗内警示不可恢复）
+    function openPurgeDeletedModal() {
+      var titleEl = sessionsPane.querySelector('#wbs-sess-modal-title');
+      var body = sessionsPane.querySelector('#wbs-sess-modal-body');
+      var okBtn = sessionsPane.querySelector('#wbs-sess-modal-ok');
+      var cancelBtn = sessionsPane.querySelector('#wbs-sess-modal-cancel');
+      if (!titleEl || !body || !okBtn || !cancelBtn) return;
+      var pending = false;
+      titleEl.textContent = '永久清理已删除会话？';
+      body.textContent = '官方客户端的“删除”只写入 deleted_at 标记，会话行和消息/附件文件仍留在本机。此操作会永久删除这些已标记删除的会话及其本地文件，不可恢复；正常会话不受影响。';
+      okBtn.textContent = '永久清理';
+      okBtn.disabled = false;
+      okBtn.classList.remove('is-loading');
+      okBtn.removeAttribute('aria-busy');
+      showSessModal(true);
+      var submit = function () {
+        if (pending) return;
+        pending = true;
+        okBtn.disabled = true;
+        okBtn.textContent = '清理中…';
+        okBtn.classList.add('is-loading');
+        okBtn.setAttribute('aria-busy', 'true');
+        var targetUid = sessionsState.uid === undefined ? sessionsState.currentUid : sessionsState.uid;
+        api('/api/sessions/purge-deleted', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ uid: targetUid || '' }),
+        }).then(function (result) {
+          var purged = Number(result && result.purged) || 0;
+          if (!purged) toast('没有需要清理的已删除会话', false, root);
+          else toast('已永久清理 ' + purged + ' 个会话（' + (Number(result.filesRemoved) || 0) + ' 项文件）', false, root);
+          if (okBtn.onclick === submit) showSessModal(false);
+          loadSessions();
+        }).catch(function (error) {
+          var message = String((error && error.message) || error);
+          if (message === 'not found' || (error && error.payload && error.payload.error === 'not found')) {
+            toast('当前 daemon 还是旧版本，未加载清理接口。请完全退出并重新打开 WorkDaddy 后重试。', true, root);
+            return;
+          }
+          toast('清理失败: ' + message, true, root);
+        }).finally(function () {
+          pending = false;
+          if (okBtn.onclick === submit) {
+            okBtn.classList.remove('is-loading');
+            okBtn.removeAttribute('aria-busy');
+            okBtn.disabled = false;
+            okBtn.textContent = '永久清理';
+          }
+        });
+      };
+      okBtn.onclick = submit;
+      cancelBtn.focus();
+    }
     function openDeleteModal(ids, allAccounts) {
       ids = ids.slice();
       var scope = allAccounts ? 'lineage' : 'selected';
@@ -11734,6 +12155,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return filteredSessions().filter(function (s) { return sessionsState.selected[s.id]; }).map(function (s) { return s.id; });
     }
     function showSessModal(show) {
+      // 共享池开启包含备份和删除，进行中禁止用遮罩/Esc 关闭弹窗。
+      if (!show && sessionsState && sessionsState.sharedPoolBusy) return;
       var mask = sessionsPane.querySelector('#wbs-sess-modal');
       if (mask) mask.style.display = show ? '' : 'none';
       if (!show) {
@@ -12543,7 +12966,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       syncSleepState();
     }
 
-      // 关于 pane：项目信息卡 + 简洁的错误诊断开关 + 版本
+      // 关于 pane：项目信息卡 + 本地错误诊断开关 + 版本
     function buildAboutPane() {
       if (!aboutPane) return;
       aboutPane.dataset.built = '1';
@@ -12563,14 +12986,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<div class="wbs-pcard wbs-about-hero">' +
           '<div class="wbs-about-name-row"><span class="wbs-about-brand"><img class="wbs-about-logo" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMDI0IiBoZWlnaHQ9IjEwMjQiIHZpZXdCb3g9IjAgMCAxMDI0IDEwMjQiIGZpbGw9Im5vbmUiPgogIDwhLS0gU3F1YXJlIG1hc3RlciwgYmFzZWQgb24gdGhlIHdlYnNpdGUncyBvcmlnaW5hbCBmbG9hdGluZyByb2JvdC4gLS0+CiAgPGRlZnM+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImJhY2tncm91bmQiIHgxPSIxNjAiIHkxPSIwIiB4Mj0iODkwIiB5Mj0iMTEwMCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjMzQzNjNkIi8+PHN0b3Agb2Zmc2V0PSIuNSIgc3RvcC1jb2xvcj0iIzE3MTgxZCIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzA1MDUwNiIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0ic2hlbGwtc2lkZSIgeDE9IjQ5MCIgeTE9IjMxNSIgeDI9Ijg4NSIgeTI9IjkxMCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjZTNlNmRhIi8+PHN0b3Agb2Zmc2V0PSIuNDgiIHN0b3AtY29sb3I9IiNiNWJkYWUiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiM4Yjk3ODUiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgICA8cmFkaWFsR3JhZGllbnQgaWQ9InNoZWxsIiBjeD0iMCIgY3k9IjAiIHI9IjEiIGdyYWRpZW50VHJhbnNmb3JtPSJ0cmFuc2xhdGUoMzAxIDM5MSkgcm90YXRlKDQ4KSBzY2FsZSg3NjIgOTA5KSIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjZmZmZWY3Ii8+PHN0b3Agb2Zmc2V0PSIuNDgiIHN0b3AtY29sb3I9IiNlZWVlZTkiLz48c3RvcCBvZmZzZXQ9Ii44MyIgc3RvcC1jb2xvcj0iI2RjZTBkNCIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iI2I3YzBhYyIvPgogICAgPC9yYWRpYWxHcmFkaWVudD4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iYW50ZW5uYSIgeDE9IjQ2MSIgeTE9IjE1NyIgeDI9IjUwNiIgeTI9IjMxMiIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjZmZmZWY3Ii8+PHN0b3Agb2Zmc2V0PSIuNiIgc3RvcC1jb2xvcj0iI2VlZWVlOSIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iI2JhYzNiMCIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iZXllcyIgeDE9IjI4MCIgeTE9IjQyMCIgeDI9IjU1OCIgeTI9IjYxMCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjNDY1NDQzIi8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjNjg3MjY3Ii8+CiAgICA8L2xpbmVhckdyYWRpZW50PgogICAgPGxpbmVhckdyYWRpZW50IGlkPSJyaW0iIHgxPSIzMTEiIHkxPSIyOTUiIHgyPSI3OTYiIHkyPSI4NzgiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj4KICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iI2ZmZiIgc3RvcC1vcGFjaXR5PSIuODUiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNmZmYiIHN0b3Atb3BhY2l0eT0iLjA0Ii8+CiAgICA8L2xpbmVhckdyYWRpZW50PgogICAgPGZpbHRlciBpZD0icm9ib3Qtc2hhZG93IiB4PSItMzAlIiB5PSItMzAlIiB3aWR0aD0iMTcwJSIgaGVpZ2h0PSIxODAlIj4KICAgICAgPGZlRHJvcFNoYWRvdyBkeD0iOCIgZHk9IjI3IiBzdGREZXZpYXRpb249IjIyIiBmbG9vZC1jb2xvcj0iIzI0MzMxZiIgZmxvb2Qtb3BhY2l0eT0iLjI1Ii8+CiAgICA8L2ZpbHRlcj4KICA8L2RlZnM+CiAgPGRlZnM+PGNsaXBQYXRoIGlkPSJhcHAtbWFzayI+PHBhdGggZD0iTTM2MCAwSDY2NEM3OTAgMCA4NTMgMCA5MDEgMjRDOTQ0IDQ2IDk3OCA4MCAxMDAwIDEyM0MxMDI0IDE3MSAxMDI0IDIzNCAxMDI0IDM2MFY2NjRDMTAyNCA3OTAgMTAyNCA4NTMgMTAwMCA5MDFDOTc4IDk0NCA5NDQgOTc4IDkwMSAxMDAwQzg1MyAxMDI0IDc5MCAxMDI0IDY2NCAxMDI0SDM2MEMyMzQgMTAyNCAxNzEgMTAyNCAxMjMgMTAwMEM4MCA5NzggNDYgOTQ0IDI0IDkwMUMwIDg1MyAwIDc5MCAwIDY2NFYzNjBDMCAyMzQgMCAxNzEgMjQgMTIzQzQ2IDgwIDgwIDQ2IDEyMyAyNEMxNzEgMCAyMzQgMCAzNjAgMFoiLz48L2NsaXBQYXRoPjwvZGVmcz4KICA8ZyBjbGlwLXBhdGg9InVybCgjYXBwLW1hc2spIj4KICA8cmVjdCB3aWR0aD0iMTAyNCIgaGVpZ2h0PSIxMDI0IiBmaWxsPSJ1cmwoI2JhY2tncm91bmQpIi8+CiAgPCEtLSBLZWVwIHRoZSBjb21wYWN0IHJvdW5kZWQtc3F1YXJlIHNoZWxsLCBzaW5nbGUgYW50ZW5uYSwgYW5kIHR3byB1cHJpZ2h0IGV5ZXMuIC0tPgogIDxnIHRyYW5zZm9ybT0icm90YXRlKDggNTEyIDU0MCkiIGZpbHRlcj0idXJsKCNyb2JvdC1zaGFkb3cpIj4KICAgIDxyZWN0IHg9IjQ0OCIgeT0iMjAxIiB3aWR0aD0iNDciIGhlaWdodD0iMTI0IiByeD0iMjMuNSIgZmlsbD0idXJsKCNhbnRlbm5hKSIvPgogICAgPGNpcmNsZSBjeD0iNDcxLjUiIGN5PSIxODgiIHI9IjQyIiBmaWxsPSJ1cmwoI2FudGVubmEpIi8+CiAgICA8cmVjdCB4PSIxNTUiIHk9IjMxNCIgd2lkdGg9IjcyNSIgaGVpZ2h0PSI2MDQiIHJ4PSIxNTUiIGZpbGw9InVybCgjc2hlbGwtc2lkZSkiLz4KICAgIDxyZWN0IHg9IjExNiIgeT0iMjkyIiB3aWR0aD0iNzIwIiBoZWlnaHQ9IjYwNCIgcng9IjE1NCIgZmlsbD0idXJsKCNzaGVsbCkiLz4KICAgIDxyZWN0IHg9IjEyMCIgeT0iMjk2IiB3aWR0aD0iNzEyIiBoZWlnaHQ9IjU5NiIgcng9IjE1MCIgc3Ryb2tlPSJ1cmwoI3JpbSkiIHN0cm9rZS13aWR0aD0iOCIvPgogICAgPCEtLSBTaGlmdCB0aGUgb3JpZ2luYWwgZXllcyB1cCBhbmQgbGVmdCBpbnN0ZWFkIG9mIGNoYW5naW5nIHRoZSBjaGFyYWN0ZXIuIC0tPgogICAgPHJlY3QgeD0iMjU5IiB5PSI0MzAiIHdpZHRoPSI5OSIgaGVpZ2h0PSIxNTgiIHJ4PSI0OS41IiBmaWxsPSIjZmZmIiBmaWxsLW9wYWNpdHk9Ii42Ii8+CiAgICA8cmVjdCB4PSIyNTkiIHk9IjQyNSIgd2lkdGg9Ijk5IiBoZWlnaHQ9IjE1OCIgcng9IjQ5LjUiIGZpbGw9InVybCgjZXllcykiLz4KICAgIDxyZWN0IHg9IjQ2OSIgeT0iNDMwIiB3aWR0aD0iMTA4IiBoZWlnaHQ9IjE2MiIgcng9IjU0IiBmaWxsPSIjZmZmIiBmaWxsLW9wYWNpdHk9Ii42Ii8+CiAgICA8cmVjdCB4PSI0NjkiIHk9IjQyNSIgd2lkdGg9IjEwOCIgaGVpZ2h0PSIxNjIiIHJ4PSI1NCIgZmlsbD0idXJsKCNleWVzKSIvPgogIDwvZz4KICA8L2c+Cjwvc3ZnPgo=" alt="" width="32" height="32"><span class="wbs-about-name" id="wbs-about-name">' + WBS_BRAND + '</span></span><span class="wbs-about-ver" id="wbs-about-ver">' + esc('') + '</span></div>' +
           '<span class="wbs-about-badge" id="wbs-about-badge">本机回环 CDP 注入 · 不改官方安装包</span>' +
-          '<div class="wbs-about-desc">WorkBuddy 桌面端增强助手 workdaddy 修复更新分支：多账号独立备份、点切即用；免打扰模式让 AI 无人值守跑长任务；跨账号会话迁移、异常中断自动续接；暂存/快捷提示词；毛玻璃主题与更多实用功能，账号与配置全部留在本机。本机回环 CDP 注入</div>' +
+          '<div class="wbs-about-desc">WorkBuddy 桌面端增强助手 ' + esc(WBS_BRAND) + ' 修复更新分支：多账号独立备份、点切即用；免打扰模式让 AI 无人值守跑长任务；跨账号会话迁移、异常中断自动续接；暂存/快捷提示词；毛玻璃主题与更多实用功能，账号与配置全部留在本机。本机回环 CDP 注入</div>' +
           '<div class="wbs-about-support">' +
-            '<span class="wbs-about-support-text" title="如果 WorkDaddy 对你有帮助，欢迎在 GitHub 点个 Star。你的支持会让这个小项目持续更新。">如果 WorkDaddy 对你有帮助，欢迎在 GitHub 点个 Star。你的支持会让这个小项目持续更新。</span>' +
+            '<span class="wbs-about-support-text" title="如果 ' + escAttr(WBS_BRAND) + ' 对你有帮助，欢迎在 GitHub 点个 Star。你的支持会让这个小项目持续更新。">如果 ' + esc(WBS_BRAND) + ' 对你有帮助，欢迎在 GitHub 点个 Star。你的支持会让这个小项目持续更新。</span>' +
             '<a class="wbs-about-feedback" id="wbs-about-issues" href="https://github.com/M87shaonv/workdaddy-M87/issues" target="_blank" rel="noopener" title="去 GitHub Issues 反馈问题">' +
               '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>' +
               '<span>问题反馈</span>' +
             '</a>' +
-            '<a class="wbs-about-ghbtn" id="wbs-about-repo" href="https://github.com/M87shaonv/workdaddy-M87" target="_blank" rel="noopener" aria-label="在 GitHub 上给 WorkDaddy 点 Star" title="在 GitHub 上给 WorkDaddy 点 Star">' +
+            '<a class="wbs-about-ghbtn" id="wbs-about-repo" href="https://github.com/M87shaonv/workdaddy-M87" target="_blank" rel="noopener" aria-label="在 GitHub 上给 ' + escAttr(WBS_BRAND) + ' 点 Star" title="在 GitHub 上给 ' + escAttr(WBS_BRAND) + ' 点 Star">' +
               '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M12 .3a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.03c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.33-1.76-1.33-1.76-1.09-.74.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.83 2.81 1.3 3.5 1 .1-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.3-.54-1.52.11-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6.01 0c2.29-1.55 3.3-1.23 3.3-1.23.65 1.66.24 2.88.12 3.18.77.84 1.23 1.91 1.23 3.22 0 4.61-2.81 5.62-5.49 5.92.43.37.82 1.1.82 2.22v3.29c0 .32.22.7.83.58A12 12 0 0 0 12 .3z"/></svg>' +
             '</a>' +
           '</div>' +
@@ -12600,15 +13023,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             '<div class="wbs-client-temp-actions"><button type="button" class="wbs-modal-btn" id="wbs-client-temp-scan">统计占用</button>' +
               '<button type="button" class="wbs-modal-btn" id="wbs-client-temp-clean" disabled>下次启动清理</button></div>' +
           '</div>' : '') +
-        '<div class="wbs-pcard wbs-telemetry-card" id="wbs-telemetry-card">' +
-          '<div class="wbs-telemetry-head">' +
-            '<div class="wbs-telemetry-label"><span class="wbs-pcard-title">发送错误诊断</span><span class="wbs-telemetry-help" tabindex="0" aria-label="查看错误诊断说明"><svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M8.4 7.6a1.8 1.8 0 1 1 2.8 1.45c-.75.48-1.2.85-1.2 1.75M10 13.7v.1"/></svg><span class="wbs-telemetry-tooltip" role="tooltip">此开关控制脱敏错误诊断。匿名安装数和日活独立统计（随机安装标识、系统、架构、版本、客户端类型及出口国家），不受此开关影响。不包含账号、会话内容、Token 或 API Key。</span></span></div>' +
-            '<div class="wbs-telemetry-ctrl"><span class="wbs-telemetry-reco">推荐开启</span>' +
-            '<label class="wbs-switch wbs-telemetry-switch" title="发送经过脱敏的错误诊断"><input type="checkbox" id="wbs-telemetry-switch" aria-label="发送错误诊断"><span class="wbs-switch-slider"></span></label>' +
-            '</div>' +
-          '</div>' +
-          '<div class="wbs-telemetry-status" id="wbs-telemetry-status" role="status" aria-live="polite">正在读取设置…</div>' +
-        '</div>' +
         '<div class="wbs-pcard wbs-monitor-log-card" id="wbs-monitor-log-card"' + (hiddenToolsUnlocked ? '' : ' style="display:none"') + '>' +
           '<div class="wbs-telemetry-head">' +
             '<div class="wbs-telemetry-label"><span class="wbs-pcard-title">会话监听日志</span><span class="wbs-pcard-sub">仅保存在当前页面内存</span></div>' +
@@ -12622,12 +13036,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
       // 回拉 /api/about 填充信息（失败时保留硬编码占位）
       var ver = aboutPane.querySelector('#wbs-about-ver');
-      if (ver) ver.textContent = 'v' + (WBS_VERSION && WBS_VERSION.indexOf('__WBS_') !== 0 ? WBS_VERSION : '');
+      var initialVersion = WBS_VERSION && WBS_VERSION.indexOf('__WBS_') !== 0 ? WBS_VERSION : '';
+      if (ver && initialVersion) ver.textContent = 'v' + initialVersion;
       api('/api/about').then(function (d) {
         if (!d || !d.ok) return;
         var el;
         el = aboutPane.querySelector('#wbs-about-name');
-        if (el && d.name) el.textContent = d.name;
+        // /api/about 的 name 是安装目录名（WorkDaddy），只用于内部路径；UI 统一展示项目品牌。
+        if (el) el.textContent = WBS_BRAND;
         el = aboutPane.querySelector('#wbs-about-badge');
         if (el && d.principle) el.textContent = d.principle;
         el = aboutPane.querySelector('#wbs-about-ver');
@@ -12661,7 +13077,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           toast('语言设置已更新', false, root);
         });
       }
-      wireTelemetrySettings();
       wireClientLaunchSettings();
       wireClientTempCleanup();
       acRenderMonitorLogModal();
@@ -12770,46 +13185,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           toggle.checked = saved;
           toggle.disabled = false;
           status.textContent = '设置保存失败，请重试';
-        });
-      });
-    }
-
-    function wireTelemetrySettings() {
-      var toggle = aboutPane.querySelector('#wbs-telemetry-switch');
-      var status = aboutPane.querySelector('#wbs-telemetry-status');
-      if (!toggle || !status) return;
-      function renderTelemetryState(enabled, managed) {
-        WBS_DIAGNOSTICS_ENABLED = !!enabled;
-        if (enabled) usageActivity.notify();
-        toggle.checked = !!enabled;
-        toggle.disabled = !managed;
-        // 管理范围内：开关左侧固定展示「推荐开启」，不再显示已开启/已关闭动态文案
-        var reco = aboutPane.querySelector('.wbs-telemetry-reco');
-        if (reco) reco.style.display = managed ? '' : 'none';
-        status.textContent = managed ? '' : '由环境变量控制';
-        status.classList.toggle('is-off', !enabled);
-      }
-      api('/api/telemetry-settings').then(function (data) {
-        renderTelemetryState(data.enabled, data.managed !== false);
-      }).catch(function () {
-        renderTelemetryState(true, true);
-        status.textContent = '默认开启 · 设置读取失败';
-      });
-      toggle.addEventListener('change', function () {
-        var next = toggle.checked;
-        toggle.disabled = true;
-        status.textContent = '保存中…';
-        api('/api/telemetry-settings', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ enabled: next }),
-        }).then(function (data) {
-          renderTelemetryState(data.enabled, data.managed !== false);
-        }).catch(function (error) {
-          toggle.checked = !next;
-          toggle.disabled = false;
-          status.textContent = '由环境变量控制';
-          toast('诊断设置保存失败: ' + (error.message || error), true, root);
         });
       });
     }
@@ -18575,12 +18950,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     function healthBadgeHtml(a) {
       var health = accountHealth(a);
-      return '<span class="wbs-health-badge wbs-health-' + health.level + '" title="' + escAttr(health.detail) + '">' + esc(health.label) + '</span>';
+      return '<span class="wbs-health-badge wbs-health-' + health.level + '" title="' + escAttr('账号健康 · ' + health.detail) + '">' + esc(health.label) + '</span>';
     }
 
     function render(data) {
       var previous = state.accounts;
       var currentChanged = previous.length > 0 && (state.current && state.current.uid) !== (data.current && data.current.uid);
+      state.sharedPoolEnabled = !!data.sharedPoolEnabled;
       state.current = data.current;
       state.accounts = mergeAccountSnapshot(previous, data.accounts || []);
       state.accountOrder = data.accountOrder || state.accountOrder || { mode: 'expiry' };
@@ -18621,11 +18997,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var checkinBadge = checkinBadgeHtml(a);
         var modelRateLimitBadge = typeof modelRateLimitBadgeHtml === 'function' ? modelRateLimitBadgeHtml(a) : '';
         var invalidAuthBadge = a.authValid === false ? '<span class="wbs-badge wbs-auth-invalid">认证数据无效</span>' : '';
-        // 过期账号仍可手动切换检查登录状态；仅损坏的认证备份禁止切换。
+        // 认证备份损坏也允许点击切换：切换失败时回退到假退出登录页，方便重新登录修复。
         var expired = isIdentityExpired(a) || a.creditExpired;
+        var needsRelogin = a.authValid === false;
+        var switchLabel = needsRelogin ? '切换并重新登录（认证备份无效）' : (expired ? '切换（可能需要重新登录）' : '切换');
         var ops = (isCur
           ? ''
-          : (a.authValid === false ? '' : '<button class="wbs-icon-btn wbs-acc-switch" type="button" title="' + (expired ? '切换（可能需要重新登录）' : '切换') + '" data-uid="' + escAttr(a.uid) + '" data-name="' + escAttr(accountDisplayName(a, state.mask)) + '">' + SWITCH_SVG + '</button>') +
+          : '<button class="wbs-icon-btn wbs-acc-switch" type="button" title="' + switchLabel + '" data-uid="' + escAttr(a.uid) + '" data-name="' + escAttr(accountDisplayName(a, state.mask)) + '" data-relogin="' + (needsRelogin ? '1' : '0') + '">' + SWITCH_SVG + '</button>' +
             '<button class="wbs-icon-btn wbs-del" type="button" title="删除" data-uid="' + escAttr(a.uid) + '" data-name="' + escAttr(accountDisplayName(a, state.mask)) + '">' + TRASH_SVG + '</button>');
         ops = '<div class="wbs-ops"' + (isCur ? ' hidden' : '') + '>' + ops + '</div>';
         // 国际版没有手机号：用 UIN（账号唯一数字标识）替代展示；国内版仍显示手机。
@@ -18659,10 +19037,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             armed = true;
             btn.classList.add('armed');
             btn.setAttribute('title', '再次点击确认切换');
-            var needsLogin = state.accounts.some(function (a) {
-              return a.uid === btn.dataset.uid && (isIdentityExpired(a) || a.creditExpired);
-            });
-            toast('再次点击确认切换为「' + btn.dataset.name + '」' + (needsLogin ? '，可能需要重新登录' : ''), false, root);
+            var targetAccount = null;
+            for (var ai = 0; ai < state.accounts.length; ai++) {
+              if (state.accounts[ai].uid === btn.dataset.uid) { targetAccount = state.accounts[ai]; break; }
+            }
+            var relogin = !!(targetAccount && targetAccount.authValid === false);
+            var needsLogin = relogin || !!(targetAccount && (isIdentityExpired(targetAccount) || targetAccount.creditExpired));
+            toast('再次点击确认切换为「' + btn.dataset.name + '」' +
+              (relogin ? '，该账号认证备份无效，将打开登录页重新登录' : needsLogin ? '，可能需要重新登录' : ''), false, root);
             clearTimeout(armedTimer);
             armedTimer = setBuildTimeout(function () {
               armed = false;
@@ -18676,7 +19058,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           btn.classList.remove('armed');
           btn.disabled = true;
           var prevTitle = switchTitle;
+          var wantsRelogin = btn.getAttribute('data-relogin') === '1';
           btn.setAttribute('title', '切换中…');
+          // 共享池开启时，切换账号后会话物理 id 不变、只转移归属。先把当前
+          // 会话记到 sessionStorage，页面刷新后由注入脚本自动重新打开。
+          if (isSharedPoolEnabledUI() || state.sharedPoolEnabled) {
+            var pendingPoolSession = acSwitchConversationId();
+            if (pendingPoolSession) {
+              try { sessionStorage.setItem(SEARCH_OPEN_KEY, JSON.stringify({ id: pendingPoolSession, at: Date.now() })); } catch (_) {}
+            }
+          }
           api('/api/switch', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -18693,19 +19084,38 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               var automationCopied = (automationSync && automationSync.copied || 0) + (officialAutomationSync && officialAutomationSync.copied || 0);
               var automationChanged = automationCopied + (officialAutomationSync && officialAutomationSync.updated || 0) + (officialAutomationSync && officialAutomationSync.removed || 0);
               var automationError = (automationSync && automationSync.error) || (officialAutomationSync && officialAutomationSync.error);
+              var sharedPoolResult = r && r.sharedPool;
+              var sharedPoolError = sharedPoolResult && sharedPoolResult.enabled && sharedPoolResult.error;
+              var switchError = automationError || sharedPoolError;
+              var successText = sharedPoolResult && sharedPoolResult.enabled
+                ? '已切换为「' + (r.nickname || r.uid) + '」，会话已随账号转移'
+                : automationChanged ? '已切换为「' + (r.nickname || r.uid) + '」，已同步定时任务'
+                  : autoCopy && autoCopy.jobId ? '已切换为「' + (r.nickname || r.uid) + '」，正在同步已标记会话…'
+                    : '已切换为「' + (r.nickname || r.uid) + '」，开始领取积分…';
               // 兜底文案优先用 daemon 返回的 hint：codebuddy 走原生会话替换，切换即时生效
               // （无需重启/刷新），"重启后生效"只适用于 WorkBuddy 文件替换且 CDP 刷新失败的场景。
               toast(
-                automationError ? '已切换为「' + (r.nickname || r.uid) + '」，' + automationError : r.reloaded
-                  ? (automationChanged ? '已切换为「' + (r.nickname || r.uid) + '」，' + t('已同步定时任务') : autoCopy && autoCopy.jobId ? '已切换为「' + (r.nickname || r.uid) + '」，正在同步已标记会话…' : '已切换为「' + (r.nickname || r.uid) + '」，开始领取积分…')
-                  : (r.hint || '已切换为「' + (r.nickname || r.uid) + '」，重启后生效'),
-                !!automationError,
+                switchError ? '已切换为「' + (r.nickname || r.uid) + '」，' + switchError
+                  : r.reloaded ? successText : (r.hint || '已切换为「' + (r.nickname || r.uid) + '」，重启后生效'),
+                !!switchError,
                 root
               );
               if (autoCopy && autoCopy.jobId) pollAutoCopyJob(autoCopy.jobId, r.nickname || r.uid);
               setBuildTimeout(refresh, 1500);
             })
-            .catch(function (e) { toast('切换失败: ' + e.message, true, root); })
+            .catch(function (e) {
+              try { sessionStorage.removeItem(SEARCH_OPEN_KEY); } catch (_) {}
+              if (!wantsRelogin) {
+                toast('切换失败: ' + e.message, true, root);
+                return null;
+              }
+              // 认证备份无效时切换必然失败：改用假退出打开登录页，让用户重新登录修复备份。
+              return api('/api/logout', { method: 'POST' }).then(function () {
+                toast('认证备份无效，已退出当前账号并打开登录页，请重新登录「' + btn.dataset.name + '」', false, root);
+              }).catch(function (logoutError) {
+                toast('重新登录失败: ' + (logoutError.message || logoutError), true, root);
+              });
+            })
             .finally(function () { btn.disabled = false; btn.setAttribute('title', prevTitle || '切换'); });
         });
       });
@@ -19099,7 +19509,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           cell.classList.remove('wbs-credit-hidden');
           cell.innerHTML = creditBlockHtml(account.credits, account.creditSegments, account);
           var switchBtn = cards[i].querySelector('.wbs-acc-switch');
-          if (switchBtn) switchBtn.style.display = account.authValid === false ? 'none' : '';
+          if (switchBtn) switchBtn.style.display = '';
         }
       }
       updateDailyProgressCells();
@@ -19365,7 +19775,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       elCredit.classList.remove('wbs-credit-hidden');
       elCredit.innerHTML = creditBlockHtml(credits, segments || [], account);
       var cellSwitch = card.querySelector('.wbs-acc-switch');
-      if (cellSwitch) cellSwitch.style.display = account && account.authValid === false ? 'none' : '';
+      if (cellSwitch) cellSwitch.style.display = '';
     }
 
     // ===== 调试：暴露内部状态到 window.__wbsDiag（控制台可调） =====
@@ -20127,6 +20537,23 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-sess-account-filter{flex:0 1 150px;min-width:120px}',
     '.wbs-sess-size-filter{flex:1.1 1 230px;min-width:220px}',
     '.wbs-sess-time-filter{flex:1 1 250px;min-width:240px}',
+    '.wbs-sess-search-row{display:flex;align-items:center;gap:6px;flex-shrink:0;margin-bottom:8px;min-width:0}',
+    '.wbs-sess-search{flex:1;min-width:0;padding:7px 10px;border:1px solid var(--wb-border-default,#e5e5e5);border-radius:9px;background:var(--wb-bg-popover,#fff);color:var(--wb-color-text-primary,#1f1f1f);font-size:12px;font-family:inherit;line-height:1.2}',
+    '.wbs-sess-search:hover{border-color:var(--wb-border-strong,#bbb)}',
+    '.wbs-sess-search:focus{outline:none;border-color:var(--wb-accent-blue,#4f86ff)}',
+    '.wbs-sess-search-status{flex:0 1 auto;max-width:46%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10.5px;color:var(--wb-icon-tertiary,#999)}',
+    '.wbs-sess-search-results{flex:1 1 auto;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:6px;margin-bottom:0;scrollbar-width:thin}',
+    '.wbs-sess-search-results[hidden]{display:none!important}',
+    '.wbs-sess-list[hidden]{display:none!important}',
+    '.wbs-sess-search-group{border:1px solid var(--wb-border-default,#e5e5e5);border-radius:10px;padding:6px 8px;background:color-mix(in srgb,var(--wb-bg-secondary,#fff) 20%,transparent)}',
+    '.wbs-sess-search-group-head{display:flex;align-items:center;gap:6px;padding:2px 2px 6px;border-bottom:1px dashed var(--wb-border-subtle,#eee);margin-bottom:4px}',
+    '.wbs-sess-search-group-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;font-weight:700;color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-sess-search-hit{display:block;width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid transparent;border-radius:8px;background:transparent;text-align:left;font:inherit;cursor:pointer}',
+    '.wbs-sess-search-hit:hover,.wbs-sess-search-hit:focus-visible{background:var(--wb-bg-hover,#f5f5f5);outline:none}',
+    '.wbs-sess-search-hit-title{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;font-weight:600;color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-sess-search-hit-snippet{display:-webkit-box;margin-top:2px;overflow:hidden;overflow-wrap:anywhere;-webkit-line-clamp:2;-webkit-box-orient:vertical;font-size:10.5px;line-height:1.45;color:var(--wb-icon-secondary,#666)}',
+    '.wbs-sess-search-hit-meta{display:block;margin-top:2px;font-size:10px;color:var(--wb-icon-tertiary,#999);white-space:nowrap}',
+    '.wbs-sess-search-empty{padding:14px 8px;text-align:center;font-size:11.5px;color:var(--wb-icon-tertiary,#999)}',
     /* 会话页/模型页：卡片与列表贴底，减少底部留白 */
     '.wbs-pane[data-pane="sessions"]{padding-bottom:1px}',
     '.wbs-pane[data-pane="sessions"] > .wbs-pcard{margin-bottom:0;padding-bottom:4px}',
