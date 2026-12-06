@@ -9763,6 +9763,50 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (mask.querySelector('[data-usage-tab].active').getAttribute('data-usage-tab') === 'credit') loadCredits(); else load();
     }
 
+    // ===== Tab 懒加载 =====
+    // 集中登记每个 Tab 的 pane 与构建函数，只有用户真正切到该 Tab 时才构建，避免注入时提前渲染隐藏面板。
+    var PANE_BY_TAB = {
+      theme: themePane,
+      sessions: sessionsPane,
+      models: modelsPane,
+      enhance: enhancePane,
+      automations: automationPane,
+      pc: pcPane,
+      about: aboutPane,
+    };
+    var PANE_BUILDERS = {
+      theme: buildThemePane,
+      sessions: buildSessionsPane,
+      models: buildModelsPane,
+      enhance: buildEnhancePane,
+      automations: buildAutomationPane,
+      pc: buildPcPane,
+      about: buildAboutPane,
+    };
+    /** 按需构建指定 Tab：仅当 pane 存在且未构建时执行一次，返回本次是否真正触发了构建。 */
+    function ensurePaneBuilt(name) {
+      var pane = PANE_BY_TAB[name];
+      var builder = PANE_BUILDERS[name];
+      if (!pane || pane.dataset.built || typeof builder !== 'function') return false;
+      var markTime = function () {
+        return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      };
+      var startedAt = markTime();
+      try {
+        builder();
+      } catch (error) {
+        // 构建失败时清掉 built，允许下次切换重试；否则面板会永久空白。
+        try { delete pane.dataset.built; } catch (_) {}
+        try { console.error('[panel] tab=' + name + ' build failed: ' + (error && error.message || error)); } catch (_) {}
+        return false;
+      }
+      try {
+        var cost = markTime() - startedAt;
+        console.log('[panel] tab=' + name + ' build=' + Math.round(cost) + 'ms');
+      } catch (_) {}
+      return true;
+    }
+
     // ===== Tab 切换 =====
     function switchTab(name) {
       if (typeof closeAccountNotePopover === 'function') closeAccountNotePopover();
@@ -9771,20 +9815,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       for (var i = 0; i < tabs.length; i++) tabs[i].classList.toggle('active', tabs[i].getAttribute('data-tab') === name);
       for (var j = 0; j < panes.length; j++) panes[j].classList.toggle('active', panes[j].getAttribute('data-pane') === name);
       if (name === 'theme') {
-        if (themePane && !themePane.dataset.built) buildThemePane();
+        // 主题页有个壁纸卡片显隐必须跟随当前主题刷新，与是否首次构建无关。
+        ensurePaneBuilt(name);
         syncWallpaperCardVisibility(currentThemeId);
+      } else if (name === 'sessions' && sessionsPane) {
+        // 首次构建自带首屏加载；已构建则只做静默刷新，不重复启动轮询。
+        if (!ensurePaneBuilt(name)) refreshSessionsSilently();
+      } else if (name === 'automations' && automationPane) {
+        // 首次构建完成发现列表加载；已构建则复用现有发现刷新入口。
+        if (!ensurePaneBuilt(name) && automationPane.__wbsRefreshDiscovery) automationPane.__wbsRefreshDiscovery();
+      } else {
+        // models/enhance/pc/about/settings 只按需构建，不做额外刷新。
+        ensurePaneBuilt(name);
       }
-      if (name === 'sessions' && sessionsPane) {
-        if (!sessionsPane.dataset.built) buildSessionsPane();
-        else refreshSessionsSilently();
-      }
-      if (name === 'models' && modelsPane && !modelsPane.dataset.built) buildModelsPane();
-      if (name === 'enhance' && enhancePane && !enhancePane.dataset.built) buildEnhancePane();
-      if (name === 'automations' && automationPane && !automationPane.dataset.built) buildAutomationPane();
-      else if (name === 'automations' && automationPane && automationPane.__wbsRefreshDiscovery) automationPane.__wbsRefreshDiscovery();
-      if (name === 'pc' && pcPane && !pcPane.dataset.built) buildPcPane();
-      if (name === 'about' && aboutPane && !aboutPane.dataset.built) buildAboutPane();
-      if (name === 'settings' && settingsPane && !settingsPane.dataset.built) buildSettingsPane();
     }
     var tabBtns = root.querySelectorAll('.wbs-tab');
     for (var ti = 0; ti < tabBtns.length; ti++) {
@@ -19231,7 +19274,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     function refresh() {
       if (!CAPS.accounts) {
-        if (sessionsPane && !sessionsPane.dataset.built) buildSessionsPane();
+        // 无账号能力的客户端默认展示会话页；如果深链接已经切到其他 Tab，
+        // 不要在 refresh 时把隐藏的 sessions 提前构建并启动轮询。
+        var activeTab = root.querySelector('.wbs-tab.active');
+        var activeName = activeTab ? activeTab.getAttribute('data-tab') : '';
+        if ((!activeName || activeName === 'sessions') && sessionsPane && !sessionsPane.dataset.built) {
+          buildSessionsPane();
+        }
         return;
       }
       var forceDailyProgress = state.dailyProgressForceNext === true;

@@ -279,3 +279,145 @@ test('删除后迟到的增量索引不会把会话重新写回', async () => {
   assert.equal(search.search({ q: '独特词' }).results.length, 0);
   assert.equal(search.search({ q: '中' }).results.length, 0);
 });
+
+// reindex 测试使用独立实例和独立索引库，避免复用上面的删除墓碑状态。
+test('reindex 校正：索引新增、同步改名、清理移除并可恢复', async () => {
+  const reindexRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-session-reindex-'));
+  const now = Date.now();
+  let list = [];
+  let listDelayMs = 0;
+  const instance = createSessionSearch({
+    dbPath: path.join(reindexRoot, 'index', 'reindex.db'),
+    dataRoot: reindexRoot,
+    listSessions: async () => {
+      if (listDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, listDelayMs));
+      return list;
+    },
+  });
+  writeTranscript(reindexRoot, 'project-one', 'rid-1', [messageLine('重建索引的独特正文')]);
+  writeTranscript(reindexRoot, 'project-two', 'rid-2', [messageLine('第二个会话的独特正文')]);
+  try {
+    // 先完成一次 start，确保后续 reindex 只处理新增会话。
+    await instance.start();
+
+    list = [
+      {
+        id: 'rid-1', user_id: 'u1', title: '重建标题一', custom_title: null,
+        cwd: 'E:\\ws\\one', updated_at: now, last_activity_at: now,
+      },
+      {
+        id: 'rid-2', user_id: 'u2', title: '重建标题二', custom_title: null,
+        cwd: '/ws/two', updated_at: now - 1000, last_activity_at: now - 1000,
+      },
+    ];
+    const added = await instance.reindex();
+    assert.equal(added.ok, true);
+    assert.equal(added.state, 'ready');
+    assert.equal(added.indexed, 2);
+    assert.equal(added.removed, 0);
+    assert.equal(added.total, 2);
+    assert.equal(instance.status().indexed, 2);
+
+    // 改名：listSessions 每次返回新对象，reindex 仍应更新标题。
+    list = list.map((item) => item.id === 'rid-1'
+      ? { ...item, custom_title: '重建后新标题' }
+      : item);
+    const renamed = await instance.reindex();
+    assert.equal(renamed.ok, true);
+    assert.equal(renamed.indexed, 1);
+    const renamedHit = instance.search({ q: '重建后新标题' });
+    assert.equal(renamedHit.results.length, 1);
+    assert.equal(renamedHit.results[0].sessionId, 'rid-1');
+
+    // reindex 进行期间仍可搜索已有文档。
+    listDelayMs = 60;
+    const pending = instance.reindex();
+    await new Promise((resolve) => setImmediate(resolve));
+    const during = instance.search({ q: '重建后新标题' });
+    assert.equal(during.state, 'building');
+    assert.equal(during.results.length, 1);
+    await pending;
+    listDelayMs = 0;
+    assert.equal(instance.status().state, 'ready');
+
+    // 从会话列表移除后，reindex 删除对应旧文档。
+    list = list.filter((item) => item.id !== 'rid-2');
+    const pruned = await instance.reindex();
+    assert.equal(pruned.removed, 1);
+    assert.equal(pruned.total, 1);
+    assert.equal(instance.search({ q: '重建标题二' }).results.length, 0);
+
+    // 连续两次校正：第二次没有新增也没有删除。
+    await instance.reindex();
+    const steady = await instance.reindex();
+    assert.equal(steady.indexed, 0);
+    assert.equal(steady.removed, 0);
+
+    // 重新出现在列表中的会话可清除删除墓碑并恢复索引。
+    list = list.concat([{
+      id: 'rid-2', user_id: 'u2', title: '恢复标题二', custom_title: null,
+      cwd: '/ws/two', updated_at: now, last_activity_at: now,
+    }]);
+    const restored = await instance.reindex();
+    assert.equal(restored.indexed, 1);
+    assert.equal(instance.search({ q: '恢复标题二' }).results.length, 1);
+  } finally {
+    instance.close();
+    fs.rmSync(reindexRoot, { recursive: true, force: true });
+  }
+});
+
+test('reindex 读取会话列表失败时保留已有索引', async () => {
+  const failureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-session-reindex-failure-'));
+  const now = Date.now();
+  let failList = false;
+  const list = [{
+    id: 'keep-1', user_id: 'u1', title: '保留索引标题', custom_title: null,
+    cwd: '/ws/keep', updated_at: now, last_activity_at: now,
+  }];
+  writeTranscript(failureRoot, 'project-keep', 'keep-1', [messageLine('保留索引正文')]);
+  const instance = createSessionSearch({
+    dbPath: path.join(failureRoot, 'index', 'failure.db'),
+    dataRoot: failureRoot,
+    listSessions: () => {
+      if (failList) throw new Error('db busy');
+      return list;
+    },
+  });
+  try {
+    await instance.start();
+    assert.equal(instance.search({ q: '保留' }).results.length, 1);
+    failList = true;
+    const result = await instance.reindex();
+    assert.equal(result.ok, false);
+    assert.equal(result.removed, 0);
+    assert.equal(instance.search({ q: '保留' }).results.length, 1);
+    assert.equal(instance.status().state, 'ready');
+  } finally {
+    instance.close();
+    fs.rmSync(failureRoot, { recursive: true, force: true });
+  }
+});
+
+test('并发 reindex 复用同一个任务', async () => {
+  const concurrentRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-session-reindex-concurrent-'));
+  let releaseList;
+  const gate = new Promise((resolve) => { releaseList = resolve; });
+  const instance = createSessionSearch({
+    dbPath: path.join(concurrentRoot, 'index', 'concurrent.db'),
+    dataRoot: concurrentRoot,
+    listSessions: () => gate.then(() => []),
+  });
+  try {
+    const first = instance.reindex();
+    const second = instance.reindex();
+    assert.equal(first, second);
+    releaseList();
+    const result = await first;
+    assert.equal(result.ok, true);
+    assert.equal(result.total, 0);
+  } finally {
+    instance.close();
+    fs.rmSync(concurrentRoot, { recursive: true, force: true });
+  }
+});

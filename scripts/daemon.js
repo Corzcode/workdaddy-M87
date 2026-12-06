@@ -13288,6 +13288,29 @@ function handleApi(req, res) {
     if (result.state === 'idle') result.state = 'building';
     return json(res, 200, result);
   }
+  // 手动重建本地检索索引：POST /api/search/reindex（走私有 API token 校验）
+  // 与定时校正共用同一重入保护，并发请求返回同一次重建结果。
+  if (req.method === 'POST' && p === '/api/search/reindex') {
+    return SESSION_SEARCH.reindex().then(
+      (result) => {
+        const ok = result.ok !== false;
+        return json(res, ok ? 200 : 503, {
+          ok,
+          indexed: result.indexed,
+          removed: result.removed,
+          total: result.total,
+          failures: result.failures,
+          durationMs: result.durationMs,
+          state: result.state,
+          ...(ok ? {} : { error: '本地搜索索引暂不可用或重建失败' }),
+        });
+      },
+      (error) => {
+        log('[session-search] 手动重建失败: ' + error.message);
+        return json(res, 500, { ok: false, error: '本地搜索索引重建失败' });
+      }
+    );
+  }
   // Lightweight sidebar index: no session payload or filesystem size scans.
   if (req.method === 'GET' && p === '/api/sidebar-groups/maps') {
     if (PROFILE.kind !== 'workbuddy') return json(res, 400, { ok: false, error: '当前客户端不支持侧边栏分组' });
@@ -15181,6 +15204,17 @@ const sessionSearchStartTimer = setTimeout(() => {
   SESSION_SEARCH.start().catch((error) => log('[session-search] 后台索引失败: ' + error.message));
 }, 3000);
 sessionSearchStartTimer.unref && sessionSearchStartTimer.unref();
+// 本地会话检索索引的定时校正：低优先级，默认 6 小时一次。
+// 可用 WORKDADDY_SEARCH_REINDEX_HOURS 调整，限制 1–168 小时。
+const SESSION_SEARCH_REINDEX_HOURS = (() => {
+  const raw = Number(process.env.WORKDADDY_SEARCH_REINDEX_HOURS);
+  if (!Number.isFinite(raw) || raw <= 0) return 6;
+  return Math.min(168, Math.max(1, raw));
+})();
+const sessionSearchReindexTimer = setInterval(() => {
+  SESSION_SEARCH.reindex().catch((error) => log('[session-search] 定时校正失败: ' + error.message));
+}, SESSION_SEARCH_REINDEX_HOURS * 60 * 60 * 1000);
+sessionSearchReindexTimer.unref && sessionSearchReindexTimer.unref();
 cdpLoop();
 if (codeBuddyNative) setInterval(() => { if (!accountSwitchInProgress) scheduleBackup('native-auth'); }, 15000);
 // Migrate legacy target row baselines off the switch hot path. This is a

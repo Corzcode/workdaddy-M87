@@ -12,6 +12,7 @@ const SCHEMA_VERSION = '1';
 const BODY_MAX_CHARS = 1000000;
 const TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024;
 const INDEX_BATCH_SIZE = 8;
+const REINDEX_LOAD_TIMEOUT_MS = 30000;
 const DB_SOFT_MAX_BYTES = 512 * 1024 * 1024;
 const DEBOUNCE_MS = 500;
 const DEFAULT_LIMIT = 20;
@@ -162,6 +163,7 @@ function createSessionSearch(options = {}) {
   let closed = false;
   let started = false;
   let startPromise = null;
+  let reindexPromise = null;
   let totalSessions = 0;
   let updatedAt = null;
   let bodyLimitedLogged = false;
@@ -290,6 +292,17 @@ function createSessionSearch(options = {}) {
     }
   }
 
+  function docSessionIds() {
+    if (!db) return [];
+    try {
+      return db.prepare('SELECT session_id FROM docs').all()
+        .map((row) => String(row.session_id));
+    } catch (error) {
+      fail('读取索引会话列表失败', error);
+      return [];
+    }
+  }
+
   function status() {
     return {
       state,
@@ -308,7 +321,9 @@ function createSessionSearch(options = {}) {
       return Array.isArray(value) ? value : [];
     } catch (error) {
       fail('读取会话列表失败', error);
-      return [];
+      // null 表示读取失败；空数组才表示确实没有会话。调用方必须区分，
+      // 否则一次数据库/身份校验异常会被误当成“全部会话已删除”。
+      return null;
     }
   }
 
@@ -319,6 +334,16 @@ function createSessionSearch(options = {}) {
       if (!validSessionId(session.id)) continue;
       sessionCache.set(session.id, session);
     }
+  }
+
+  // 本地读取不应无限挂起；超时后释放 reindexPromise，避免后续校正永远复用卡死任务。
+  function withTimeout(promise, ms, label) {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(label + '超时')), ms);
+      if (timer.unref) timer.unref();
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
   }
 
   function normalizeSession(session) {
@@ -438,6 +463,7 @@ function createSessionSearch(options = {}) {
     // 增量索引必须重新读取会话元数据，否则会一直使用首次缓存里的旧标题/旧账号。
     if (!session || indexOptions.refreshMetadata !== false) {
       const sessions = await loadSessions();
+      if (!sessions) return { indexed: false, reason: 'list-unavailable' };
       cacheSessions(sessions);
       totalSessions = sessions.length;
       session = sessionCache.get(sessionId) || null;
@@ -480,6 +506,8 @@ function createSessionSearch(options = {}) {
       catch (error) { fail('读取会话消息失败', error); body = ''; }
     }
 
+    // 读文件期间可能刚发生删除；写入前再检查一次墓碑，避免把已删除会话写回。
+    if (!indexOptions.force && removedIds.has(sessionId)) return { indexed: false, reason: 'removed' };
     const ok = writeDoc({
       id: sessionId,
       uid: meta.uid,
@@ -510,6 +538,13 @@ function createSessionSearch(options = {}) {
       const startedAt = Date.now();
       let failures = 0;
       const sessions = await loadSessions();
+      if (!sessions) {
+        failures += 1;
+        safeLog('全量索引中止：读取会话列表失败，保留现有索引');
+        // 允许后续搜索/手动重建再次触发全量扫描。
+        started = false;
+        return status();
+      }
       cacheSessions(sessions);
       totalSessions = sessions.length;
       const ids = [...sessionCache.keys()];
@@ -541,6 +576,139 @@ function createSessionSearch(options = {}) {
       return status();
     })();
     return startPromise;
+  }
+
+  // 定时校正/手动重建：以当前会话列表为准全量对齐索引。
+  // 同时只允许一个 reindex 在跑，并发调用返回同一个 Promise。
+  function reindex(options = {}) {
+    if (closed) {
+      return Promise.resolve({ ok: false, state, indexed: 0, removed: 0, total: 0, failures: 0, durationMs: 0 });
+    }
+    if (reindexPromise) return reindexPromise;
+    reindexPromise = (async () => {
+      const startedAt = Date.now();
+      let indexed = 0;
+      let removed = 0;
+      let failures = 0;
+      let total = 0;
+      try {
+        await initialize();
+        if (!db) {
+          return { ok: false, state, indexed, removed, total, failures, durationMs: Date.now() - startedAt };
+        }
+        // 先等首次全量扫描结束，避免同一批 JSONL 被并发扫描两次。
+        if (!started) {
+          await start();
+        } else if (startPromise) {
+          await startPromise.catch(() => {});
+        }
+        if (closed || !db) {
+          return { ok: false, state, indexed, removed, total, failures, durationMs: Date.now() - startedAt };
+        }
+        // 校正期间标记 building，让前端展示“重建中”；降级状态保持不变。
+        if (state !== 'degraded') state = 'building';
+
+        let sessions;
+        try {
+          sessions = await withTimeout(loadSessions(), REINDEX_LOAD_TIMEOUT_MS, '读取会话列表');
+        } catch (error) {
+          failures += 1;
+          fail('索引校正读取会话列表失败', error);
+        }
+        if (!sessions) {
+          // 读取失败/超时：保留现有索引与缓存，不做任何清理。
+          if (!closed && db && state === 'building') state = 'ready';
+          return { ok: false, state, indexed, removed, total, failures, durationMs: Date.now() - startedAt };
+        }
+        cacheSessions(sessions);
+        totalSessions = sessions.length;
+        const ids = [...sessionCache.keys()];
+        total = ids.length;
+        // 重新出现在列表里的会话视为恢复，清除删除墓碑以允许重新写入索引。
+        for (const id of ids) removedIds.delete(id);
+
+        // 校正前已存在的文档快照。校正期间新建并写入的文档不在这个集合里，
+        // 清理阶段不能把它们误删。
+        const initialDocIds = docSessionIds();
+        let projectDirs;
+        try {
+          projectDirs = options.projectDirs || await withTimeout(projectDirectories(), REINDEX_LOAD_TIMEOUT_MS, '读取项目目录');
+        } catch (error) {
+          failures += 1;
+          fail('索引校正读取项目目录失败', error);
+          if (!closed && db && state === 'building') state = 'ready';
+          return { ok: false, state, indexed, removed, total, failures, durationMs: Date.now() - startedAt };
+        }
+        for (let i = 0; i < ids.length; i += INDEX_BATCH_SIZE) {
+          if (closed || !db) break;
+          const batch = ids.slice(i, i + INDEX_BATCH_SIZE);
+          for (const id of batch) {
+            if (closed || !db) break;
+            try {
+              const result = await indexSessionNow(id, { projectDirs, refreshMetadata: false });
+              if (result && result.indexed) indexed += 1;
+            } catch (error) {
+              failures += 1;
+              fail('校正索引会话失败', error);
+            }
+          }
+          // 分批之间让出事件循环，避免长时间阻塞搜索等实时请求。
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+
+        // 清理索引中已不在当前会话列表里的文档。清理前重新读取列表，
+        // 只删除“校正前已存在且现在已消失”的文档；读取失败时跳过清理。
+        if (!closed && db) {
+          let latest = null;
+          try {
+            latest = await withTimeout(loadSessions(), REINDEX_LOAD_TIMEOUT_MS, '校正会话列表');
+          } catch (error) {
+            failures += 1;
+            fail('索引校正清理前读取会话列表失败', error);
+          }
+          if (latest) {
+            const current = new Set(latest
+              .map((session) => session && String(session.id || '').trim())
+              .filter(validSessionId));
+            total = current.size;
+            for (const id of initialDocIds) {
+              if (current.has(id)) continue;
+              try {
+                if (removeSession(id)) removed += 1;
+              } catch (error) {
+                failures += 1;
+                fail('清理失效索引失败', error);
+              }
+            }
+          } else {
+            // 无法确认当前列表时绝不删除文档，避免瞬时 DB 错误清空索引。
+            safeLog('索引校正清理跳过：无法读取当前会话列表');
+          }
+        }
+
+        if (!closed && db) {
+          updatedAt = Date.now();
+          try {
+            db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('updated_at', ?)").run(String(updatedAt));
+          } catch (_) { /* meta 持久化失败不影响校正结果 */ }
+        }
+        const durationMs = Date.now() - startedAt;
+        // 返回对象中的状态要反映校正结束后的实际状态（降级保持降级）。
+        if (!closed && db && state === 'building') state = 'ready';
+        safeLog('索引校正完成: 索引=' + indexed + ' 删除=' + removed + ' 会话=' + total +
+          ' 失败=' + failures + ' 耗时=' + durationMs + 'ms');
+        return { ok: true, state, indexed, removed, total, failures, durationMs };
+      } catch (error) {
+        // 定时任务失败只记录日志，绝不向上抛出影响 daemon。
+        fail('索引校正失败', error);
+        if (!closed && db && state === 'building') state = 'ready';
+        return { ok: false, state, indexed, removed, total, failures: failures + 1, durationMs: Date.now() - startedAt };
+      } finally {
+        if (!closed && db && state === 'building') state = 'ready';
+        reindexPromise = null;
+      }
+    })();
+    return reindexPromise;
   }
 
   function scheduleSession(sessionId) {
@@ -744,6 +912,7 @@ function createSessionSearch(options = {}) {
   return {
     initialize,
     start,
+    reindex,
     scheduleSession,
     removeSession,
     adoptOwner,
