@@ -1,0 +1,17 @@
+WorkDaddy
+Copyright (C) 2024-2026 WorkDaddy Contributors
+
+This repository is a community-maintained continuation of WorkDaddy 1.2.23.
+The original project repository is no longer available. The source was
+reconstructed from the locally installed 1.2.23 distribution and is maintained
+at https://github.com/M87shaonv/workdaddy-M87.
+
+Modifications made on 2026-12-04 by the maintainer of this repository:
+- Fixed WorkBuddy 5.12+ versioned-install decryption key discovery, which
+  restored account reading and automatic login/token refresh.
+- Disabled Sentry diagnostics, usage/favorites uploads, and remote auto-update.
+- Removed locally queued telemetry artifacts.
+
+This program is licensed under the GNU Affero General Public License v3.0 or
+later (AGPL-3.0-or-later). The original upstream license notice is preserved
+in LICENSE; the full GNU AGPL v3 text is in LICENSE.AGPL-3.0.txt.
