@@ -142,36 +142,126 @@ function planSharedPoolDedupe(options = {}) {
   return { keep, remove, branches, detach, lineages: keep.length };
 }
 
-function timestampForDirectory(date) {
-  const d = date instanceof Date ? date : new Date();
-  const pad = (value) => String(value).padStart(2, '0');
-  return d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '-' +
-    pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds());
+const BACKUP_DIR_NAME = 'shared-pool-backup';
+// 旧版本按时间戳生成备份目录；新版本固定为单份备份，升级后顺带清理这些遗留目录。
+const LEGACY_BACKUP_RE = /^shared-pool-backup-\d{8}-\d{6}(-\d+)?$/;
+
+function isPathInside(parent, target) {
+  const rel = path.relative(path.resolve(parent), path.resolve(target));
+  return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
-// 备份运行中的 SQLite 主库、WAL/SHM 与 meta.json。返回备份目录，
-// 调用方必须在修改任何会话数据之前完成备份；任一必需文件复制失败时抛错。
+function isBackupDirectory(dir) {
+  try {
+    return fs.statSync(dir).isDirectory() &&
+      fs.statSync(path.join(dir, 'workbuddy.db')).isFile() &&
+      fs.statSync(path.join(dir, 'meta.json')).isFile();
+  } catch (_) {
+    return false;
+  }
+}
+
+function sharedPoolBackupDir(appDataDir) {
+  return path.join(text(appDataDir), BACKUP_DIR_NAME);
+}
+
+// 固定目录优先；升级前留下的时间戳目录仍可被识别，保证老用户开启着共享池时也能直接恢复。
+function resolveSharedPoolBackupDir(appDataDir, preferredDir) {
+  const root = text(appDataDir);
+  if (!root) return '';
+  const fixed = sharedPoolBackupDir(root);
+  if (isBackupDirectory(fixed)) return fixed;
+  const preferred = text(preferredDir);
+  if (preferred && path.basename(preferred).startsWith('shared-pool-backup-') &&
+      isPathInside(root, preferred) && isBackupDirectory(preferred)) {
+    return preferred;
+  }
+  let newest = '';
+  let newestMtime = -1;
+  try {
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !LEGACY_BACKUP_RE.test(entry.name)) continue;
+      const dir = path.join(root, entry.name);
+      if (!isBackupDirectory(dir)) continue;
+      let mtime = 0;
+      try { mtime = fs.statSync(dir).mtimeMs; } catch (_) {}
+      if (mtime > newestMtime) { newest = dir; newestMtime = mtime; }
+    }
+  } catch (_) {}
+  return newest;
+}
+
+function readSharedPoolBackupInfo(appDataDir, preferredDir) {
+  const dir = resolveSharedPoolBackupDir(appDataDir, preferredDir);
+  if (!dir) return { exists: false, dir: '', createdAt: null, files: [], bytes: 0 };
+  let manifest = null;
+  try { manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')); } catch (_) {}
+  let bytes = 0;
+  const files = [];
+  try {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      files.push(entry.name);
+      try { bytes += fs.statSync(path.join(dir, entry.name)).size; } catch (_) {}
+    }
+  } catch (_) {}
+  return {
+    exists: true,
+    dir,
+    createdAt: manifest && typeof manifest.createdAt === 'string' ? manifest.createdAt : null,
+    files: manifest && Array.isArray(manifest.files) ? manifest.files : files,
+    bytes,
+  };
+}
+
+// 清理本模块的临时目录；保留最近一分钟的目录，避免误删并发请求正在写入的备份。
+function removeStaleSharedPoolTemps(appDataDir) {
+  let entries;
+  try { entries = fs.readdirSync(appDataDir, { withFileTypes: true }); } catch (_) { return; }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith('.shared-pool-')) continue;
+    const dir = path.join(appDataDir, entry.name);
+    let age = 0;
+    try { age = Date.now() - fs.statSync(dir).mtimeMs; } catch (_) { continue; }
+    if (age < 60 * 1000) continue;
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+  }
+}
+
+// 固定目录方案下只保留最新一份；旧时间戳目录在写入新备份后一并删除。
+function removeLegacyBackupDirs(appDataDir, keepDir) {
+  let entries;
+  try { entries = fs.readdirSync(appDataDir, { withFileTypes: true }); } catch (_) { return; }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !LEGACY_BACKUP_RE.test(entry.name)) continue;
+    const dir = path.join(appDataDir, entry.name);
+    if (path.resolve(dir) === path.resolve(keepDir)) continue;
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+  }
+}
+
+// 备份运行中的 SQLite 主库、WAL/SHM 与 meta.json。备份目录固定为
+// shared-pool-backup：重复开启时先完整写入临时目录，再原子替换旧备份，
+// 因此磁盘上永远只有最新一份。调用方必须在修改任何会话数据之前完成备份。
 function backupSharedPoolState(options = {}) {
   const appDataDir = text(options.appDataDir);
   const sessionDbPath = text(options.sessionDbPath);
   const metaPath = text(options.metaPath);
   if (!appDataDir || !sessionDbPath || !metaPath) throw new Error('缺少共享池备份参数');
   const now = options.now instanceof Date ? options.now : new Date();
-  const base = 'shared-pool-backup-' + timestampForDirectory(now);
-  let backupDir = path.join(appDataDir, base);
-  let suffix = 1;
-  while (fs.existsSync(backupDir)) {
-    backupDir = path.join(appDataDir, base + '-' + suffix);
-    suffix += 1;
-  }
-  fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+  const backupDir = sharedPoolBackupDir(appDataDir);
+  fs.mkdirSync(appDataDir, { recursive: true, mode: 0o700 });
+  removeStaleSharedPoolTemps(appDataDir);
+  const tempDir = path.join(appDataDir, '.shared-pool-backup.tmp-' + process.pid + '-' + now.getTime());
+  fs.rmSync(tempDir, { recursive: true, force: true });
+  fs.mkdirSync(tempDir, { recursive: true, mode: 0o700 });
   const copied = [];
   const copy = (file, required) => {
     if (!file || !fs.existsSync(file)) {
       if (required) throw new Error('备份文件不存在: ' + path.basename(file || ''));
       return;
     }
-    const target = path.join(backupDir, path.basename(file));
+    const target = path.join(tempDir, path.basename(file));
     fs.copyFileSync(file, target);
     copied.push(path.basename(file));
   };
@@ -181,21 +271,122 @@ function backupSharedPoolState(options = {}) {
     copy(sessionDbPath + '-wal', false);
     copy(sessionDbPath + '-shm', false);
     copy(metaPath, true);
-    fs.writeFileSync(path.join(backupDir, 'manifest.json'), JSON.stringify({
+    fs.writeFileSync(path.join(tempDir, 'manifest.json'), JSON.stringify({
       createdAt: now.toISOString(),
       files: copied,
-      note: '关闭 WorkBuddy 后，用这些文件覆盖回原位置即可恢复开启共享池前的状态。',
+      note: '始终只保留最新一份备份。恢复请使用 WorkDaddy 面板的「恢复备份」，它会先关闭 WorkBuddy，再用这些文件覆盖回原位置。',
     }, null, 2), { mode: 0o600 });
+    const replaced = fs.existsSync(backupDir);
+    let oldDir = '';
+    if (replaced) {
+      oldDir = path.join(appDataDir, '.shared-pool-backup.old-' + now.getTime());
+      try { fs.renameSync(backupDir, oldDir); }
+      catch (_) { fs.rmSync(backupDir, { recursive: true, force: true }); oldDir = ''; }
+    }
+    try {
+      fs.renameSync(tempDir, backupDir);
+    } catch (error) {
+      if (oldDir) { try { fs.renameSync(oldDir, backupDir); } catch (_) {} }
+      throw error;
+    }
+    if (oldDir) { try { fs.rmSync(oldDir, { recursive: true, force: true }); } catch (_) {} }
+    removeLegacyBackupDirs(appDataDir, backupDir);
+    return { dir: backupDir, files: copied, replaced };
   } catch (error) {
-    // 失败时保留已复制的文件，便于人工排查；错误信息带上目录。
+    try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
     error.backupDir = backupDir;
     throw error;
   }
-  return { dir: backupDir, files: copied };
+}
+
+// 用备份覆盖当前会话数据库。调用方必须保证 WorkBuddy 已退出；恢复前先把
+// 当前库快照到临时目录，复制失败时回滚，避免恢复失败又丢掉现有数据。
+// meta.json 不直接覆盖（其中包含账号列表），由调用方按需合并自动同步配置。
+function restoreSharedPoolState(options = {}) {
+  const appDataDir = text(options.appDataDir);
+  const sessionDbPath = text(options.sessionDbPath);
+  if (!appDataDir || !sessionDbPath) throw new Error('缺少共享池恢复参数');
+  const dir = text(options.backupDir) || resolveSharedPoolBackupDir(appDataDir, '');
+  if (!dir || !isBackupDirectory(dir)) throw new Error('没有可用的共享池备份');
+  const now = options.now instanceof Date ? options.now : new Date();
+  const sidecars = ['-wal', '-shm'];
+  const undoDir = path.join(appDataDir, '.shared-pool-restore-undo-' + now.getTime());
+  fs.mkdirSync(appDataDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(undoDir, { recursive: true, mode: 0o700 });
+  const undo = [];
+  const snapshot = (file, name) => {
+    if (!fs.existsSync(file)) return;
+    fs.copyFileSync(file, path.join(undoDir, name));
+    undo.push(name);
+  };
+  try {
+    snapshot(sessionDbPath, 'workbuddy.db');
+    for (const suffix of sidecars) snapshot(sessionDbPath + suffix, 'workbuddy.db' + suffix);
+    fs.copyFileSync(path.join(dir, 'workbuddy.db'), sessionDbPath);
+    for (const suffix of sidecars) {
+      const source = path.join(dir, 'workbuddy.db' + suffix);
+      const target = sessionDbPath + suffix;
+      // 备份里没有 WAL/SHM 时必须移除当前库的 sidecar，否则旧 WAL 会套用到恢复后的主库。
+      if (fs.existsSync(source)) fs.copyFileSync(source, target);
+      else fs.rmSync(target, { force: true });
+    }
+  } catch (error) {
+    try {
+      if (undo.includes('workbuddy.db')) fs.copyFileSync(path.join(undoDir, 'workbuddy.db'), sessionDbPath);
+      for (const suffix of sidecars) {
+        const name = 'workbuddy.db' + suffix;
+        if (undo.includes(name)) fs.copyFileSync(path.join(undoDir, name), sessionDbPath + suffix);
+        else fs.rmSync(sessionDbPath + suffix, { force: true });
+      }
+    } catch (_) {}
+    try { fs.rmSync(undoDir, { recursive: true, force: true }); } catch (_) {}
+    error.backupDir = dir;
+    throw error;
+  }
+  try { fs.rmSync(undoDir, { recursive: true, force: true }); } catch (_) {}
+  let backupMeta = null;
+  try { backupMeta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')); } catch (_) {}
+  let createdAt = null;
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+    if (manifest && typeof manifest.createdAt === 'string') createdAt = manifest.createdAt;
+  } catch (_) {}
+  return {
+    dir,
+    createdAt,
+    meta: backupMeta,
+    files: ['workbuddy.db', ...sidecars.map((suffix) => 'workbuddy.db' + suffix)],
+  };
+}
+
+// 恢复时只回填与共享池相关的配置：自动同步规则来自备份，共享池开关强制关闭。
+// 账号列表、账号身份等字段保留当前值，避免恢复旧备份时把后来添加的账号一起回滚。
+function mergeRestoredSharedPoolMeta(metaPath, backupMeta, patch = {}) {
+  const target = text(metaPath);
+  if (!target) throw new Error('缺少 meta.json 路径');
+  let current = null;
+  try { current = JSON.parse(fs.readFileSync(target, 'utf8')); } catch (_) {}
+  if (!current || typeof current !== 'object' || Array.isArray(current)) current = {};
+  const restoredAutoCopy = backupMeta && backupMeta.autoCopy;
+  if (restoredAutoCopy && typeof restoredAutoCopy === 'object' && !Array.isArray(restoredAutoCopy)) {
+    current.autoCopy = restoredAutoCopy;
+  }
+  const pool = current.sharedSessionPool && typeof current.sharedSessionPool === 'object' && !Array.isArray(current.sharedSessionPool)
+    ? current.sharedSessionPool : {};
+  current.sharedSessionPool = Object.assign({}, pool, patch || {});
+  const tmp = target + '.tmp.' + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify(current, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, target);
+  try { fs.chmodSync(target, 0o600); } catch (_) {}
+  return current;
 }
 
 module.exports = {
   planSharedPoolDedupe,
   backupSharedPoolState,
-  timestampForDirectory,
+  restoreSharedPoolState,
+  mergeRestoredSharedPoolMeta,
+  readSharedPoolBackupInfo,
+  resolveSharedPoolBackupDir,
+  sharedPoolBackupDir,
 };

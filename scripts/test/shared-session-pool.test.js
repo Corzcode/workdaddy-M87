@@ -5,7 +5,12 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { planSharedPoolDedupe, backupSharedPoolState } = require('../shared-session-pool.js');
+const {
+  planSharedPoolDedupe,
+  backupSharedPoolState,
+  restoreSharedPoolState,
+  mergeRestoredSharedPoolMeta,
+} = require('../shared-session-pool.js');
 
 const lineage = (members) => ({ enabled: true, members });
 
@@ -103,24 +108,80 @@ test('共享池去重：单成员组与缺失行不产生删除', () => {
   assert.deepEqual(plan.branches, []);
 });
 
-test('共享池备份：复制数据库与 meta 并写入 manifest', () => {
+test('共享池备份：固定单份目录，重复备份覆盖旧文件并清理时间戳旧目录', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-shared-pool-test-'));
   try {
     const db = path.join(root, 'workbuddy.db');
     const meta = path.join(root, 'meta.json');
-    fs.writeFileSync(db, 'db-bytes');
+    fs.writeFileSync(db, 'db-v1');
     fs.writeFileSync(meta, '{"accounts":{}}');
-    const result = backupSharedPoolState({
+    // 模拟旧版本留下的时间戳备份目录。
+    const legacy = path.join(root, 'shared-pool-backup-20260101-000000');
+    fs.mkdirSync(legacy);
+    fs.writeFileSync(path.join(legacy, 'workbuddy.db'), 'legacy');
+    fs.writeFileSync(path.join(legacy, 'meta.json'), '{}');
+
+    const first = backupSharedPoolState({
       appDataDir: root,
       sessionDbPath: db,
       metaPath: meta,
       now: new Date(2026, 0, 2, 3, 4, 5),
     });
-    assert.ok(result.dir.includes('shared-pool-backup-20260102-030405'));
-    assert.equal(fs.readFileSync(path.join(result.dir, 'workbuddy.db'), 'utf8'), 'db-bytes');
-    assert.equal(fs.readFileSync(path.join(result.dir, 'meta.json'), 'utf8'), '{"accounts":{}}');
-    const manifest = JSON.parse(fs.readFileSync(path.join(result.dir, 'manifest.json'), 'utf8'));
+    assert.equal(path.basename(first.dir), 'shared-pool-backup');
+    assert.equal(first.replaced, false);
+    assert.equal(fs.existsSync(legacy), false);
+    assert.equal(fs.readFileSync(path.join(first.dir, 'workbuddy.db'), 'utf8'), 'db-v1');
+
+    fs.writeFileSync(db, 'db-v2');
+    fs.writeFileSync(meta, '{"accounts":{"a":1}}');
+    const second = backupSharedPoolState({
+      appDataDir: root,
+      sessionDbPath: db,
+      metaPath: meta,
+      now: new Date(2026, 0, 3, 3, 4, 5),
+    });
+    assert.equal(second.dir, first.dir);
+    assert.equal(second.replaced, true);
+    const backups = fs.readdirSync(root).filter((name) => name.startsWith('shared-pool-backup'));
+    assert.deepEqual(backups, ['shared-pool-backup']);
+    assert.equal(fs.readFileSync(path.join(second.dir, 'workbuddy.db'), 'utf8'), 'db-v2');
+    const manifest = JSON.parse(fs.readFileSync(path.join(second.dir, 'manifest.json'), 'utf8'));
     assert.deepEqual(manifest.files.sort(), ['meta.json', 'workbuddy.db']);
+    assert.equal(manifest.createdAt, new Date(2026, 0, 3, 3, 4, 5).toISOString());
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('共享池恢复：覆盖数据库、同步 sidecar 并回滚失败路径', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-shared-pool-restore-'));
+  try {
+    const db = path.join(root, 'workbuddy.db');
+    const meta = path.join(root, 'meta.json');
+    fs.writeFileSync(db, 'backup-db');
+    fs.writeFileSync(db + '-wal', 'backup-wal');
+    fs.writeFileSync(meta, '{"accounts":{"old":1},"autoCopy":{"allSessions":true}}');
+    const backup = backupSharedPoolState({
+      appDataDir: root,
+      sessionDbPath: db,
+      metaPath: meta,
+      now: new Date(2026, 0, 2, 3, 4, 5),
+    });
+
+    fs.writeFileSync(db, 'current-db');
+    fs.writeFileSync(db + '-wal', 'current-wal');
+    fs.writeFileSync(db + '-shm', 'current-shm');
+    const restored = restoreSharedPoolState({ appDataDir: root, sessionDbPath: db, backupDir: backup.dir });
+    assert.equal(fs.readFileSync(db, 'utf8'), 'backup-db');
+    assert.equal(fs.readFileSync(db + '-wal', 'utf8'), 'backup-wal');
+    assert.equal(fs.existsSync(db + '-shm'), false);
+    assert.equal(restored.meta.autoCopy.allSessions, true);
+    assert.equal(fs.readdirSync(root).some((name) => name.startsWith('.shared-pool-restore')), false);
+
+    const restoredMeta = mergeRestoredSharedPoolMeta(meta, restored.meta, { enabled: false, disabledAt: 1 });
+    assert.equal(restoredMeta.accounts.old, 1);
+    assert.equal(restoredMeta.autoCopy.allSessions, true);
+    assert.equal(restoredMeta.sharedSessionPool.enabled, false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

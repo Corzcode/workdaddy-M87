@@ -30,7 +30,13 @@ const crypto = require('crypto');
 const { accountIdentity, createSessionAccountResolver } = require('./account-identity');
 const { sanitizeSessionCopyError } = require('./session-copy-error');
 const { auditAutoCopyConfig, validateDuplicateMergeMembers } = require('./auto-copy-audit.js');
-const { planSharedPoolDedupe, backupSharedPoolState } = require('./shared-session-pool.js');
+const {
+  planSharedPoolDedupe,
+  backupSharedPoolState,
+  restoreSharedPoolState,
+  mergeRestoredSharedPoolMeta,
+  readSharedPoolBackupInfo,
+} = require('./shared-session-pool.js');
 const { isAllowedApiHost } = require('./api-host.js');
 const { createSessionSearch } = require('./session-search.js');
 const { normalizeSearchRequest } = require('./search-request.js');
@@ -7316,7 +7322,14 @@ function sharedSessionPoolEnabled() {
 
 function sharedPoolPublicStatus() {
   const settings = readSharedSessionPool(DATA_DIR);
-  return Object.assign({}, settings, { supported: PROFILE.kind === 'workbuddy' });
+  const supported = PROFILE.kind === 'workbuddy';
+  return Object.assign({}, settings, {
+    supported,
+    // 面板据此显示「恢复备份」入口；没有备份时按钮隐藏。
+    backup: supported
+      ? readSharedPoolBackupInfo(DATA_DIR, settings.backupDir)
+      : { exists: false, dir: '', createdAt: null, files: [], bytes: 0 },
+  });
 }
 
 // ===== 共享池工作区去重 =====
@@ -7586,6 +7599,67 @@ async function enableSharedSessionPool(options = {}) {
   } catch (error) {
     if (release) { try { release(); } catch (_) {} release = null; }
     throw error;
+  } finally {
+    if (release) { try { release(); } catch (_) {} }
+  }
+}
+
+// 恢复共享池备份：必须保证 WorkBuddy 已退出，避免在客户端持有数据库时覆盖文件。
+// 只还原会话数据库与自动同步配置，保留当前账号列表和账号身份数据；共享池自动关闭。
+async function restoreSharedPoolBackup(backupDir, options = {}) {
+  if (PROFILE.kind !== 'workbuddy') throw new Error('共享会话池仅支持 WorkBuddy 客户端');
+  let release = null;
+  let clientQuit = false;
+  try {
+    // 先取得切换锁再退出客户端：同步任务仍在跑时保持客户端运行并直接报错。
+    if (typeof assertAccountSwitchIdle === 'function') release = await assertAccountSwitchIdle();
+    if (options.restart === true) {
+      log('[shared-pool] 恢复备份：正在退出 WorkBuddy');
+      await quitWorkBuddy();
+      clientQuit = true;
+    }
+    let result;
+    try {
+      result = restoreSharedPoolState({
+        appDataDir: DATA_DIR,
+        sessionDbPath: PROFILE.sessionDb,
+        backupDir,
+      });
+      const now = Date.now();
+      mergeRestoredSharedPoolMeta(path.join(DATA_DIR, 'meta.json'), result.meta, {
+        enabled: false,
+        enabledAt: null,
+        disabledAt: now,
+        backupDir: result.dir,
+        autoCopyAllDisabled: false,
+        deduped: { removed: 0, kept: 0, branches: 0, freedBytes: 0, at: null },
+      });
+      log(`[shared-pool] 已恢复备份 ${path.basename(result.dir)}，共享池已自动关闭`);
+    } catch (error) {
+      // 数据库覆盖失败时客户端已经退出；仍然拉起客户端，避免用户被留在程序关闭状态。
+      if (options.restart === true && clientQuit) {
+        try {
+          await relaunchWorkBuddy();
+          resetClientDebugState();
+          log('[shared-pool] 恢复失败后已重新启动 WorkBuddy');
+        } catch (relaunchError) {
+          log('[shared-pool] 恢复失败且无法重新启动 WorkBuddy: ' + relaunchError.message);
+        }
+      }
+      throw error;
+    }
+    if (options.restart === true) {
+      try {
+        await relaunchWorkBuddy();
+        resetClientDebugState();
+        log('[shared-pool] 恢复完成，已重新启动 WorkBuddy');
+      } catch (error) {
+        log('[shared-pool] 恢复完成，但重新启动 WorkBuddy 失败: ' + error.message);
+      }
+    }
+    // 数据库内容已整体回退，异步重建检索索引，避免阻塞客户端重启。
+    SESSION_SEARCH.reindex().catch((error) => log('[shared-pool] 恢复后重建检索索引失败: ' + error.message));
+    return Object.assign({ settings: readSharedSessionPool(DATA_DIR) }, result);
   } finally {
     if (release) { try { release(); } catch (_) {} }
   }
@@ -13607,6 +13681,30 @@ function handleApi(req, res) {
     if (req.method === 'POST') {
       return readBody(req).then(async (body) => {
         try {
+          // 用共享池备份恢复会话数据库：先回复请求，再退出客户端、覆盖数据库并自动重启。
+          if (body && body.action === 'restore-backup') {
+            const settings = readSharedSessionPool(DATA_DIR);
+            const info = readSharedPoolBackupInfo(DATA_DIR, settings.backupDir);
+            if (!info.exists) return json(res, 404, { ok: false, error: '没有可恢复的共享池备份' });
+            if (body.confirm !== true) return json(res, 400, { ok: false, error: '恢复备份需要确认' });
+            const running = safeClientRunning();
+            if (running === null) {
+              return json(res, 409, { ok: false, error: '无法确认 WorkBuddy 是否在运行，请手动关闭 WorkBuddy 后重试' });
+            }
+            json(res, 202, {
+              ok: true,
+              pending: true,
+              restarting: running === true,
+              backup: info,
+              sharedPool: sharedPoolPublicStatus(),
+            });
+            // 留出时间让面板收到响应并提示用户，再执行退出/恢复。
+            setTimeout(() => {
+              restoreSharedPoolBackup(info.dir, { restart: running === true })
+                .catch((error) => log('[shared-pool] 恢复备份失败: ' + error.message));
+            }, 400);
+            return;
+          }
           // 手动清理合并后产生的重复工作区（同一项目路径只保留一条 spaces）。
           if (body && body.action === 'dedupe-spaces') {
             const result = await dedupeSharedPoolSpaces('shared-pool-dedupe-spaces');

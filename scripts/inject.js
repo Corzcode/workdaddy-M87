@@ -10542,7 +10542,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var sessionsState = {
       uid: undefined, currentUid: '', range: 'all', minBytes: 0, totalBytes: null, list: [], selected: {}, wsExpanded: {}, accounts: [],
       batchMode: false, autoCopy: null, autoCopyAll: false, autoSyncAutomations: false, autoSyncAutomationsBusy: false, autoCopyJob: null, autoCopyPollTimer: null,
-      sharedPool: null, sharedPoolBusy: false,
+      sharedPool: null, sharedPoolBusy: false, restoreBackupBusy: false,
       searchQuery: '', searchResults: [], searchState: '', searchMode: '', searchIndexed: 0, searchSessions: 0, searchHitTotal: 0, searchTimer: null, searchSerial: 0, searching: false
     };
     function isTaskSessionRecordUI(s) {
@@ -10652,6 +10652,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<span class="wbs-sess-auto-all-box" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="12" height="12" rx="2"/><path class="wbs-sess-auto-all-check" d="m4.5 8 2.2 2.2L11.5 5.5"/></svg></span>' +
         '<span class="wbs-sess-auto-all-label">共享会话池</span>' +
         '</button>' +
+        '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-restore-backup" style="display:none" title="用最近一次共享池备份恢复会话数据">恢复备份</button>' +
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-batch">批量操作</button>' +
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-import" title="从加密文件导入会话">' + IMPORT_ICON + '<span>导入</span></button>' +
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-duplicates" title="检查重复同步副本">重复副本</button>' +
@@ -11189,12 +11190,30 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       button.style.display = '';
       var enabled = isSharedPoolEnabledUI();
-      button.disabled = !!sessionsState.batchMode || !!sessionsState.sharedPoolBusy;
+      button.disabled = !!sessionsState.batchMode || !!sessionsState.sharedPoolBusy || !!sessionsState.restoreBackupBusy;
       button.classList.toggle('active', enabled);
       button.setAttribute('aria-checked', enabled ? 'true' : 'false');
       button.setAttribute('title', enabled
         ? '共享池已开启，自动同步已停用；点击关闭（不会改动会话数据）'
         : '所有账号共用同一套会话和工作区，切换账号时只转移归属，不复制文件');
+      updateRestoreBackupButton();
+    }
+    function updateRestoreBackupButton() {
+      if (!sessionsPane) return;
+      var button = sessionsPane.querySelector('#wbs-sess-restore-backup');
+      if (!button) return;
+      var pool = sessionsState.sharedPool || {};
+      var backup = pool.backup || {};
+      var hasBackup = pool.supported !== false && backup.exists === true;
+      button.style.display = hasBackup ? '' : 'none';
+      button.disabled = !!sessionsState.batchMode || !!sessionsState.sharedPoolBusy || !!sessionsState.restoreBackupBusy;
+      if (!hasBackup) {
+        button.setAttribute('title', '暂无可用备份');
+        return;
+      }
+      var when = backup.createdAt ? new Date(backup.createdAt) : null;
+      var label = when && !isNaN(when.getTime()) ? when.toLocaleString() : '最近一次';
+      button.setAttribute('title', '用 ' + label + ' 的备份恢复会话数据；会关闭并自动重启 WorkBuddy');
     }
     function updateAutomationSyncButton() {
       if (!sessionsPane) return;
@@ -11252,7 +11271,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
     }
     function toggleSharedPool(enabled) {
-      if (!sessionsPane || sessionsState.sharedPoolBusy) return;
+      if (!sessionsPane || sessionsState.sharedPoolBusy || sessionsState.restoreBackupBusy) return;
       var titleEl = sessionsPane.querySelector('#wbs-sess-modal-title');
       var body = sessionsPane.querySelector('#wbs-sess-modal-body');
       var okBtn = sessionsPane.querySelector('#wbs-sess-modal-ok');
@@ -11334,7 +11353,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       titleEl.textContent = '开启共享会话池';
       body.innerHTML =
         '<div>' + esc('开启后，所有账号共用同一套会话和工作区：切换账号只转移会话归属，不复制文件，磁盘只保留一份。') + '</div>' +
-        '<div>' + esc('首次开启会先备份 workbuddy.db 和 meta.json，然后合并历史同步产生的重复副本（每组保留一份），并删除其余副本的数据库记录和消息文件。此操作不可撤销。') + '</div>' +
+        '<div>' + esc('开启前会备份 workbuddy.db 和 meta.json，并始终只保留最新一份备份（重复开启会覆盖旧备份）。随后合并历史同步产生的重复副本（每组保留一份），并删除其余副本的数据库记录和消息文件；如出现异常，可用「恢复备份」还原。') + '</div>' +
         '<div>' + esc('同一项目路径下由多个账号产生的重复工作区也会自动合并，保留一条并重新关联会话。') + '</div>' +
         '<div>' + esc('分支副本会保留为独立会话；WorkBuddy 云端可能看到会话在不同账号间转移，属预期行为。如果云端同步异常，可用备份恢复。') + '</div>' +
         '<div>' + esc('开启后，自动同步所有会话和会话复制操作将停用。') + '</div>';
@@ -11346,6 +11365,71 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       showSessModal(true);
       okBtn.onclick = function () { toggleSharedPool(true); };
       cancelBtn.focus();
+    }
+    function confirmRestoreBackup() {
+      if (!sessionsPane || sessionsState.sharedPoolBusy || sessionsState.restoreBackupBusy) return;
+      var titleEl = sessionsPane.querySelector('#wbs-sess-modal-title');
+      var body = sessionsPane.querySelector('#wbs-sess-modal-body');
+      var okBtn = sessionsPane.querySelector('#wbs-sess-modal-ok');
+      var cancelBtn = sessionsPane.querySelector('#wbs-sess-modal-cancel');
+      if (!titleEl || !body || !okBtn || !cancelBtn) return;
+      var pool = sessionsState.sharedPool || {};
+      var backup = pool.backup || {};
+      var when = backup.createdAt ? new Date(backup.createdAt) : null;
+      var label = when && !isNaN(when.getTime()) ? when.toLocaleString() : '最近一次';
+      var size = Number(backup.bytes) > 0 ? sessionCopySizeText(Number(backup.bytes)) : '';
+      titleEl.textContent = '恢复共享池备份';
+      body.innerHTML =
+        '<div>' + esc('将用 ' + label + (size ? '（' + size + '）' : '') + ' 的备份覆盖当前 workbuddy.db 会话数据库。') + '</div>' +
+        '<div>' + esc('恢复前会自动关闭 WorkBuddy，恢复完成后自动重新打开；期间请勿手动启动客户端。') + '</div>' +
+        '<div>' + esc('恢复会同时关闭共享会话池，并还原开启前的自动同步配置；账号列表和其他设置不受影响。') + '</div>' +
+        '<div>' + esc('当前数据库会先做临时快照，恢复失败会自动回滚，不会丢失现有数据。') + '</div>';
+      okBtn.textContent = '恢复并重启';
+      okBtn.disabled = false;
+      okBtn.classList.remove('is-loading');
+      okBtn.removeAttribute('aria-busy');
+      cancelBtn.disabled = false;
+      showSessModal(true);
+      okBtn.onclick = function () { restoreSharedPoolBackup(); };
+      cancelBtn.focus();
+    }
+    function restoreSharedPoolBackup() {
+      if (!sessionsPane || sessionsState.restoreBackupBusy) return;
+      var titleEl = sessionsPane.querySelector('#wbs-sess-modal-title');
+      var body = sessionsPane.querySelector('#wbs-sess-modal-body');
+      var okBtn = sessionsPane.querySelector('#wbs-sess-modal-ok');
+      var cancelBtn = sessionsPane.querySelector('#wbs-sess-modal-cancel');
+      sessionsState.restoreBackupBusy = true;
+      updateSharedPoolButton();
+      if (titleEl) titleEl.textContent = '正在恢复备份…';
+      if (body) body.textContent = '正在关闭 WorkBuddy 并恢复会话数据库，完成后会自动重新打开，请稍候…';
+      if (okBtn) {
+        okBtn.textContent = '正在恢复备份…';
+        okBtn.disabled = true;
+        okBtn.classList.add('is-loading');
+        okBtn.setAttribute('aria-busy', 'true');
+      }
+      // 恢复期间禁止关闭弹窗，避免用户误以为操作已取消。
+      if (cancelBtn) cancelBtn.disabled = true;
+      api('/api/sessions/shared-pool', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'restore-backup', confirm: true }),
+      }).then(function (result) {
+        // 已受理：客户端马上会被关闭并重启，保持弹窗状态等待重启即可。
+        sessionsState.sharedPool = (result && result.sharedPool) || sessionsState.sharedPool;
+        toast('正在恢复备份并重启 WorkBuddy，请稍候…', false, root);
+      }).catch(function (e) {
+        sessionsState.restoreBackupBusy = false;
+        updateSharedPoolButton();
+        if (cancelBtn) cancelBtn.disabled = false;
+        if (okBtn) {
+          okBtn.classList.remove('is-loading');
+          okBtn.removeAttribute('aria-busy');
+        }
+        toast('恢复备份失败: ' + (e.message || e), true, root);
+        confirmRestoreBackup();
+      });
     }
     function shortWs(w) {
       var parts = String(w || '').replace(/\\/g, '/').split('/').filter(Boolean);
@@ -11620,6 +11704,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (sessionsState.sharedPoolBusy) return;
           if (isSharedPoolEnabledUI()) toggleSharedPool(false);
           else confirmSharedPoolEnable();
+        });
+      }
+      var restoreBackupBtn = sessionsPane.querySelector('#wbs-sess-restore-backup');
+      if (restoreBackupBtn) {
+        restoreBackupBtn.addEventListener('click', function () {
+          if (sessionsState.sharedPoolBusy || sessionsState.restoreBackupBusy) return;
+          confirmRestoreBackup();
         });
       }
       // 时间 Segment 组件
@@ -12198,8 +12289,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return filteredSessions().filter(function (s) { return sessionsState.selected[s.id]; }).map(function (s) { return s.id; });
     }
     function showSessModal(show) {
-      // 共享池开启包含备份和删除，进行中禁止用遮罩/Esc 关闭弹窗。
-      if (!show && sessionsState && sessionsState.sharedPoolBusy) return;
+      // 共享池开启/恢复包含备份和文件覆盖，进行中禁止用遮罩/Esc 关闭弹窗。
+      if (!show && sessionsState && (sessionsState.sharedPoolBusy || sessionsState.restoreBackupBusy)) return;
       var mask = sessionsPane.querySelector('#wbs-sess-modal');
       if (mask) mask.style.display = show ? '' : 'none';
       if (!show) {
