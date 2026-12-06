@@ -922,12 +922,22 @@ function ensureAutoCopyMeta(meta) {
 // Memoize on the meta file fingerprint; all writes go through writeMeta
 // (tmp + rename), which always bumps mtime, so a stale view lasts at most one
 // call and self-corrects on the next stat.
+// Callers (including auto-copy planning) must reuse readAutoCopyConfig instead
+// of re-reading meta.json; the single mtime/size cache already covers them all.
 const autoCopyConfigCache = new Map();
+// Cheap process-level counters for diagnosing how often planning reparses
+// meta.json. Returns a copy so callers cannot mutate the counters.
+const autoCopyConfigStats = { calls: 0, misses: 0 };
+function getAutoCopyConfigStats() {
+  return { ...autoCopyConfigStats };
+}
 function readAutoCopyConfig(dataDir) {
+  autoCopyConfigStats.calls++;
   let fingerprint = null;
   try { const stat = fs.statSync(metaFile(dataDir)); fingerprint = stat.mtimeMs + ':' + stat.size; } catch (_) {}
   const cached = autoCopyConfigCache.get(dataDir);
   if (cached && cached.fingerprint === fingerprint) return cached.value;
+  autoCopyConfigStats.misses++;
   const meta = readMeta(dataDir);
   const wasCurrent = !!(meta.autoCopy && meta.autoCopy.version === 2);
   const autoCopy = ensureAutoCopyMeta(meta);
@@ -2201,6 +2211,8 @@ module.exports = {
   readAuthFile,
   updateMeta,
   canonicalWorkspace,
+  readAutoCopyConfig,
+  getAutoCopyConfigStats,
   getAutoCopyRules,
   dedupeAutoCopySessionRows,
   setAutoCopyRule,

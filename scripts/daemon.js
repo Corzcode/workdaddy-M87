@@ -29,6 +29,8 @@ const os = require('os');
 const crypto = require('crypto');
 const { accountIdentity, createSessionAccountResolver } = require('./account-identity');
 const { sanitizeSessionCopyError } = require('./session-copy-error');
+const { auditAutoCopyConfig, validateDuplicateMergeMembers } = require('./auto-copy-audit.js');
+const { isAllowedApiHost } = require('./api-host.js');
 const net = require('net');
 const { inspectPersona, copyPersona, readPersonaSettings, listPersonaSources, configurePersona, dismissPersonaNotice, syncSharedPersonaForSwitch } = require('./persona.js');
 let sessionSync = require('./session-sync.js');
@@ -108,6 +110,8 @@ const {
   backupPath,
   updateMeta,
   canonicalWorkspace,
+  readAutoCopyConfig,
+  getAutoCopyConfigStats,
   getAutoCopyRules,
   dedupeAutoCopySessionRows,
   setAutoCopyRule,
@@ -121,6 +125,7 @@ const {
   normalizeAutoCopyLineages,
   mergeAutoCopyLineages,
   addAutoCopySessionMember,
+  removeAutoCopySessionMember,
   moveAutoCopySession,
   removeAutoCopySession,
   removeAutoCopyAccount,
@@ -548,8 +553,8 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // #507: explicit cleanup of old Windows client temp files, only before a verified cold launch.
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
-const DAEMON_VERSION = '5.2.0';
-const DAEMON_BUILD_ID = 'release-5.2.0-sidebar-indexed-sessions';
+const DAEMON_VERSION = '5.2.0.1';
+const DAEMON_BUILD_ID = 'release-5.2.0.1-sidebar-indexed-sessions';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
@@ -902,7 +907,7 @@ function resolveApplyUpdateVbs() {
 function semverCompare(a, b) {
   const pa = String(a || '').replace(/^v/, '').split(/[-+]/)[0].split('.').map((n) => parseInt(n, 10) || 0);
   const pb = String(b || '').replace(/^v/, '').split(/[-+]/)[0].split('.').map((n) => parseInt(n, 10) || 0);
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < Math.max(3, pa.length, pb.length); i++) {
     const x = pa[i] || 0;
     const y = pb[i] || 0;
     if (x !== y) return x > y ? 1 : -1;
@@ -3979,7 +3984,18 @@ async function automationNotifyToast(detail) {
   return response.result.value;
 }
 let accountSwitchInProgress = false;
+const ACCOUNT_SYNC_FAILURE_TTL_MS = 30 * 60 * 1000;
 const accountSyncFailures = new Map();
+function getAccountSyncFailure(uid) {
+  const key = String(uid || '');
+  const entry = accountSyncFailures.get(key);
+  if (!entry) return null;
+  if (Date.now() - Number(entry.at || 0) > ACCOUNT_SYNC_FAILURE_TTL_MS) {
+    accountSyncFailures.delete(key);
+    return null;
+  }
+  return entry;
+}
 function isIgnorableAutomationSyncFailure(job) {
   if (!job || job.status === 'done' || !Array.isArray(job.details) || !job.details.length) return false;
   const failed = job.details.filter(item => item && item.status === 'failed');
@@ -4029,6 +4045,7 @@ function recordAccountSyncResult(job) {
     // UI history expires after 30 minutes. Keep a compact failure barrier until
     // a subsequent successful synchronization proves this account is ready.
     accountSyncFailures.set(job.targetUid, {
+      at: Date.now(),
       id: job.id, status: job.status, total: job.total, processed: job.processed,
       failed: job.failed, failedItems: job.failedItems, partial: job.partial, conflicts: job.conflicts,
     });
@@ -4064,7 +4081,7 @@ async function acquireAutomationAccountSwitch(options) {
       // Check the latest inbound result, not just an empty queue. A failed job
       // must not silently become permission to switch once its worker stops.
       const uid = String((currentAccount() || {}).uid || '');
-      assertAutoCopySucceeded(accountSyncFailures.get(uid));
+      assertAutoCopySucceeded(getAccountSyncFailure(uid));
       let latest = null;
       for (const job of autoCopyJobs.values()) if (job.targetUid === uid) latest = job;
       assertAutoCopySucceeded(latest);
@@ -4839,6 +4856,7 @@ async function injectWidget(reason, executionContextId) {
   // 改为：先用 Runtime.evaluate 暴力清理任何历史残留（不依赖旧版本的 destroy，避免清不干净），
   // 再 Runtime.evaluate 跑最新文件。脚本顶部自带同样的暴力清理 + 幂等守卫，所以可安全反复注入。
   log(`[cdp] 注入右下角组件 (${reason})`);
+  const injectStartedAt = Date.now();
   const cleanupExpr =
     'try{if(window.__wbsWidget&&typeof window.__wbsWidget.destroy==="function"){window.__wbsWidget.destroy();}}catch(e){}';
   const runtimeContext = executionContextId == null ? {} : { contextId: executionContextId };
@@ -4853,7 +4871,11 @@ async function injectWidget(reason, executionContextId) {
     )
     // Reinjection and daemon replacement must reflect the current input lease,
     // including a reset after an interrupted run. Reply-waiting never locks UI.
-    .then(async (r) => { await automationPanelSetInputActive(automationInputActive); return r; })
+    .then(async (r) => {
+      const elapsed = Date.now() - injectStartedAt;
+      if (elapsed >= 120) log('[cdp] inject ms=' + elapsed + ' reason=' + reason + ' bytes=' + script.length);
+      await automationPanelSetInputActive(automationInputActive); return r;
+    })
     .then(async (r) => { if (!r?.exceptionDetails) await flushSessionPins(); return r; })
     // 注入脚本若在页面抛错，CDP 协议不报错（无 protocol error），会被误判为"已注入"；
     // 显式检查 exceptionDetails 让失败可见、留痕，便于定位 WorkBuddy 版本差异导致的挂载失败。
@@ -5019,6 +5041,8 @@ async function readCdpTargets() {
 
 function readLogTail(maxLines = 120) {
   try {
+    // 异步日志缓冲可能还没落盘；诊断读取前先同步刷出最后一批，保证尾部完整。
+    flushLogBufferSync();
     const text = fs.readFileSync(logFile(DATA_DIR), 'utf8');
     return text.split(/\r?\n/).filter(Boolean).slice(-maxLines).map((line) => redactDiagnosticText(line, 4000));
   } catch (_) {
@@ -5201,6 +5225,19 @@ function scheduleSessionSizeCacheSave() {
     saveSessionSizeCache();
   }, 2000);
   sessionSizeSaveTimer.unref && sessionSizeSaveTimer.unref();
+}
+function invalidateSessionSize(id) {
+  const key = String(id == null ? '' : id).trim();
+  if (!key) return;
+  loadSessionSizeCache();
+  if (!sessionSizeCache.sizes.delete(key)) return;
+  scheduleSessionSizeCacheSave();
+}
+function invalidateAllSessionSizes() {
+  loadSessionSizeCache();
+  if (!sessionSizeCache.sizes.size) return;
+  sessionSizeCache.sizes.clear();
+  scheduleSessionSizeCacheSave();
 }
 async function readSessionSizesCached(ids, options = {}) {
   loadSessionSizeCache();
@@ -6347,6 +6384,9 @@ async function copySessionRecord(src, targetUid, options = {}) {
     if (branched && targetExcluded) return { status: 'skipped', sourceId: src.id, targetId: null };
     const targetId = branched ? crypto.randomUUID() : selection.targetId;
     if (branched) {
+      // 分叉会在目标账号新增一条物理会话；记录完整 lineage/源/目标，
+      // 便于事后区分“正常分叉”与“投影抖动导致的重复副本”。
+      log(`[sessions-auto-copy] 内容分叉，创建新副本 lineage=${lineageId} source=${sourceRow.id} target=${targetId}`);
       aliases.push(targetId);
       if (codeBuddyFiles) codeBuddyFiles.register({...sourceRow,id:targetId,user_id:targetUid});
     }
@@ -6443,11 +6483,18 @@ async function copySessionRecord(src, targetUid, options = {}) {
         else if (!missingOnly) {
           const updatedAt = Number(fromRow.updated_at || 0);
           const lastActivityAt = Number(fromRow.last_activity_at || fromRow.updated_at || 0);
-          await sqliteRun(
+          const updateResult = await sqliteRun(
             'UPDATE sessions SET title = ?, custom_title = ?, status = ?, updated_at = ?, last_activity_at = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL;',
             [fromRow.title || '', fromRow.custom_title || '', fromRow.status || 'Pending',
               updatedAt, lastActivityAt, toRow.id, toRow.user_id]
           );
+          // 目标行可能在快照比较之后被删除/切换账号；0 行更新说明这次同步
+          // 不能算成功，否则会把旧 mapping 当成已同步，下一次切换再建副本。
+          if (updateResult && updateResult.changes === 0) throw new Error('目标会话已变化，请稍后重试');
+          if (!updateResult || updateResult.changes == null) {
+            const saved = await readRow(toRow.id, toRow.user_id);
+            if (!saved) throw new Error('目标会话已变化，请稍后重试');
+          }
           await writeSessionContextWindow(toRow.id, sourceContextWindow);
           await copySessionUsage(fromRow.id, toRow.id);
           persistedTargetRow = Object.assign({}, toRow, {
@@ -6497,14 +6544,22 @@ async function copySessionRecord(src, targetUid, options = {}) {
   const previous = sessionCopyLocks.get(lockKey) || Promise.resolve();
   const current = previous.catch(() => {}).then(perform);
   sessionCopyLocks.set(lockKey, current);
-  try { return await current; }
+  try {
+    const result = await current;
+    // 成功写入源/目标会话后，体积缓存立即失效，避免列表继续展示复制前的大小。
+    if (result) {
+      invalidateSessionSize(result.sourceId || src.id);
+      if (result.targetId) invalidateSessionSize(result.targetId);
+    }
+    return result;
+  }
   finally {
     if (sessionCopyLocks.get(lockKey) === current) sessionCopyLocks.delete(lockKey);
     scheduleSessionSyncCacheSave();
   }
 }
 
-async function buildAutoCopyPlan(sourceUid, targetUid, requestedSessionIds = []) {
+async function buildAutoCopyPlanInner(sourceUid, targetUid, requestedSessionIds = []) {
   const source = String(sourceUid || '').trim();
   const target = String(targetUid || '').trim();
   if (!source || !target || source === target) return [];
@@ -6664,8 +6719,10 @@ async function buildAutoCopyPlan(sourceUid, targetUid, requestedSessionIds = [])
         const refreshed = await refreshStableMappedPayload(
           row, mapping, targetById.get(String(mapping.targetId)), lineageId
         );
-        if (initializedClean(row) || refreshed) {
-          clearStableDirtyMarker(row, mapping, refreshed);
+        // 只有快照比较确认“内容仍然一致”时才跳过。dirty baseline 只能证明
+        // 渲染器之后没看到变化，不能证明 daemon 离线期间没有真实编辑。
+        if (refreshed) {
+          clearStableDirtyMarker(row, mapping, true);
           continue;
         }
       }
@@ -6689,11 +6746,10 @@ async function buildAutoCopyPlan(sourceUid, targetUid, requestedSessionIds = [])
     }
     if (!mapping || mapping.fingerprintVersion !== 3 || !mapping.targetId) { dirtyRows.push(row); continue; }
     if (mappingSourceRevisionMatches(mapping, source, row)) continue;
-    // Once the renderer has supplied a baseline, a persisted revision drift
-    // without a dirty event is historical lineage churn, not a content edit.
-    // Keep missing target rows on the worker path so first-time recovery still
-    // creates the physical copy.
-    if (!(initializedClean(row) && stableTargetExists(mapping))) dirtyRows.push(row);
+    // 仅 updated_at 漂移（last_activity/status/标题均未变）属于打开/激活会话的
+    // 生命周期噪声，可以安全跳过；last_activity 或标题变化则可能是 daemon 离线
+    // 期间的真实编辑，即使没有 dirty 事件也必须进入 worker，避免漏同步。
+    if (!(mappingSourceLifecycleRevisionMatches(mapping, row) && stableTargetExists(mapping))) dirtyRows.push(row);
   }
   if (!dirtyRows.length) return [];
 
@@ -6872,6 +6928,19 @@ function resolveAutoCopyTargetId(sourceUid, targetUid, sessionId) {
   }
 }
 
+// Thin wrapper so every plan can report how much meta.json parsing it caused.
+// Only counters are logged; conversation titles and account names never appear.
+async function buildAutoCopyPlan(sourceUid, targetUid, requestedSessionIds = []) {
+  const before = getAutoCopyConfigStats();
+  const plan = await buildAutoCopyPlanInner(sourceUid, targetUid, requestedSessionIds);
+  const after = getAutoCopyConfigStats();
+  log('[sessions-auto-copy] plan source=' + String(sourceUid || '').trim() +
+    ' target=' + String(targetUid || '').trim() +
+    ' metaReads=' + (after.calls - before.calls) +
+    ' misses=' + (after.misses - before.misses));
+  return plan;
+}
+
 function runAutoCopyQueue() {
   if (autoCopyWorkerRunning || !autoCopyQueue.length) return;
   autoCopyWorkerRunning = true;
@@ -6956,6 +7025,7 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
     // period after account navigation. Give that one requested session a
     // bounded backoff retry window; ordinary sessions remain fail-fast.
     const activeSessionRetryDelays = [350, 700, 1200];
+    const isRetryableCopyError = (error) => /正在变化|稍后重试|忙|busy|EBUSY|EPERM|EACCES|ENOENT/i.test(String(error && error.message || ''));
     let nextIndex = 0;
     const recoverOpenSessionTarget = (src) => {
       if (!job.openSessionId || String(src && src.id || '') !== job.openSessionId || job.openSessionTargetId) return;
@@ -7009,10 +7079,14 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
               });
               break;
             } catch (error) {
-              if (!activeSession || copyAttempt >= activeSessionRetryDelays.length) throw error;
-              const retryDelay = activeSessionRetryDelays[copyAttempt];
+              // 当前会话失败会阻塞切换后的视图，多试几次；其他会话只对
+              // 明确属于“文件/记录正在变化”的瞬态错误重试一次，避免把
+              // 真正的格式/权限错误拖成长时间重试。
+              const retryLimit = activeSession ? activeSessionRetryDelays.length : 1;
+              if (copyAttempt >= retryLimit || (!activeSession && !isRetryableCopyError(error))) throw error;
+              const retryDelay = activeSession ? activeSessionRetryDelays[copyAttempt] : 500;
               copyAttempt++;
-              log(`[sessions-auto-copy] 当前会话复制失败，${retryDelay}ms 后重试 attempt=${copyAttempt}: ${error.message}`);
+              log(`[sessions-auto-copy] 会话复制失败，${retryDelay}ms 后重试 attempt=${copyAttempt}: ${error.message}`);
               await new Promise((resolve) => setTimeout(resolve, retryDelay));
               await yieldAutoCopyToRenderer();
             }
@@ -10952,7 +11026,15 @@ function buildAutomationSnapshot(raw = readAutomationRawSnapshot()) {
 }
 
 function handleApi(req, res) {
-  const url = new URL(req.url, `http://${req.headers.host || HOST}`);
+  if (!isAllowedApiHost(req.headers.host)) {
+    return json(res, 403, { ok: false, error: 'Host 不被允许' });
+  }
+  let url;
+  try {
+    url = new URL(req.url, `http://${req.headers.host || HOST}`);
+  } catch (_) {
+    return json(res, 400, { ok: false, error: '请求 URL 无效' });
+  }
   const p = url.pathname;
   const origin = String(req.headers.origin || '');
   res.__wbsCorsOrigin = origin && isAllowedApiOrigin(origin) ? origin : '';
@@ -11467,6 +11549,7 @@ function handleApi(req, res) {
         const r = deleteAccount(DATA_DIR, uid, log);
         if (wasPrimary) primaryAccountStore.set('');
         const rulesRemoved = removeAutoCopyAccount(DATA_DIR, uid);
+        invalidateCurrentAccountCache();
         log(`[delete] 已永久删除账号备份 ${uid}（auth 存档清理 ${r.authFilesRemoved} 个）`);
         return json(res, 200, { ok: true, deleted: r.deleted, uid, rulesRemoved, authFilesRemoved: r.authFilesRemoved });
       } catch (e) {
@@ -11487,6 +11570,7 @@ function handleApi(req, res) {
       if (!await codeBuddyNative.logout()) throw new Error('CodeBuddy 未确认退出');
       writeCodeBuddyNativeState(beforeLogout && beforeLogout.uid || '', true);
       await syncCodeBuddyAuth();
+      invalidateCurrentAccountCache();
       return json(res, 200, {ok:true,quit:false,relaunched:false});
     })().catch(error => json(res, 500, {ok:false,error:error.message}));
     return (async () => {
@@ -11511,6 +11595,7 @@ function handleApi(req, res) {
         if (fs.existsSync(targetAuthFile)) {
           throw new Error('删除登录文件后仍然存在');
         }
+        invalidateCurrentAccountCache();
         await relaunchWorkBuddy();
         relaunched = true;
         return json(res, 200, { ok: true, quit, relaunched });
@@ -12353,6 +12438,7 @@ function handleApi(req, res) {
             imported.push(uid);
           }
           if (!imported.length) throw new Error('没有找到符合格式的账号，请先让 WorkBuddy 整理 JSON');
+          invalidateCurrentAccountCache();
           log(`[import] JSON 导入 ${imported.length}/${candidates.length} 个账号`);
           return json(res, 200, { ok: true, imported, count: imported.length });
         }
@@ -12398,6 +12484,7 @@ function handleApi(req, res) {
           imported.push(uid);
         }
         log(`[import] 成功导入 ${imported.length}/${list.length} 个账号`);
+        invalidateCurrentAccountCache();
         return json(res, 200, { ok: true, imported, count: imported.length });
       } catch (e) {
         log(`[import] 导入失败: ${e.message}`);
@@ -12818,6 +12905,51 @@ function handleApi(req, res) {
       .then((rows) => json(res, 200, { ok: true, workspaces: rows.map((r) => r.cwd) }))
       .catch((e) => json(res, 500, { ok: false, error: e.message }));
   }
+  // 自动复制一致性审计：GET /api/sessions/duplicates
+  // 只读：返回重复成员、失效映射等诊断信息，不修改任何会话或元数据。
+  if (req.method === 'GET' && p === '/api/sessions/duplicates') {
+    return Promise.resolve()
+      .then(async () => {
+        const config = readAutoCopyConfig(DATA_DIR);
+        const rows = await sqliteQuery('SELECT id,user_id,title,custom_title,updated_at FROM sessions WHERE deleted_at IS NULL;');
+        return json(res, 200, { ok: true, ...auditAutoCopyConfig(config, rows) });
+      })
+      .catch((e) => json(res, 500, { ok: false, error: e.message }));
+  }
+  // 合并重复成员：POST /api/sessions/duplicates/merge
+  // 仅在两侧快照完全一致时把 removeId 从 lineage 中摘除；不删除会话文件，
+  // 也不修改 keepId 的内容。
+  if (req.method === 'POST' && p === '/api/sessions/duplicates/merge') {
+    return readBody(req).then(async (body) => {
+      try {
+        if (!body || body.confirm !== true) return json(res, 400, { ok: false, error: '需要确认后才能合并' });
+        const lineageId = typeof body.lineageId === 'string' ? body.lineageId.trim() : '';
+        const uid = typeof body.uid === 'string' ? body.uid.trim() : '';
+        const keepId = typeof body.keepId === 'string' ? body.keepId.trim() : '';
+        const removeId = typeof body.removeId === 'string' ? body.removeId.trim() : '';
+        if (!lineageId) return json(res, 400, { ok: false, error: '缺少合并参数' });
+        const config = readAutoCopyConfig(DATA_DIR);
+        const lineage = config.sessions[lineageId];
+        const validation = validateDuplicateMergeMembers(lineage, uid, keepId, removeId);
+        if (!validation.ok) return json(res, validation.status, { ok: false, error: validation.error });
+        const members = Array.isArray(lineage.members) ? lineage.members : [];
+        const aliases = Array.from(new Set(members.map((member) => String(member && member.id || '').trim()).filter(Boolean)));
+        const cache = getSessionSyncCache();
+        const keepSnapshot = await sessionSync.readSnapshotAsync(PROFILE.dataRoot, keepId, aliases, cache);
+        const removeSnapshot = await sessionSync.readSnapshotAsync(PROFILE.dataRoot, removeId, aliases, cache);
+        if (sessionSync.compareSnapshots(keepSnapshot, removeSnapshot).kind !== 'equal') {
+          return json(res, 409, { ok: false, error: '两侧内容不同，不能合并' });
+        }
+        if (!removeAutoCopySessionMember(DATA_DIR, lineageId, uid, removeId)) {
+          return json(res, 409, { ok: false, error: '重复成员已不存在' });
+        }
+        invalidateSessionSize(removeId);
+        return json(res, 200, { ok: true, kept: keepId, removed: removeId });
+      } catch (e) {
+        return json(res, 400, { ok: false, error: e.message });
+      }
+    });
+  }
   // 模型连通测试：只返回网络/HTTP 状态，不记录或回传 URL 查询参数、API Key 等敏感内容。
   // 大多数 OpenAI 兼容服务的根路径不响应（404），因此按候选顺序探测真实端点：
   //   {base}/models → {base}/v1/models（base 未带版本前缀时）→ base 本身。
@@ -13155,6 +13287,12 @@ function handleApi(req, res) {
           result = await importSessions(body && body.content, body && body.password, body && body.targetUid);
         }
         log(`[sessions-import] 已导入 ${result.imported.length} 个会话，失败 ${result.failed} 个`);
+        // 导入会生成新的物理会话 ID，清掉可能残留的旧体积记录。
+        for (const item of result.imported) {
+          if (!item) continue;
+          invalidateSessionSize(item.id);
+          invalidateSessionSize(item.sourceId);
+        }
         return json(res, 200, {
           ok: true,
           count: result.imported.length,
@@ -13348,6 +13486,7 @@ function handleApi(req, res) {
         // Keep the family graph until DB deletion succeeds so a failed bulk
         // delete can be previewed and retried with the same linked members.
         recordSessionDeletion(DATA_DIR, matchedRows);
+        matchedIds.forEach((id) => invalidateSessionSize(id));
         log(`[sessions-delete] 已真实删除 ${matchedIds.length} 个会话（DB + ${filesRemoved} 项文件，级联副本 ${cascaded}）`);
         return json(res, 200, { ok: true, deleted: matchedIds.length, requested: ids.length, cascaded, filesRemoved, rulesRemoved });
       } catch (e) {
@@ -14149,7 +14288,22 @@ function restoreSleepMode() {
 
 function startServer() {
   const server = http.createServer((req, res) => {
-    if (req.url.startsWith('/api/')) return handleApi(req, res);
+    // 统一 API 入口：同步异常和 Promise 拒绝都在这里收口，避免冒泡到 uncaughtException。
+    if (String(req.url || '').startsWith('/api/')) {
+      const failApiRequest = (error) => {
+        log('[api] 请求异常: ' + redactDiagnosticText(String((error && error.stack) || error || '未知错误'), 2000));
+        if (res.writableEnded || res.destroyed) return;
+        if (!res.headersSent) { json(res, 500, { ok: false, error: '内部错误' }); return; }
+        try { res.end(); } catch (_) {}
+      };
+      try {
+        const pending = handleApi(req, res);
+        if (pending && typeof pending.then === 'function') pending.catch(failApiRequest);
+      } catch (error) {
+        failApiRequest(error);
+      }
+      return;
+    }
     // 官方背景图静态服务：/wallpapers/<name>（供面板「主题」页缩略图预览）
     if (req.method === 'GET' && /^\/wallpapers\//.test(req.url)) {
       try {
@@ -14202,6 +14356,21 @@ function startServer() {
     }
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('not found');
+  });
+
+  // 畸形请求行/请求头在 HTTP 解析层就被拒绝时，用 JSON 400 收口而不是让 socket 异常冒泡。
+  server.on('clientError', (error, socket) => {
+    if (!socket || !socket.writable || socket.destroyed) {
+      try { if (socket) socket.destroy(); } catch (_) {}
+      return;
+    }
+    const body = JSON.stringify({ ok: false, error: '请求格式无效' });
+    try {
+      socket.end('HTTP/1.1 400 Bad Request\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ' +
+        Buffer.byteLength(body) + '\r\nConnection: close\r\n\r\n' + body);
+    } catch (_) {
+      try { socket.destroy(); } catch (__) {}
+    }
   });
 
   // DevTools WebSocket 代理：只接受当前 CDP DevTools 页面来源，拒绝任意网页借代理控制 renderer。

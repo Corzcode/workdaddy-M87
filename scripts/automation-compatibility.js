@@ -1,13 +1,13 @@
 'use strict';
 function stableVersion(value) {
-  if (typeof value !== 'string' || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value)) throw new Error('Expected a stable version: major.minor.patch');
+  if (typeof value !== 'string' || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?$/.test(value)) throw new Error('Expected a stable version: major.minor.patch[.build]');
   const parts=value.split('.').map(Number);
   if(!parts.every(Number.isSafeInteger))throw new Error('Version exceeds supported range');
   return parts;
 }
 function versionAtLeast(actual, minimum) {
   const a=stableVersion(actual),b=stableVersion(minimum);
-  for(let i=0;i<3;i++)if(a[i]!==b[i])return a[i]>b[i];
+  for(let i=0;i<Math.max(a.length,b.length);i++)if((a[i]||0)!==(b[i]||0))return (a[i]||0)>(b[i]||0);
   return true;
 }
 function validateRequirements(requires) {

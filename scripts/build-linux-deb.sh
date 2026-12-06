@@ -60,8 +60,8 @@ fi
 
 SOURCE_VERSION="$(sed -n "s/^const DAEMON_VERSION = '\([^']*\)';/\1/p" scripts/daemon.js | head -1)"
 VERSION="${WORKDADDY_BUILD_VERSION:-$SOURCE_VERSION}"
-if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "版本号必须是 x.y.z: $VERSION" >&2
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+  echo "版本号必须是 x.y.z 或 x.y.z.w: $VERSION" >&2
   exit 2
 fi
 

@@ -33,8 +33,8 @@ else
 fi
 
 VERSION="${WORKDADDY_BUILD_VERSION:-$(grep -o "DAEMON_VERSION = '[^']*'" scripts/daemon.js | head -1 | cut -d"'" -f2)}"
-if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "错误：发布版本必须是 x.y.z，实际为 ${VERSION}" >&2
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+  echo "错误：发布版本必须是 x.y.z 或 x.y.z.w，实际为 ${VERSION}" >&2
   exit 2
 fi
 PROFILE="${WORKDADDY_BUILD_PROFILE:-}"
@@ -246,17 +246,17 @@ with open(daemon, encoding='utf-8') as f:
 s = re.sub(r"(const DAEMON_VERSION = ')[^']+(';)", r"\g<1>" + build_version + r"\g<2>", s, count=1)
 
 # Build ID 也必须跟随发布版本。保留日期/功能后缀用于区分同版本构建，
-# 只替换 release- 后面的 x.y.z，避免旧源码残留例如 release-1.0.13。
+# 只替换 release- 后面的版本段，避免旧源码残留例如 release-1.0.13。
 build_id = re.search(r"const DAEMON_BUILD_ID = '([^']+)'", s)
 if not build_id:
     raise SystemExit('daemon.js 缺少 DAEMON_BUILD_ID')
 current_build_id = build_id.group(1)
 if current_build_id.startswith('release-'):
     suffix = current_build_id[len('release-'):]
-    suffix = re.sub(r'^\d+\.\d+\.\d+(?=-|$)', build_version, suffix, count=1)
+    suffix = re.sub(r'^\d+(?:\.\d+){2,3}(?=-|$)', build_version, suffix, count=1)
     next_build_id = 'release-' + suffix
 else:
-    raise SystemExit('DAEMON_BUILD_ID 格式必须为 release-x.y.z-...')
+    raise SystemExit('DAEMON_BUILD_ID 格式必须为 release-x.y.z[.w]-...')
 s = re.sub(r"(const DAEMON_BUILD_ID = ')[^']+(';)", r"\g<1>" + next_build_id + r"\g<2>", s, count=1)
 with open(daemon, 'w', encoding='utf-8', newline='') as f:
     f.write(s)

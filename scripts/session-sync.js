@@ -16,51 +16,117 @@ const RUNTIME_IDENTITY_REPAIR = Symbol('runtime-identity-repair');
 const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 
 // Large session files are hashed in a worker so auto-copy/sync does not block
-// the daemon event loop while hashing hundreds of megabytes.
+// the daemon event loop while hashing hundreds of megabytes. Each worker owns
+// its own pending-task map, so a stuck or crashed worker only affects its own
+// tasks; the next hash call rebuilds a fresh worker.
 let WorkerCtor = null;
 try { WorkerCtor = require('node:worker_threads').Worker; } catch (_) { /* worker_threads unavailable */ }
 const HASH_WORKER_THRESHOLD = 1024 * 1024;
-let hashWorker = null;
+const HASH_WORKER_BASE_TIMEOUT_MS = 30 * 1000;
+const HASH_WORKER_PER_MB_TIMEOUT_MS = 1000;
+const HASH_WORKER_MAX_TIMEOUT_MS = 5 * 60 * 1000;
 let hashWorkerSeq = 0;
-const hashWorkerTasks = new Map();
-function failHashWorker(error) {
+const hashWorkerPool = [];
+
+function hashWorkerLimit() {
+  const raw = Number.parseInt(process.env.WORKDADDY_HASH_WORKERS, 10);
+  if (!Number.isFinite(raw)) return 1;
+  return Math.min(2, Math.max(1, raw));
+}
+
+// Base 30s + 1s per MB of the file being hashed, capped at 5 minutes.
+function hashWorkerTimeoutMs(size) {
+  const bytes = Number.isFinite(size) && size > 0 ? size : 0;
+  const timeout = HASH_WORKER_BASE_TIMEOUT_MS +
+    Math.ceil(bytes / (1024 * 1024)) * HASH_WORKER_PER_MB_TIMEOUT_MS;
+  return Math.min(HASH_WORKER_MAX_TIMEOUT_MS, timeout);
+}
+
+// Marks a worker unusable exactly once, rejects only its own pending tasks and
+// removes it from the pool so the next hash call can rebuild a replacement.
+function failHashWorker(slot, error) {
+  if (!slot || slot.dead) return;
+  slot.dead = true;
+  const index = hashWorkerPool.indexOf(slot);
+  if (index !== -1) hashWorkerPool.splice(index, 1);
   const failure = error instanceof Error ? error : new Error('hash worker failed');
-  for (const task of hashWorkerTasks.values()) task.reject(failure);
-  hashWorkerTasks.clear();
-  const worker = hashWorker;
-  hashWorker = null;
-  try { if (worker) worker.terminate(); } catch (_) {}
-}
-function getHashWorker() {
-  if (hashWorker) return hashWorker;
-  if (typeof WorkerCtor !== 'function') return null;
-  try {
-    const worker = new WorkerCtor(path.join(__dirname, 'session-hash-worker.js'));
-    worker.unref();
-    worker.on('message', (message) => {
-      const task = hashWorkerTasks.get(message && message.id);
-      if (!task) return;
-      hashWorkerTasks.delete(message.id);
-      if (message.error) task.reject(new Error(message.error));
-      else task.resolve(message);
-    });
-    worker.on('error', (error) => { if (hashWorker === worker) failHashWorker(error); });
-    worker.on('exit', (code) => { if (hashWorker === worker) failHashWorker(new Error('hash worker exited: ' + code)); });
-    hashWorker = worker;
-    return worker;
-  } catch (_) {
-    hashWorker = null;
-    return null;
+  const tasks = [...slot.tasks.values()];
+  slot.tasks.clear();
+  for (const task of tasks) {
+    task.cancelTimer();
+    task.reject(failure);
   }
+  try { slot.worker.terminate(); } catch (_) {}
 }
+
+function createHashWorker() {
+  if (typeof WorkerCtor !== 'function') return null;
+  let worker;
+  try { worker = new WorkerCtor(path.join(__dirname, 'session-hash-worker.js')); }
+  catch (_) { return null; }
+  const slot = { worker, tasks: new Map(), dead: false };
+  worker.on('message', (message) => {
+    const id = message && message.id;
+    if (slot.dead || id === undefined || id === null) return;
+    const task = slot.tasks.get(id);
+    if (!task) return;
+    slot.tasks.delete(id);
+    task.cancelTimer();
+    if (message.error) task.reject(new Error(message.error));
+    else task.resolve(message);
+  });
+  worker.on('error', (error) => failHashWorker(slot, error));
+  worker.on('exit', (code) => failHashWorker(slot, new Error('hash worker exited: ' + code)));
+  // Unref after listeners are attached: attaching a message listener re-refs the
+  // underlying port, so an early unref would keep the daemon alive on exit.
+  worker.unref();
+  return slot;
+}
+
+// Grow the pool lazily up to the configured limit (1-2) and pick the worker
+// with the fewest pending tasks, so idle workers are preferred.
+function acquireHashWorker() {
+  const limit = hashWorkerLimit();
+  if (!hashWorkerPool.length) {
+    const slot = createHashWorker();
+    if (slot) hashWorkerPool.push(slot);
+  } else if (hashWorkerPool.length < limit && hashWorkerPool.every(slot => slot.tasks.size > 0)) {
+    const slot = createHashWorker();
+    if (slot) hashWorkerPool.push(slot);
+  }
+  if (!hashWorkerPool.length) return null;
+  let chosen = hashWorkerPool[0];
+  for (const slot of hashWorkerPool) if (slot.tasks.size < chosen.tasks.size) chosen = slot;
+  return chosen;
+}
+
 function hashInWorker(file, expected) {
-  const worker = getHashWorker();
-  if (!worker) return null;
+  const slot = acquireHashWorker();
+  if (!slot) return null;
   return new Promise((resolve, reject) => {
+    if (slot.dead) { reject(new Error('hash worker unavailable')); return; }
     const id = ++hashWorkerSeq;
-    hashWorkerTasks.set(id, { resolve, reject });
-    try { worker.postMessage({ id, file, expected }); }
-    catch (error) { hashWorkerTasks.delete(id); reject(error); }
+    const timeoutMs = hashWorkerTimeoutMs(expected && expected.size);
+    let timer = setTimeout(() => {
+      timer = null;
+      const task = slot.tasks.get(id);
+      if (!task) return;
+      // Settle this task exactly once, then drop the possibly-hung worker so
+      // its remaining tasks fall back to in-process hashing.
+      slot.tasks.delete(id);
+      const error = new Error('hash worker timed out after ' + timeoutMs + 'ms');
+      error.code = 'HASH_WORKER_TIMEOUT';
+      task.reject(error);
+      failHashWorker(slot, new Error('hash worker timed out'));
+    }, timeoutMs);
+    const task = {
+      resolve,
+      reject,
+      cancelTimer: () => { if (timer) { clearTimeout(timer); timer = null; } },
+    };
+    slot.tasks.set(id, task);
+    try { slot.worker.postMessage({ id, file, expected }); }
+    catch (error) { slot.tasks.delete(id); task.cancelTimer(); reject(error); }
   });
 }
 
@@ -697,9 +763,11 @@ async function selectTargetSnapshot(source, targetIds, readTarget, preferredId) 
       // WorkBuddy 5.6 can briefly expose a session file while the account
       // projection is still settling. A single conflict sample is not enough
       // evidence of an independent branch: retry the same target before the
-      // caller allocates a new physical session id.
+      // caller allocates a new physical session id. Cloud sync/projection can
+      // take a few seconds, so back off up to ~3s before treating it as a
+      // real branch and creating another copy.
       if (comparison.kind === 'conflict') {
-        for (const delayMs of [100, 200, 400]) {
+        for (const delayMs of [100, 200, 400, 800, 1600]) {
           await new Promise(resolve => setTimeout(resolve, delayMs));
           try {
             const retry = await readTarget(id);
@@ -1161,4 +1229,5 @@ async function repairRuntimeIdentity(snapshot, options) {
 module.exports = {
   readSessionSizes, readSnapshot, readSnapshotAsync, readSessionFingerprintAsync, readSessionQuickFingerprintAsync, compareSnapshots, selectTargetSnapshot,
   applySnapshot, applySnapshotAsync, repairRuntimeIdentity, pruneSyncBackups, inspectSyncBackups,
+  hashWorkerTimeoutMs, hashWorkerLimit,
 };

@@ -121,8 +121,8 @@ try {
   } else {
     $Version = $Version.Trim()
   }
-  if ($Version -notmatch '^\d+\.\d+\.\d+$') {
-    throw "版本号必须是 x.y.z 格式，实际为: $Version"
+  if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
+    throw "版本号必须是 x.y.z 或 x.y.z.w 格式，实际为: $Version"
   }
 
   $gitBashCandidates = @(
