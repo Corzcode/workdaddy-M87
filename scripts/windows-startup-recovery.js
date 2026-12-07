@@ -6,6 +6,11 @@ const path = require('node:path');
 // Only sample metadata of the selected installation; never read application or
 // account contents, search other installations, or infer updates from age alone.
 function readWorkBuddyInstallation(binary) {
+  if (typeof binary !== 'string' || !binary.trim()) {
+    const error = new Error('WorkBuddy 客户端路径为空，无法验证安装');
+    error.exitCode = 4;
+    throw error;
+  }
   const root = path.dirname(binary);
   const files = [binary, path.join(root, 'resources', 'app.asar'),
     path.join(root, 'resources', 'app', 'package.json'), path.join(root, 'chrome_elf.dll'),

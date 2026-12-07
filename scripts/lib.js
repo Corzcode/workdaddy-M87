@@ -291,9 +291,11 @@ function wdCompatExpandDiscoveredExe(exe, appNames) {
   ];
 }
 
-function wdCompatDiscoveredWindowsExeCandidates(appNames) {
+function wdCompatDiscoveredWindowsExeCandidates(appNames, options = {}) {
   const now = Date.now();
-  const cacheKey = appNames.map((name) => String(name).toLowerCase()).sort().join('|');
+  const allowDriveScan = options.allowDriveScan !== false;
+  const cacheKey = appNames.map((name) => String(name).toLowerCase()).sort().join('|') +
+    (allowDriveScan ? '|scan' : '|no-scan');
   if (WD_COMPAT_DISCOVERY.key === cacheKey && WD_COMPAT_DISCOVERY.at &&
       now - WD_COMPAT_DISCOVERY.at < WD_COMPAT_DISCOVERY_TTL_MS) {
     return WD_COMPAT_DISCOVERY.paths.slice();
@@ -308,8 +310,8 @@ function wdCompatDiscoveredWindowsExeCandidates(appNames) {
   };
   add(wdCompatRunningExePaths());
   add(wdCompatRegistryExePaths());
-  // 进程和注册表都没命中时才做全盘扫描；日常取钥通常在第一步就已命中。
-  if (!candidates.length) add(wdCompatScanFixedDrives(appNames));
+  // 进程和注册表都没命中时才做全盘扫描；已有显式配置时跳过，避免白等 6 秒。
+  if (!candidates.length && allowDriveScan) add(wdCompatScanFixedDrives(appNames));
   WD_COMPAT_DISCOVERY.at = now;
   WD_COMPAT_DISCOVERY.key = cacheKey;
   WD_COMPAT_DISCOVERY.paths = candidates;
@@ -327,7 +329,7 @@ function wdCompatWindowsExeCandidates(options = {}) {
   const candidates = [];
   // 运行中/注册表/全盘发现的客户端优先级最高：机器上可能同时存在多份安装，
   // 只有当前运行的那份掌握账号密文对应的 at-rest 密钥；显式 target 次之。
-  candidates.push(...wdCompatDiscoveredWindowsExeCandidates(appNames));
+  candidates.push(...wdCompatDiscoveredWindowsExeCandidates(appNames, { allowDriveScan: !configured }));
   // 真正的 Electron 入口优先于根目录启动桩，避免每次取钥都拉起一个客户端实例。
   if (configured) candidates.push(...wdCompatVersionedAppCandidates(pathApi.dirname(configured), appNames));
   // CodeBuddy cannot expose WorkBuddy's storage binding. Keep both official

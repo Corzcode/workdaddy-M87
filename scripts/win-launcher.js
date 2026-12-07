@@ -24,14 +24,21 @@ const {
   assertAuthenticatedDaemonCapability,
   assertDaemonServiceIdentity,
   assertDaemonTerminationIdentity,
+  assertProcessEnumerationComplete,
   assertSameProcessIdentity,
+  createProcessEnumeration,
+  describeProcessEnumerationState,
   detectWindowsPrivilege,
   detectNativeWindowsPrivilege,
   assertVerifiedNodeProcess,
   buildNativeProcessQuery,
+  enumerationProcessList,
+  filterProcessEnumeration,
+  filterProcessList,
   filterVerifiedNodeProcesses,
   filterVerifiedWindowsProcesses,
   parseCimProcessResult,
+  parseCimProcessResultDetailed,
   resolveWindowsExecutable,
   sameWindowsPath,
   selectRunningProfileBinary,
@@ -431,8 +438,11 @@ function powershellLiteral(value) {
 }
 
 // 通过 CIM 查询当前 profile 主程序的路径、父 PID 和命令行；命令行正文绝不写入日志/Sentry。
-function getWorkBuddyProcesses() {
-  if (process.platform !== 'win32') return [];
+// 返回带完整性元信息的枚举结果：不可读的匹配行会标记 complete=false，绝不静默丢弃。
+function enumerateWorkBuddyProcesses() {
+  if (process.platform !== 'win32') {
+    return createProcessEnumeration({ processes: [], skipped: 0, errors: [], complete: true });
+  }
   const names = [...PROFILE_PROCESS_NAMES].map((name) => `\"${name}\"`).join(',');
   const command = buildNativeProcessQuery(
     path.join(SCRIPTS_DIR, 'windows-process-boundary.ps1'),
@@ -441,12 +451,23 @@ function getWorkBuddyProcesses() {
   const result = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], {
     encoding: 'utf8', timeout: 10000, windowsHide: true,
   });
-  return parseCimProcessResult(result, {
+  const enumeration = parseCimProcessResultDetailed(result, {
     requireCommandLine: true,
     requireCurrentOwner: true,
     requireNativeArguments: true,
     allowTransientNotFound: true,
-  }).filter(row => PROFILE.kind !== 'codebuddy' || isCodeBuddyBinary(row.ExecutablePath,PROFILE.id));
+  });
+  if (PROFILE.kind !== 'codebuddy') return enumeration;
+  // CodeBuddy profile 需要按品牌过滤；用枚举辅助函数保留 complete/skipped/errors。
+  return filterProcessEnumeration(enumeration,
+    (row) => isCodeBuddyBinary(row.ExecutablePath, PROFILE.id));
+}
+
+function getWorkBuddyProcesses() {
+  const enumeration = enumerateWorkBuddyProcesses();
+  // 兼容旧调用方：枚举不完整时直接失败关闭，避免把部分结果当成完整列表。
+  assertProcessEnumerationComplete(enumeration);
+  return enumerationProcessList(enumeration);
 }
 
 // 仅保留为本地端口诊断；daemon 启动成功必须走 exactDaemonStatus 完整身份校验。
@@ -458,18 +479,35 @@ function isPrewarmProcess(process) {
   return /(?:^|\s)--prewarm(?:\s|$)/i.test(String(process && process.CommandLine || ''));
 }
 
-function workBuddyProcesses(binary = null) {
+function workBuddyProcessEnumeration(binary = null) {
   // WorkBuddy AI keeps a headless prewarm helper alive between windows. It is
   // not the user-facing app and must not block a cold launch or be terminated.
-  const processes = getWorkBuddyProcesses().filter((process) => !isPrewarmProcess(process));
-  if (!binary) return processes;
-  const verified = filterVerifiedWindowsProcesses(
-    binary, processes, fs.realpathSync.native, PROFILE.customTarget ? PROFILE_BINARY_NAMES : null
+  // 枚举辅助函数保留 complete/skipped/errors，避免直接 filter() 丢失完整性。
+  const enumeration = filterProcessEnumeration(
+    enumerateWorkBuddyProcesses(), (process) => !isPrewarmProcess(process)
   );
-  if (processes.length !== verified.length) {
+  if (!binary) return enumeration;
+  const verified = filterVerifiedWindowsProcesses(
+    binary, enumeration.processes, fs.realpathSync.native, PROFILE.customTarget ? PROFILE_BINARY_NAMES : null
+  );
+  // 枚举本身不完整时不要先抛“安装目录不匹配”：交给 assertProcessEnumerationComplete
+  // 给出统一的“无法确认客户端进程状态”提示。完整枚举下才检查目录归属。
+  if (enumeration.complete === true && enumeration.processes.length !== verified.length) {
     throw new Error('存在当前 profile 进程，但没有进程属于已验证安装目录，请先手动退出后重试');
   }
-  return verified;
+  return createProcessEnumeration({
+    processes: verified,
+    skipped: enumeration.skipped,
+    errors: enumeration.errors,
+    complete: enumeration.complete,
+  });
+}
+
+function workBuddyProcesses(binary = null) {
+  const enumeration = workBuddyProcessEnumeration(binary);
+  // 退出/重启/替换等破坏性路径都经过这里：枚举不完整时失败关闭。
+  assertProcessEnumerationComplete(enumeration);
+  return enumerationProcessList(enumeration);
 }
 
 // 只读诊断：tasklist 结果仅写入失败快照，绝不进入任何 taskkill 参数或退出判定。
@@ -499,46 +537,75 @@ function processHasCdpArg(process, port = CDP_PORT) {
   return processCdpPort(process) === Number(port);
 }
 
-function processDiagnostics(binary = null) {
+function diagnosticRows(processes) {
+  return processes.map((p) => ({
+    pid: Number(p.ProcessId),
+    parentPid: Number(p.ParentProcessId) || null,
+    name: String(p.Name || ''),
+    executable: path.basename(String(p.ExecutablePath || '')),
+    hasCommandLine: Boolean(String(p.CommandLine || '').trim()),
+    hasCdpArg: processCdpPort(p) > 0,
+    cdpPort: processCdpPort(p) || null,
+    hasExpectedCdpArg: processHasCdpArg(p),
+  }));
+}
+
+// 只读诊断：枚举不完整时明确报告“状态未知”，不能显示成“无匹配进程”。
+function workBuddyProcessDiagnosticState(binary = null) {
   try {
-    return workBuddyProcesses(binary).map((p) => ({
-      pid: Number(p.ProcessId),
-      parentPid: Number(p.ParentProcessId) || null,
-      name: String(p.Name || ''),
-      executable: path.basename(String(p.ExecutablePath || '')),
-      hasCommandLine: Boolean(String(p.CommandLine || '').trim()),
-      hasCdpArg: processCdpPort(p) > 0,
-      cdpPort: processCdpPort(p) || null,
-      hasExpectedCdpArg: processHasCdpArg(p),
-    }));
+    const enumeration = workBuddyProcessEnumeration(binary);
+    return {
+      state: describeProcessEnumerationState(enumeration),
+      complete: enumeration.complete,
+      skipped: enumeration.skipped,
+      errors: enumeration.errors,
+      rows: diagnosticRows(enumeration.processes),
+    };
   } catch (error) {
     // CIM is a live snapshot. A process exiting between enumeration and parsing
     // must not turn the diagnostic path into a launcher failure. Lifecycle and
     // termination authorization still call workBuddyProcesses directly.
-    log('WorkBuddy 进程诊断暂不可用（进程可能刚刚退出）: ' + error.message);
-    return [];
+    return {
+      state: 'unknown',
+      complete: false,
+      skipped: 0,
+      errors: [{ code: String(error && error.code || 'query-failed'), message: String(error && error.message || error) }],
+      rows: [],
+    };
   }
 }
 
+function processDiagnostics(binary = null) {
+  const state = workBuddyProcessDiagnosticState(binary);
+  if (state.state === 'unknown') {
+    log('WorkBuddy 进程状态未知（枚举不完整）: ' +
+      (state.errors.map((item) => item.message).join('; ') || 'unknown'));
+    return [];
+  }
+  return state.rows;
+}
+
 function logProcessDiagnostics(binary, prefix = 'WorkBuddy 进程诊断') {
-  const rows = processDiagnostics(binary);
-  log(prefix + ': ' + (rows.length ? JSON.stringify(rows) : '无匹配进程'));
-  return rows;
+  const state = workBuddyProcessDiagnosticState(binary);
+  const detail = state.state === 'unknown'
+    ? '状态未知（枚举不完整）'
+    : (state.rows.length ? JSON.stringify(state.rows) : '无匹配进程');
+  log(prefix + ' [' + state.state + ']: ' + detail);
+  return state.rows;
 }
 
 // 仅保留给旧调用方的状态查询。真正的启动流程会在 findWorkBuddy() 后，
 // 通过 quitWorkBuddy() 对当前 profile 的已验证进程做精确重启。
 function requireWorkBuddyClosedBeforeLaunch() {
   if (process.platform !== 'win32') return false;
-  let rows;
-  try {
-    rows = workBuddyProcesses();
-  } catch (error) {
-    log('无法确认 WorkBuddy 是否已退出: ' + error.message);
+  const state = workBuddyProcessDiagnosticState();
+  if (state.state === 'unknown') {
+    log('无法确认 WorkBuddy 当前进程状态（枚举不完整）: ' +
+      (state.errors.map((item) => item.message).join('; ') || 'unknown'));
     showWindowsMessageBox(WBS_BRAND, '无法确认 WorkBuddy 当前状态，请先完全退出 WorkBuddy 后再重试。');
     return true;
   }
-  if (!rows.length) return false;
+  if (state.state === 'not-running') return false;
   log('检测到 WorkBuddy 已在运行，停止本次冷启动请求');
   showWindowsMessageBox(WBS_BRAND, '请先完全退出 WorkBuddy，再重新点击桌面快捷方式。');
   return true;
@@ -619,7 +686,7 @@ function findWorkBuddy() {
   };
   const runningBin = selectRunningProfileBinary(
     [...PROFILE_BINARY_NAMES],
-    getWorkBuddyProcesses().filter((process) => !isPrewarmProcess(process))
+    filterProcessList(getWorkBuddyProcesses(), (process) => !isPrewarmProcess(process))
   );
   const envBin = tryFile(process.env.WBSWITCH_WORKBUDDY_BIN);
   if (process.env.WBSWITCH_WORKBUDDY_BIN && !envBin) {
@@ -1335,6 +1402,8 @@ function runNativeHelper(args, options = {}) {
 let nativeDiscoveryState = null;
 let nativeWatchdogAttempts = [];
 let nativeLaunchState = null;
+// 每个启动器进程只提示一次首次启动较慢，避免重启/兜底路径重复打扰。
+let firstLaunchHintShown = false;
 
 function nativeWorkBuddyProcessSummary() {
   const summary = { queryStatus: null, count: 0, withPath: 0, uniquePathCount: 0 };
@@ -1378,6 +1447,13 @@ function stopNativeWorkBuddy() {
     error.exitCode = result.status;
     throw error;
   }
+}
+
+function notifyFirstWorkBuddyDiscovery() {
+  if (firstLaunchHintShown) return;
+  firstLaunchHintShown = true;
+  // 气泡提示以 detached PowerShell 派发，立即返回，不阻塞后续定位/启动。
+  showWindowsNotification(WBS_BRAND, '首次加载较慢，正在启动并定位 WorkBuddy，请稍候…');
 }
 
 function findWorkBuddyNative() {
@@ -1765,6 +1841,9 @@ async function nativeStartupMain() {
   await configureUiPort();
   let wb = null;
   if (!(await isWorkBuddyCdp())) {
+    // 首次启动需要在同步的 findWorkBuddyNative 中做注册表/常见目录探测（兜底还有全盘扫描），
+    // 该同步调用期间无法再调度定时器，因此先立即发一次非阻塞气泡提示。
+    notifyFirstWorkBuddyDiscovery();
     wb = findWorkBuddyNative();
     if (!wb) {
       const error = new Error('未找到安装时选择的 WorkBuddy 客户端；请重新运行 WorkDaddy 安装程序修改路径');
@@ -1784,6 +1863,22 @@ async function nativeStartupMain() {
     return 0;
   }
 
+  // 第一次 isWorkBuddyCdp() 成功时不会解析 wb；若随后 CDP 消失（客户端退出/更新），
+  // 这里必须重新解析客户端路径。解析放在结束进程之前：便携版可能只能从运行中的
+  // 进程映像发现路径，先 stop 再找会丢失唯一线索。
+  if (!wb) {
+    notifyFirstWorkBuddyDiscovery();
+    wb = findWorkBuddyNative();
+    if (!wb) {
+      const error = new Error('未找到安装时选择的 WorkBuddy 客户端；请重新运行 WorkDaddy 安装程序修改路径');
+      error.sentryStage = 'windows-native-launcher-workbuddy-path';
+      error.sentryExtra = {
+        discovery: nativeWorkBuddyDiscoverySummary(),
+        processes: nativeWorkBuddyProcessSummary(),
+      };
+      throw error;
+    }
+  }
   if (nativeWorkBuddyRunning()) {
     log('WorkBuddy 已运行但没有 CDP，按当前 profile 的唯一真实路径精确重启');
     stopNativeWorkBuddy();

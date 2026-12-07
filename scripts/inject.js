@@ -2489,6 +2489,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '已关闭共享会话池；会话数据未改动': 'Shared session pool disabled; session data was not changed',
     '开启共享池失败: ': 'Could not enable the shared pool: ',
     '关闭共享池失败: ': 'Could not disable the shared pool: ',
+    '上次去重未完成，请使用「恢复备份」': 'The previous dedupe did not finish. Use “Restore backup”.',
+    '上次去重未完成，恢复备份将解除异常状态；会关闭并自动重启 WorkBuddy': 'The previous dedupe did not finish. Restoring the backup clears this state; WorkBuddy will be closed and restarted.',
     '共享池': 'Shared pool',
     '单份存储': 'Single copy',
     '会话已随账号转移': 'sessions moved with the account',
@@ -2543,7 +2545,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '派出前当前 Buddy 查询失败': 'Could not load current Buddy before departure', '旅行地点查询失败': 'Could not load travel destinations', 'Buddy 派出失败': 'Buddy departure failed',
     '账号 {account}：Buddy 已派出旅行': 'Account {account}: Buddy departed', '账号 {account}：暂无可用旅行地点': 'Account {account}: No travel destinations available', '账号 {account}：尚未选择 Buddy，暂不派出': 'Account {account}: No Buddy selected; skipping departure',
     '账号 {account}：今天已经处理过旅行，跳过': 'Account {account}: Travel already handled today; skipping', '账号 {account}：旅行处理失败：{reason}': 'Account {account}: Travel failed: {reason}', '部分账号 Buddy 操作失败，请查看运行记录': 'Some Buddy actions failed. Check the run log.',
-    ' 分支到新会话': ' Start a new conversation here', '账号设置': 'Account settings', '悬浮窗口': 'Hover popovers', '排序方式': 'Sort by', '积分不足时的账号切换建议': 'Suggest switching accounts when credits run low',
+    ' 分支到新会话': ' Start a new conversation here', '账号设置': 'Account settings', '悬浮窗口': 'Hover popovers', '排序方式': 'Sort by', '积分不足时的账号切换建议': 'Suggest switching accounts when credits run low', '智能轮换': 'Smart rotation',
     '查询失败，请重新选择时间重试': 'Query failed. Select a time range to retry.',
     '查询已中断，请重新选择时间重试': 'Query interrupted. Select a time range to retry.',
     '无法读取查询进度，请重新选择时间重试': 'Could not read progress. Select a time range to retry.',
@@ -7858,6 +7860,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function rotationReminderEnabled() {
       try { return localStorage.getItem(rotationReminderKey) !== '0'; } catch (_) { return true; }
     }
+    var smartRotationKey = 'workdaddy.account.smartRotation.' + PROFILE_ID;
+    function smartRotationEnabled() {
+      try { return localStorage.getItem(smartRotationKey) === '1'; } catch (_) { return false; }
+    }
+    function setSmartRotationEnabled(enabled) {
+      try { localStorage.setItem(smartRotationKey, enabled ? '1' : '0'); } catch (_) {}
+      if (!enabled) window.__wbsSmartRotationSuppressAutoContinue = false;
+    }
     function accountNoteHoverEnabled() {
       try { return localStorage.getItem(WBS_ACCOUNT_NOTE_HOVER_KEY) !== '0'; } catch (_) { return true; }
     }
@@ -7884,6 +7894,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<button class="wbs-acct-eye" type="button" data-act="model-rate-limit-summary" title="模型限制" aria-label="模型限制" aria-expanded="false">' + MODEL_RATE_LIMIT_ICON + '</button>' +
         '</div>' +
         '<div class="wbs-acct-actions">' +
+        '<label class="wbs-smart-rotation" title="积分不足时自动切换账号，不发送任何消息"><span>智能轮换</span><span class="wbs-switch"><input type="checkbox" data-act="smart-rotation" aria-label="智能轮换"><span class="wbs-switch-slider"></span></span></label>' +
         '<button class="wbs-acct-io wbs-acct-icon" type="button" data-act="token-stats" title="用量统计" aria-label="用量统计">' + TOKEN_STATS_ICON + '</button>' +
         '<button class="wbs-acct-io wbs-acct-icon" type="button" data-act="export" title="选择账号并输入密码后导出备份" aria-label="导出账号">' + EXPORT_ICON + '</button>' +
         '<button class="wbs-acct-io wbs-acct-icon" type="button" data-act="import" title="从加密导出文件导入账号备份" aria-label="导入账号">' + IMPORT_ICON + '</button>' +
@@ -7904,6 +7915,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (eyeBtn) eyeBtn.addEventListener('click', toggleAccountMask);
       root.querySelector('[data-act="export"]').addEventListener('click', onExportAccounts);
       root.querySelector('[data-act="token-stats"]').addEventListener('click', onTokenStats);
+      var smartRotationToggle = root.querySelector('[data-act="smart-rotation"]');
+      if (smartRotationToggle) {
+        smartRotationToggle.checked = smartRotationEnabled();
+        smartRotationToggle.addEventListener('change', function () {
+          setSmartRotationEnabled(smartRotationToggle.checked);
+          if (smartRotationToggle.checked) {
+            closeRotationNotice();
+            syncSmartRotationSuppression();
+          } else {
+            window.__wbsSmartRotationSuppressAutoContinue = false;
+          }
+        });
+      }
       root.querySelector('[data-act="import"]').addEventListener('click', function () {
         openAccountImportChoice();
       });
@@ -8719,7 +8743,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       function findBadge(target) {
         var node = target;
         while (node && node !== accountsPane) {
-          if (node.nodeType === 1 && node.classList && node.classList.contains('wbs-model-rate-limit')) return node;
+          if (node.nodeType === 1 && node.classList &&
+              (node.classList.contains('wbs-model-rate-limit') || node.classList.contains('wbs-health-model-limit'))) return node;
           node = node.parentNode;
         }
         return null;
@@ -10830,7 +10855,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!listEl) return;
       var silent = !!(options && options.silent);
       if (silent && (!canRefreshSessions() || sessionsState.loading)) return;
-      var snapshot = silent ? JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.autoCopyAll, !!(sessionsState.sharedPool && sessionsState.sharedPool.enabled)]) : null;
+      var snapshot = silent ? JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.autoCopyAll, sharedPoolUiStateKey(sessionsState.sharedPool)]) : null;
       var serial = sessionsState.readSerial = (sessionsState.readSerial || 0) + 1;
       sessionsState.loading = true;
       if (!silent) listEl.innerHTML = '<div class="wbs-empty">加载中…</div>';
@@ -10840,10 +10865,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return api(url).then(function (d) {
         if (!alive || serial !== sessionsState.readSerial || (silent && !canRefreshSessions())) return;
         // A local rule toggle may finish before this older read returns.
-        if (silent && snapshot !== JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.autoCopyAll, !!(sessionsState.sharedPool && sessionsState.sharedPool.enabled)])) return;
+        if (silent && snapshot !== JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.autoCopyAll, sharedPoolUiStateKey(sessionsState.sharedPool)])) return;
         var nextList = (d && d.sessions) || [];
         var nextAutoCopy = (d && d.autoCopy) || null;
-        if (silent && snapshot === JSON.stringify([nextList, d && d.totalBytes, nextAutoCopy, !!(d && d.autoCopyAll), !!(d && d.sharedPool && d.sharedPool.enabled)])) return;
+        if (silent && snapshot === JSON.stringify([nextList, d && d.totalBytes, nextAutoCopy, !!(d && d.autoCopyAll), sharedPoolUiStateKey(d && d.sharedPool)])) return;
         // Capture at response time so scrolling during the request is retained.
         var listScroll = listEl.scrollTop, bodyScroll = body.scrollTop;
         // 任务会话（is_playground=1）保留在列表中，由渲染层归入「任务」分组展示与操作。
@@ -11169,6 +11194,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function isSharedPoolEnabledUI() {
       return !!(sessionsState.sharedPool && sessionsState.sharedPool.enabled);
     }
+    // 静默刷新只在快照变化时重绘：恢复状态和备份时间也必须纳入，否则
+    // recoveryRequired 变化后按钮/恢复入口要等到下一次非静默加载才更新。
+    function sharedPoolUiStateKey(pool) {
+      pool = pool || {};
+      var backup = pool.backup || {};
+      return [!!pool.enabled, !!pool.recoveryRequired, backup.exists === true, backup.createdAt || ''];
+    }
     function updateAutoCopyAllButton() {
       if (!sessionsPane) return;
       var button = sessionsPane.querySelector('#wbs-sess-auto-all');
@@ -11190,12 +11222,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       button.style.display = '';
       var enabled = isSharedPoolEnabledUI();
-      button.disabled = !!sessionsState.batchMode || !!sessionsState.sharedPoolBusy || !!sessionsState.restoreBackupBusy;
+      var recoveryRequired = !!(sessionsState.sharedPool && sessionsState.sharedPool.recoveryRequired);
+      // 上次去重中断时禁止再次开启，必须先恢复备份解除异常状态。
+      button.disabled = recoveryRequired || !!sessionsState.batchMode || !!sessionsState.sharedPoolBusy || !!sessionsState.restoreBackupBusy;
       button.classList.toggle('active', enabled);
       button.setAttribute('aria-checked', enabled ? 'true' : 'false');
-      button.setAttribute('title', enabled
-        ? '共享池已开启，自动同步已停用；点击关闭（不会改动会话数据）'
-        : '所有账号共用同一套会话和工作区，切换账号时只转移归属，不复制文件');
+      button.setAttribute('title', recoveryRequired
+        ? '上次去重未完成，请使用「恢复备份」'
+        : (enabled
+          ? '共享池已开启，自动同步已停用；点击关闭（不会改动会话数据）'
+          : '所有账号共用同一套会话和工作区，切换账号时只转移归属，不复制文件'));
       updateRestoreBackupButton();
     }
     function updateRestoreBackupButton() {
@@ -11205,15 +11241,30 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var pool = sessionsState.sharedPool || {};
       var backup = pool.backup || {};
       var hasBackup = pool.supported !== false && backup.exists === true;
+      var recoveryRequired = pool.recoveryRequired === true;
       button.style.display = hasBackup ? '' : 'none';
       button.disabled = !!sessionsState.batchMode || !!sessionsState.sharedPoolBusy || !!sessionsState.restoreBackupBusy;
       if (!hasBackup) {
         button.setAttribute('title', '暂无可用备份');
         return;
       }
+      if (recoveryRequired) {
+        button.setAttribute('title', '上次去重未完成，恢复备份将解除异常状态；会关闭并自动重启 WorkBuddy');
+        return;
+      }
       var when = backup.createdAt ? new Date(backup.createdAt) : null;
       var label = when && !isNaN(when.getTime()) ? when.toLocaleString() : '最近一次';
       button.setAttribute('title', '用 ' + label + ' 的备份恢复会话数据；会关闭并自动重启 WorkBuddy');
+    }
+    // 失败后以服务端状态为准：去重中断会进入 recoveryRequired，此时必须引导恢复备份，
+    // 而不是继续弹出必然失败的“开启”确认框。
+    function refreshSharedPoolState() {
+      return api('/api/sessions/shared-pool').then(function (result) {
+        if (result && result.sharedPool) sessionsState.sharedPool = result.sharedPool;
+        updateSharedPoolButton();
+        updateAutoCopyAllButton();
+        return sessionsState.sharedPool;
+      }).catch(function () { return sessionsState.sharedPool; });
     }
     function updateAutomationSyncButton() {
       if (!sessionsPane) return;
@@ -11338,9 +11389,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         sessionsState.sharedPoolBusy = false;
         updateSharedPoolButton();
         if (cancelBtn) cancelBtn.disabled = false;
-        toast((enabled ? '开启共享池失败: ' : '关闭共享池失败: ') + (e.message || e), true, root);
-        // 失败后恢复为可重试的确认弹窗，而不是停在“正在开启”的文案上。
-        if (enabled) confirmSharedPoolEnable();
+        var failureText = String((e && e.message) || e);
+        toast((enabled ? '开启共享池失败: ' : '关闭共享池失败: ') + failureText, true, root);
+        if (!enabled) return;
+        // 失败可能已进入 recoveryRequired；先刷新真实状态，必要时关闭弹窗并引导恢复备份。
+        refreshSharedPoolState().then(function (pool) {
+          if (pool && pool.recoveryRequired) {
+            showSessModal(false);
+            if (failureText.indexOf('恢复备份') < 0) toast('上次去重未完成，请使用「恢复备份」', true, root);
+            return;
+          }
+          // 失败后恢复为可重试的确认弹窗，而不是停在“正在开启”的文案上。
+          confirmSharedPoolEnable();
+        });
       });
     }
     function confirmSharedPoolEnable() {
@@ -13118,6 +13179,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!aboutPane) return;
       aboutPane.dataset.built = '1';
       aboutPane.innerHTML =
+        '<div class="wbs-pcard wbs-settings-card" id="wbs-update-check-card">' +
+          '<div class="wbs-settings-row">' +
+            '<span class="wbs-pcard-title">版本更新</span>' +
+            '<button type="button" class="wbs-modal-btn" id="wbs-update-check-btn">检查更新</button>' +
+          '</div>' +
+          '<div class="wbs-pcard-sub" id="wbs-update-check-status">启动时自动检查更新</div>' +
+        '</div>' +
         '<div class="wbs-pcard wbs-about-update" id="wbs-update-card" style="display:none">' +
           '<div class="wbs-update-head">' +
             '<span class="wbs-update-dot" aria-hidden="true"></span>' +
@@ -13227,8 +13295,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       wireClientLaunchSettings();
       wireClientTempCleanup();
       acRenderMonitorLogModal();
-      // 自动更新：检查 + 红点 + 更新卡片
-      checkForUpdate();
+      var updateCheckBtn = aboutPane.querySelector('#wbs-update-check-btn');
+      if (updateCheckBtn) updateCheckBtn.addEventListener('click', function () { checkForUpdate(true); });
+      // 打开关于页时强制刷新一次，确保启动检查后构建的卡片能显示结果。
+      checkForUpdate(true);
     }
 
     function wireClientTempCleanup() {
@@ -13337,19 +13407,88 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     }
 
     // 自动更新 UI：查询 /api/update-check（force=1 每次面板打开都强制刷新，不受 daemon 6 小时缓存限制）
-    // → 有新版则 tab 红点 + 更新卡片 → 点击走 下载→安装→自动重启
-    function checkForUpdate() {
-      api('/api/update-check?force=1').then(function (d) {
+    // → 有新版则 tab 红点 + 更新卡片 → 点击走 下载→校验→确认安装
+    function formatUpdateDate(value) {
+      if (!value) return '';
+      var d = new Date(value);
+      if (isNaN(d.getTime())) return '';
+      var pad = function (n) { return String(n).padStart(2, '0'); };
+      return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+    }
+    function formatUpdateSize(bytes) {
+      var n = Number(bytes) || 0;
+      if (n <= 0) return '';
+      if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+      return (n / (1024 * 1024)).toFixed(1) + ' MB';
+    }
+    function showUpdateCheckFailure(message) {
+      if (!aboutPane) return;
+      var card = aboutPane.querySelector('#wbs-update-card');
+      if (!card) return;
+      card.style.display = '';
+      var title = aboutPane.querySelector('#wbs-update-title');
+      if (title) title.textContent = '检查更新失败';
+      var notes = aboutPane.querySelector('#wbs-update-notes');
+      if (notes) notes.textContent = message || '无法连接更新服务器';
+      var btn = aboutPane.querySelector('#wbs-update-btn');
+      if (btn) btn.style.display = 'none';
+    }
+    var lastUpdateCheckAt = 0;
+    function checkForUpdate(force) {
+      var now = Date.now();
+      // 启动检查和面板打开检查可能相邻触发；非强制请求 60 秒内复用结果。
+      if (!force && lastUpdateCheckAt && now - lastUpdateCheckAt < 60000) return;
+      lastUpdateCheckAt = now;
+      var checkBtn = aboutPane && aboutPane.querySelector('#wbs-update-check-btn');
+      var checkStatus = aboutPane && aboutPane.querySelector('#wbs-update-check-status');
+      var finishCheck = function () {
+        if (checkBtn) {
+          checkBtn.disabled = false;
+          checkBtn.textContent = '检查更新';
+        }
+      };
+      if (checkBtn) {
+        checkBtn.disabled = true;
+        checkBtn.textContent = '检查中…';
+      }
+      if (checkStatus) checkStatus.textContent = '正在检查更新…';
+      api('/api/update-check' + (force ? '?force=1' : '')).then(function (d) {
+        finishCheck();
         var tab = root.querySelector('.wbs-tab[data-tab="about"]');
-        var card = aboutPane.querySelector('#wbs-update-card');
+        var card = aboutPane && aboutPane.querySelector('#wbs-update-card');
         if (tab) tab.classList.remove('wbs-tab-dot');
         if (card) card.style.display = 'none';
-        if (!d || !d.hasUpdate) return; // 无更新或检查失败：清除旧提示后不打扰
+        var btn = aboutPane && aboutPane.querySelector('#wbs-update-btn');
+        if (btn) {
+          btn.style.display = '';
+          btn.disabled = false;
+          btn.textContent = '立即更新';
+          btn.onclick = function () { startUpdate(); };
+        }
+        if (!d) {
+          if (checkStatus) checkStatus.textContent = '检查更新失败';
+          return;
+        }
+        if (!d.hasUpdate) {
+          if (checkStatus) {
+            checkStatus.textContent = d.error
+              ? '检查更新失败：' + (d.error || d.message || '未知错误')
+              : '已是最新版本 v' + (d.current || d.latest || '');
+          }
+          // 无更新不打扰；但检查失败要给出明确提示。
+          if (d.error) showUpdateCheckFailure(d.error || d.message);
+          return;
+        }
+        if (checkStatus) {
+          checkStatus.textContent = '发现新版本 v' + d.latest + (d.current ? '（当前 v' + d.current + '）' : '');
+        }
         if (tab) tab.classList.add('wbs-tab-dot');
         if (!card) return;
         card.style.display = '';
         var title = aboutPane.querySelector('#wbs-update-title');
-        if (title) title.textContent = '发现新版本 v' + d.latest;
+        if (title) {
+          title.textContent = '发现新版本 v' + d.latest + (d.current ? '（当前 v' + d.current + '）' : '');
+        }
         var notes = aboutPane.querySelector('#wbs-update-notes');
         if (notes) {
           var noteLines = (d.notes || '').split('\n').map(function (l) {
@@ -13357,13 +13496,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           }).filter(function (l) {
             return l && !/^SHA-?256[:：]/i.test(l) && !/^[a-f0-9]{64}\s/i.test(l) && !/^https?:\/\//i.test(l) && !/full changelog/i.test(l);
           });
-          notes.textContent = noteLines.join('\n') || '有新版本可用，点击更新。';
+          var metaLines = [];
+          var published = formatUpdateDate(d.publishedAt);
+          if (published) metaLines.push('发布时间：' + published);
+          var assetMeta = [];
+          if (d.assetName) assetMeta.push(d.assetName);
+          var sizeText = formatUpdateSize(d.assetSize);
+          if (sizeText) assetMeta.push(sizeText);
+          if (assetMeta.length) metaLines.push('安装包：' + assetMeta.join(' · '));
+          notes.textContent = metaLines.concat(noteLines).join('\n') || '有新版本可用，点击更新。';
         }
-        var btn = aboutPane.querySelector('#wbs-update-btn');
-        if (btn) {
-          btn.onclick = function () { startUpdate(); };
-        }
-      }).catch(function () {});
+      }).catch(function (e) {
+        finishCheck();
+        if (checkStatus) checkStatus.textContent = '检查更新失败：' + ((e && e.message) || e);
+        showUpdateCheckFailure(e && e.message);
+      });
     }
 
     function updateLogTimestamp() {
@@ -13444,68 +13591,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
     }
 
-    var windowsInstallerOpening = false;
-    function openWindowsInstaller(prog, btn) {
-      if (!btn || windowsInstallerOpening) return;
-      windowsInstallerOpening = true;
-      btn.disabled = true;
-      btn.textContent = '正在打开…';
-      appendUpdateLog(prog, '正在打开已校验的安装程序…');
-      api('/api/update-apply', { method: 'POST' }).then(function (result) {
-        if (!result || !result.ok || !result.opened) {
-          var rejected = new Error(formatUpdateFailure(result, '无法打开安装程序'));
-          rejected.payload = result;
-          throw rejected;
-        }
-        btn.textContent = '安装程序已打开';
-        appendUpdateLog(prog, '安装程序已打开，请到任务栏选择安装窗口；按提示退出 WorkBuddy 后完成安装。');
-      }).catch(function (error) {
-        windowsInstallerOpening = false;
-        btn.disabled = false;
-        btn.textContent = '打开安装程序';
-        var failure = formatUpdateFailure(error, '无法打开安装程序');
-        appendUpdateLog(prog, failure);
-        try { toast(failure, true, root); } catch (_) {}
-      });
-    }
-
-    function showWindowsInstallerReady(prog, btn, card, timer, keepDisabled) {
-      if (timer) clearInterval(timer);
-      appendUpdateLog(prog, '即将打开安装包…');
+    // 下载并校验完成后不自动安装：需用户再点一次「安装新版本」，
+    // 由 /api/update-apply 调用 apply-update.ps1 完成替换。
+    function showWindowsInstallReady(prog, btn, card, onInstall) {
+      appendUpdateLog(prog, '更新包已校验，点击「安装新版本」继续。');
       var bar = card ? card.querySelector('#wbs-update-bar') : null;
       var barFill = bar ? bar.querySelector('#wbs-update-bar-fill') : null;
       if (bar) bar.style.display = '';
       if (barFill) barFill.style.width = '100%';
       if (btn) {
-        btn.disabled = !!keepDisabled;
-        btn.textContent = '打开安装程序';
-        btn.onclick = keepDisabled ? null : function () { openWindowsInstaller(prog, btn); };
+        btn.disabled = false;
+        btn.textContent = '安装新版本';
+        btn.onclick = onInstall || null;
       }
-    }
-
-    function openWindowsInstallerAfterDownload(prog, btn, card, timer, resolve, reject) {
-      if (windowsInstallerOpening) return;
-      windowsInstallerOpening = true;
-      showWindowsInstallerReady(prog, btn, card, timer, true);
-      api('/api/update-apply', { method: 'POST' }).then(function (result) {
-        if (!result || !result.ok || !result.opened) {
-          var rejected = new Error(formatUpdateFailure(result, '无法打开安装程序'));
-          rejected.payload = result;
-          throw rejected;
-        }
-        if (btn) {
-          btn.disabled = true;
-          btn.textContent = '安装包已打开';
-          btn.onclick = null;
-        }
-        resolve(true);
-      }).catch(function (error) {
-        windowsInstallerOpening = false;
-        var failure = formatUpdateFailure(error, '无法打开安装程序');
-        appendUpdateLog(prog, failure);
-        try { toast(failure, true, root); } catch (_) {}
-        reject(error);
-      });
     }
 
     // 轮询 /api/update-status 直到下载完成 → 触发 apply → daemon 自我退出进入「重启等待」。
@@ -13539,6 +13637,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           appendUpdateLog(prog, text);
           if (bar) bar.style.display = '';
           if (barFill) barFill.style.width = pct + '%';
+        }
+        function startConfirmedInstall() {
+          if (applyStarted || rebooting) return;
+          if (btn) { btn.disabled = true; btn.textContent = '安装中…'; }
+          appendUpdateLog(prog, '正在启动安装程序…');
+          fireApply();
         }
         var timer = setInterval(function () {
           rounds++;
@@ -13577,13 +13681,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               }
               appendUpdateLog(prog, (s.message || '正在下载…') + (s.progress ? ' ' + s.progress + '%' : '') + transfer);
             } else if (st === 'installing') {
-              // Windows 安装由用户打开的 Setup.exe 接管；兼容旧 daemon 的残留
-              // installing 状态时也必须停在安装包入口，不能再次触发自动重启流程。
+              // Windows 安装由 apply-update.ps1 接管；继续轮询，daemon 被替换后
+              // 连接失败会进入重启等待，新版本就绪后以实际版本收尾。
               if (WBS_PLATFORM === 'win32') {
-                if (s.downloaded) {
-                  showWindowsInstallerReady(prog, btn, card, timer);
-                  resolve(true);
-                }
+                appendUpdateLog(prog, s.message || '正在安装新版本…');
+                if (btn) { btn.disabled = true; btn.textContent = '安装中…'; }
               } else {
                 appendUpdateLog(prog, '正在安装新版本…');
                 if (btn) btn.textContent = '安装中…';
@@ -13596,7 +13698,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               reject(statusError);
             } else if (st === 'idle' && s.downloaded) {
               if (WBS_PLATFORM === 'win32') {
-                openWindowsInstallerAfterDownload(prog, btn, card, timer, resolve, reject);
+                // 不自动安装：下载校验成功后等用户确认，再调用 apply-update.ps1。
+                if (!applyStarted) showWindowsInstallReady(prog, btn, card, startConfirmedInstall);
               } else {
                 appendUpdateLog(prog, '下载完成，准备安装…');
                 fireApply();
@@ -14212,7 +14315,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             refresh();
           }).catch(function () {});
         }
-        checkForUpdate(); // 打开面板即检测更新（每次打开都强制查一次新版本）
+        checkForUpdate(false); // 面板打开时检查；启动时另有强制检查，60 秒内不重复请求
         try { acCheckPromptOnOpen(); } catch (e) {} // 每次打开面板：指令块丢失则请求 daemon 补写（无 toast）
         try { syncSessionModule(); } catch (e) {} // 每次打开面板刷新会话模块（开关+快捷短语，含外部修改）
         if (newlyOpened && CAPS.sessions) setBuildTimeout(function () { if (state.open) openInitialAutoCopyAllModal(); }, 0);
@@ -15751,6 +15854,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     /** 发送主流程：检测到异常中断先 toast 预告，记录发送前用户消息快照，然后发送固定文案 */
     function acSendContinue(gen, sessionRoot, activeMessage, skipController) {
       if (gen !== acCtx.generation) return;
+      if (window.__wbsSmartRotationSuppressAutoContinue === true) {
+        acLog('smart-rotation-suppress-auto-continue', { via: 'legacy-send', gen: gen });
+        return;
+      }
       if (!skipController && acSendViaController(gen, acCtx.controller, activeMessage && acAssistantMsgId(activeMessage))) return;
       if (!sessionRoot || !document.body.contains(sessionRoot)) return;
       if (!activeMessage || !document.body.contains(activeMessage)) return;
@@ -16103,6 +16210,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         return;
       }
       if (snap.manualStop) { acLog('controller-user-cancelled-skip', { id: snap.assistantId }); return; }
+      if (window.__wbsSmartRotationSuppressAutoContinue === true) {
+        acLog('smart-rotation-suppress-auto-continue', { id: snap.assistantId });
+        return;
+      }
       acLog('controller-trigger', { id: snap.assistantId, reason: decision.reason, state: snap.state, idleForMs: idleFor });
       acSendViaController(gen, c.controller, snap.assistantId);
     }
@@ -16770,6 +16881,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       if (snapshot.manualStop) {
         acMultiFinishSession(session);
+        return;
+      }
+      if (window.__wbsSmartRotationSuppressAutoContinue === true) {
+        acMultiUpdateStatus(session, 'interrupted', { reason: 'smart-rotation-suppress' });
+        acLog('smart-rotation-suppress-auto-continue', { id: snapshot.assistantId });
         return;
       }
       acMultiUpdateStatus(session, 'interrupted', { reason: decision.reason, idleForMs: idleFor });
@@ -18001,27 +18117,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return wbsTranslateString(key + (unknown ? '：时间未知' : '：'), WBS_LANGUAGE);
     }
 
-    function modelRateLimitTip(record) {
-      var name = String(record && (record.modelName || record.modelId) || '未知模型');
-      var reset = record && record.resetAt ? Number(record.resetAt) : 0;
-      var line = reset && isFinite(reset)
-        ? modelLimitResetLabel(record, false) + fmtDateTimeSeconds(reset) + '（' + wbsTranslateString(fmtCreditExpiry(reset), WBS_LANGUAGE) + '）'
-        : modelLimitResetLabel(record, true);
-      return name + '\n' + modelLimitKind(record) + '\n' + line;
-    }
-
-    function modelRateLimitBadgeHtml(a) {
-      var records = a && Array.isArray(a.modelRateLimits) ? a.modelRateLimits.filter(function (record) {
-        return record && record.modelId;
-      }) : [];
-      if (!records.length) return '';
-      var details = records.map(modelRateLimitTip).join('\n\n');
-      var label = records.length === 1 ? wbsTranslateString('模型限制', WBS_LANGUAGE) : wbsTranslateString('模型限制·', WBS_LANGUAGE) + records.length;
-      var attr = esc(details).replace(/"/g, '&quot;');
-      var uid = escAttr(a && a.uid || '');
-      return '<span class="wbs-model-rate-limit-slot"><button type="button" class="wbs-model-rate-limit wbs-ck wbs-checkin-tag ok" data-uid="' + uid + '" aria-label="' + attr + '" aria-controls="wbs-status-popover" aria-expanded="false">' + esc(label) + '</button></span>';
-    }
-
     function modelRateLimitPopoverHtml(account) {
       var records = account && Array.isArray(account.modelRateLimits) ? account.modelRateLimits.filter(function (record) {
         return record && record.modelId;
@@ -18104,6 +18199,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           expiresAt: nearestCreditExpiry(account),
         };
       }).sort(function (a, b) {
+        // 当前正在使用的账号始终置顶，即使它已经过期或积分较低。
+        if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
         // 身份过期始终排在有效账号后；后台刷新仅调整分组，避免积分变化导致跳动。
         if (a.expired !== b.expired) return a.expired ? 1 : -1;
         if (preserveOrder) return a.index - b.index;
@@ -19034,70 +19131,62 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return { warn: false, label: fmtDateTime(expiresAt) };
     }
 
-    // 账号健康徽标：认证无效为 bad；身份/登录/限流/积分风险汇总为 warn；其余为 good。
+    // 账号健康徽标只保留四种状态：健康 / 积分不足 / 模型限流 / 身份过期。
+    // 只有身份过期（含认证备份无效）使用红色 bad，其余风险统一为黄色 warn。
     function accountHealth(a) {
-      if (a && a.authValid === false) return { level: 'bad', label: '认证无效', detail: '请重新登录' };
+      if (a && (a.authValid === false || isIdentityExpired(a) || a.creditExpired)) {
+        return { level: 'bad', label: '身份过期', detail: '需要重新登录' };
+      }
+      var rateLimits = a && Array.isArray(a.modelRateLimits) ? a.modelRateLimits.filter(function (record) {
+        return record && record.modelId;
+      }) : [];
       var reasons = [];
-      var label = '';
-      var identityExpired = !!(a && (isIdentityExpired(a) || a.creditExpired));
-      if (identityExpired) {
-        reasons.push('身份过期：需要重新登录');
-        label = label || '身份过期';
-      }
-      var ts = a ? tokenState(a.tokenExpiresAt, a) : { warn: false };
-      if (ts && ts.warn && !identityExpired) {
-        reasons.push('登录凭证' + (ts.expired ? '已过期' : '即将过期') + '（' + ts.label + '）');
-        label = label || '登录将过期';
-      }
-      var refreshExpiresAt = a && a.refreshExpiresAt;
-      if (typeof refreshExpiresAt === 'number' && isFinite(refreshExpiresAt)) {
-        var refreshDiff = refreshExpiresAt - Date.now();
-        if (refreshDiff <= 0) {
-          reasons.push('刷新凭证已过期：需要重新登录');
-          label = label || '刷新凭证过期';
-        } else if (refreshDiff < 7 * 24 * 3600 * 1000) {
-          reasons.push('刷新凭证即将过期');
-          label = label || '刷新凭证将过期';
-        }
-      }
-      if (a && Array.isArray(a.modelRateLimits) && a.modelRateLimits.length) {
-        reasons.push('模型限流：' + a.modelRateLimits.length + ' 个模型受限');
-        label = label || '模型限流';
-      }
-      if (a && typeof a.credits === 'number' && isFinite(a.credits) && !a.creditUnlimited && a.credits < 50) {
-        reasons.push('积分偏低：剩余 ' + a.credits);
-        label = label || '积分偏低';
-      }
-      // 额度预测：按今日消耗估算剩余积分可用天数，字段缺失或非正数时跳过。
-      var todayCredit = 0;
-      var usage = a && a.todayUsage;
-      if (usage && typeof usage === 'object') {
-        var usageKeys = ['used', 'credit', 'totalCredit', 'credits'];
-        for (var ui = 0; ui < usageKeys.length; ui++) {
-          var usageValue = usage[usageKeys[ui]];
-          if (typeof usageValue === 'number' && isFinite(usageValue) && usageValue > 0) {
-            todayCredit = usageValue;
-            break;
-          }
-        }
-      }
-      if (todayCredit > 0 && typeof a.credits === 'number' && isFinite(a.credits) && !a.creditUnlimited) {
-        var creditDays = a.credits / todayCredit;
-        if (creditDays < 1) {
-          reasons.push('积分预计不足 1 天');
-          label = label || '积分不足';
-        } else if (creditDays < 3) {
-          reasons.push('积分预计 ' + creditDays.toFixed(1) + ' 天耗尽');
-          label = label || '积分不足';
-        }
+      var creditLow = !!(a && typeof a.credits === 'number' && isFinite(a.credits) && !a.creditUnlimited && a.credits < 100);
+      if (creditLow) reasons.push('积分不足：剩余 ' + a.credits + '（低于 100）');
+      if (rateLimits.length) {
+        var lines = rateLimits.map(function (record) {
+          var name = String(record.modelName || record.modelId || '未知模型');
+          var reset = record.resetAt ? Number(record.resetAt) : 0;
+          var hasReset = !!reset && isFinite(reset);
+          var when = hasReset
+            ? modelLimitResetLabel(record, false) + fmtDateTimeSeconds(reset) + '（' + fmtCreditExpiry(reset) + '）'
+            : modelLimitResetLabel(record, true);
+          return name + ' · ' + modelLimitKind(record) + ' · ' + when;
+        });
+        reasons.push('模型限流 (' + lines.length + ')：\n' + lines.join('\n'));
       }
       if (!reasons.length) return { level: 'good', label: '健康', detail: '账号状态正常' };
-      return { level: 'warn', label: label, detail: reasons.join('；') };
+      return {
+        level: 'warn',
+        label: creditLow ? '积分不足' : '模型限流',
+        detail: reasons.join('\n'),
+      };
     }
 
     function healthBadgeHtml(a) {
       var health = accountHealth(a);
-      return '<span class="wbs-health-badge wbs-health-' + health.level + '" title="' + escAttr('账号健康 · ' + health.detail) + '">' + esc(health.label) + '</span>';
+      var title = ' title="' + escAttr('账号健康 · ' + health.detail) + '"';
+      // 模型限流可直接悬浮/点击查看模型名、限制类型和预计解封时间列表，
+      // 复用已有的模型限制弹层，不再只显示“N 个模型受限”。
+      if (health.label === '模型限流') {
+        // 用自定义弹层展示模型名/结束时间列表，避免与原生 title 悬浮提示重复。
+        return '<span class="wbs-health-badge wbs-health-' + health.level + ' wbs-health-model-limit"' +
+          ' data-uid="' + escAttr(a && a.uid || '') + '" role="button" tabindex="0"' +
+          ' aria-haspopup="dialog" aria-controls="wbs-status-popover" aria-expanded="false"' +
+          ' aria-label="' + escAttr('账号健康 · ' + health.detail) + '">' + esc(health.label) + '</span>';
+      }
+      return '<span class="wbs-health-badge wbs-health-' + health.level + '"' + title + '>' + esc(health.label) + '</span>';
+    }
+    // 积分刷新、限流记录变化可能走增量更新路径，不重建整张卡片；这里同步替换徽标，
+    // 避免积分已经低于 100 或限流解除后，健康状态仍停留在上一次渲染。
+    function updateHealthBadgeForCard(card, account) {
+      if (!card || !account) return;
+      var group = card.querySelector('.wbs-name-group');
+      if (!group) return;
+      var existing = group.querySelector('.wbs-health-badge');
+      var html = healthBadgeHtml(account);
+      if (existing) existing.outerHTML = html;
+      else group.insertAdjacentHTML('beforeend', html);
     }
 
     function render(data) {
@@ -19142,8 +19231,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var editionBadge = a.type === 'personal' ? '个人版' : (a.enterpriseName ? a.enterpriseName : (a.type ? '企业' : ''));
         var badge = editionBadge ? '<span class="wbs-badge">' + esc(editionBadge) + '</span>' : '';
         var checkinBadge = checkinBadgeHtml(a);
-        var modelRateLimitBadge = typeof modelRateLimitBadgeHtml === 'function' ? modelRateLimitBadgeHtml(a) : '';
-        var invalidAuthBadge = a.authValid === false ? '<span class="wbs-badge wbs-auth-invalid">认证数据无效</span>' : '';
+        // 认证无效/模型限流统一由健康徽标展示，避免同一状态出现多个重复标签。
         // 认证备份损坏也允许点击切换：切换失败时回退到假退出登录页，方便重新登录修复。
         var expired = isIdentityExpired(a) || a.creditExpired;
         var needsRelogin = a.authValid === false;
@@ -19163,7 +19251,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var idVal = accountDisplayId(a, state.mask);
         card.innerHTML =
           '<div class="wbs-info">' +
-          '<div class="wbs-row1"><div class="wbs-name-group"><button type="button" class="wbs-account-name" data-uid="' + escAttr(a.uid) + '" aria-label="查看或编辑账号备注" aria-haspopup="dialog" aria-controls="wbs-account-note-popover" aria-expanded="false"><span class="wbs-name">' + esc(nameVal) + '</span><span class="wbs-account-name-edit" aria-hidden="true">' + MODEL_EDIT_SVG + '</span></button>' + badge + dailyRingsHtml(a) + checkinBadge + modelRateLimitBadge + invalidAuthBadge + healthBadgeHtml(a) + '</div>' + ops + '</div>' +
+          '<div class="wbs-row1"><div class="wbs-name-group"><button type="button" class="wbs-account-name" data-uid="' + escAttr(a.uid) + '" aria-label="查看或编辑账号备注" aria-haspopup="dialog" aria-controls="wbs-account-note-popover" aria-expanded="false"><span class="wbs-name">' + esc(nameVal) + '</span><span class="wbs-account-name-edit" aria-hidden="true">' + MODEL_EDIT_SVG + '</span></button>' + badge + dailyRingsHtml(a) + checkinBadge + healthBadgeHtml(a) + '</div>' + ops + '</div>' +
           '<div class="wbs-meta wbs-secondary-row">' +
           '<div class="wbs-mi wbs-phone-cell' + (isUinMode ? ' wbs-uin-cell' : '') + '"><span class="wbs-lbl">' + idLbl + '</span><span class="wbs-val">' + esc(idVal) + '</span></div>' +
           '<div class="wbs-mi wbs-token-cell"><span class="wbs-lbl">有效期至</span><span class="wbs-val' + (ts.warn ? ' wbs-warn' : '') + '">' + esc(ts.label) + '</span></div>' +
@@ -19484,6 +19572,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     }
 
     function showRotationNotice(candidate) {
+      if (smartRotationEnabled()) return;
       if (!rotationReminderEnabled() || !candidate || !candidate.uid || state.open || state.rotationNotice) return;
       var today = rotationToday();
       var dismissed = '';
@@ -19592,6 +19681,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     }
 
     function checkCreditRotationAfterSession() {
+      if (smartRotationEnabled()) { maybeSmartRotate('session-complete'); return; }
       if (!CAPS.accounts || !rotationReminderEnabled() || state.open || state.rotationNotice) return;
       function run() {
         if (!rotationReminderEnabled() || !state.current || !state.current.uid || state.rotationNotice) return;
@@ -19613,6 +19703,124 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         state.accounts = mergeAccountSnapshot(state.accounts, data.accounts || []);
         run();
       }).catch(function () {});
+    }
+
+    var SMART_ROTATION_COOLDOWN_MS = 60 * 1000;
+    var smartRotationBusy = false;
+    var smartRotationLastSwitchAt = 0;
+    var smartRotationPlanPromise = null;
+    var smartRotationPlanAt = 0;
+
+    function smartRotationCurrentAccount() {
+      var uid = state.current && state.current.uid;
+      if (!uid) return null;
+      for (var i = 0; i < state.accounts.length; i++) {
+        if (String(state.accounts[i].uid) === String(uid)) return state.accounts[i];
+      }
+      return null;
+    }
+
+    function smartRotationCurrentIsLow() {
+      var account = smartRotationCurrentAccount();
+      if (!account || account.creditUnlimited) return false;
+      var credits = typeof account.credits === 'number' && isFinite(account.credits) ? account.credits : null;
+      return credits !== null && credits < 100;
+    }
+
+    function applySmartRotationSuppression(plan) {
+      var low = smartRotationCurrentIsLow();
+      // 面板未打开时本地积分可能为空，用 rotation-plan 返回的当前账号积分兜底。
+      if (!low && plan && plan.current && plan.current.unlimited !== true) {
+        var planCredits = plan.current.credits;
+        if (typeof planCredits === 'number' && isFinite(planCredits)) low = planCredits < 100;
+      }
+      // 智能轮换开启且当前积分低于 100 时，自动续跑一律不发送；有没有候选都不发送。
+      window.__wbsSmartRotationSuppressAutoContinue = !!(smartRotationEnabled() && low);
+    }
+
+    function fetchSmartRotationPlan() {
+      var now = Date.now();
+      if (smartRotationPlanPromise && now - smartRotationPlanAt < 3000) return smartRotationPlanPromise;
+      smartRotationPlanAt = now;
+      var request = api('/api/accounts/rotation-plan').then(function (plan) {
+        applySmartRotationSuppression(plan);
+        return plan;
+      });
+      smartRotationPlanPromise = request;
+      request.catch(function () {
+        if (smartRotationPlanPromise === request) smartRotationPlanPromise = null;
+      });
+      return request;
+    }
+
+    function syncSmartRotationSuppression() {
+      if (!smartRotationEnabled()) {
+        window.__wbsSmartRotationSuppressAutoContinue = false;
+        return;
+      }
+      var account = smartRotationCurrentAccount();
+      var credits = account && typeof account.credits === 'number' && isFinite(account.credits) ? account.credits : null;
+      if (account && (account.creditUnlimited || (credits !== null && credits >= 100))) {
+        window.__wbsSmartRotationSuppressAutoContinue = false;
+        return;
+      }
+      if (smartRotationCurrentIsLow()) {
+        // 先同步置位，避免积分刷新与自动续跑之间出现一次“继续”发送。
+        window.__wbsSmartRotationSuppressAutoContinue = true;
+        return;
+      }
+      // 本地积分未知（面板未打开/尚未刷新）时向 daemon 确认一次。
+      fetchSmartRotationPlan().catch(function () {
+        // 无法确认时保持 false，避免没有替代账号却阻断自动续跑。
+      });
+    }
+
+    function maybeSmartRotate(reason) {
+      if (!alive || !CAPS.accounts || !smartRotationEnabled() || smartRotationBusy) return;
+      if (Date.now() - smartRotationLastSwitchAt < SMART_ROTATION_COOLDOWN_MS) return;
+      // 只在任务完成回调或积分刷新的稳定点调用；仍有会话在运行/生成时轮换会打断任务。
+      if (acRunning || isAnySessionBusy()) return;
+      var currentAccount = smartRotationCurrentAccount();
+      var localCreditsNow = currentAccount && typeof currentAccount.credits === 'number' && isFinite(currentAccount.credits)
+        ? currentAccount.credits : null;
+      if (currentAccount && (currentAccount.creditUnlimited || (localCreditsNow !== null && localCreditsNow >= 100))) return;
+      smartRotationBusy = true;
+      acLog('smart-rotation-plan', { reason: reason || '' });
+      fetchSmartRotationPlan().then(function (plan) {
+        if (!alive || !smartRotationEnabled()) return;
+        // 只有当前账号积分低于 100 才轮换；本地数据缺失时用 daemon 返回的当前积分兜底。
+        var current = smartRotationCurrentAccount();
+        var localCredits = current && typeof current.credits === 'number' && isFinite(current.credits) ? current.credits : null;
+        var planCredits = plan && plan.current && typeof plan.current.credits === 'number' && isFinite(plan.current.credits)
+          ? plan.current.credits : null;
+        var credits = localCredits !== null ? localCredits : planCredits;
+        var unlimited = !!(current && current.creditUnlimited) ||
+          !!(plan && plan.current && plan.current.unlimited === true);
+        if (unlimited || credits === null || credits >= 100) return;
+        var candidate = plan && plan.candidate;
+        if (!candidate || !candidate.uid) return;
+        smartRotationLastSwitchAt = Date.now();
+        var currentConversationId = typeof acSwitchConversationId === 'function' ? acSwitchConversationId() : '';
+        return api('/api/switch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ uid: candidate.uid, reload: true, currentConversationId: currentConversationId || '' }),
+        }).then(function (result) {
+          if (!alive) return;
+          window.__wbsSmartRotationSuppressAutoContinue = false;
+          closeRotationNotice();
+          var name = (result && result.nickname) || candidate.nickname || candidate.uid;
+          toast('已自动切换为「' + name + '」', false, root);
+          setBuildTimeout(refresh, 1200);
+        });
+      }).catch(function (error) {
+        // 失败后重置冷却，允许稍后重试。
+        smartRotationLastSwitchAt = 0;
+        if (!alive) return;
+        toast('智能轮换失败：' + ((error && error.message) || error), true, root);
+      }).finally(function () {
+        smartRotationBusy = false;
+      });
     }
 
     function updateCheckinCells(accounts) {
@@ -19640,6 +19848,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var cell = cards[i].querySelector('.wbs-credit-cell');
         var status = cell && cell.querySelector('.wbs-account-tags');
         if (status) status.outerHTML = accountStatusTagsHtml(account);
+        updateHealthBadgeForCard(cards[i], account);
         var nameGroup = cards[i].querySelector('.wbs-name-group');
         var checkinSlot = nameGroup && nameGroup.querySelector('.wbs-checkin-slot');
         var checkinBadge = checkinBadgeHtml(account);
@@ -19648,14 +19857,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           else checkinSlot.remove();
         } else if (checkinBadge && nameGroup) {
           nameGroup.insertAdjacentHTML('beforeend', checkinBadge);
-        }
-        var modelLimitSlot = nameGroup && nameGroup.querySelector('.wbs-model-rate-limit-slot');
-        var modelLimitBadge = typeof modelRateLimitBadgeHtml === 'function' ? modelRateLimitBadgeHtml(account) : '';
-        if (modelLimitSlot) {
-          if (modelLimitBadge) modelLimitSlot.outerHTML = modelLimitBadge;
-          else modelLimitSlot.remove();
-        } else if (modelLimitBadge && nameGroup) {
-          nameGroup.insertAdjacentHTML('beforeend', modelLimitBadge);
         }
         if (cell) {
           // 不再整格隐藏/清空：过期时由 creditBlockHtml 展示「登录身份过期」诊断文案
@@ -19845,6 +20046,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         reorderAccountCards();
         // 后续后台批次仅将新过期账号移到末尾，积分到期顺序等下次打开时更新。
         updateCreditSummaryFromAccounts();
+        syncSmartRotationSuppression();
+        maybeSmartRotate('credit-refresh');
       }
       function queryAccount(a) {
         if (runId !== state.creditRunId || !state.open) return;
@@ -19927,6 +20130,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       elCredit.classList.remove('wbs-credit-hidden');
       elCredit.innerHTML = creditBlockHtml(credits, segments || [], account);
+      updateHealthBadgeForCard(card, account);
       var cellSwitch = card.querySelector('.wbs-acc-switch');
       if (cellSwitch) cellSwitch.style.display = '';
     }
@@ -20129,6 +20333,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         sidebarGroups.destroy();
       });
     } catch (e) {}
+
+    // 每次 WorkDaddy 启动（面板注入）都检查一次更新；结果通过关于页红点和更新卡片提示。
+    setBuildTimeout(function () {
+      if (!lifecycle.alive()) return;
+      try { checkForUpdate(true); } catch (_) {}
+    }, 1500);
 
     return { destroy: lifecycle.destroy, alive: lifecycle.alive };
   }
@@ -20486,6 +20696,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     'html.cb-dark .wbs-badge:not(:where([data-wbs-appearance="light"] *,.wbs-panel-light *)),html[data-theme="dark"] .wbs-badge:not(:where([data-wbs-appearance="light"] *,.wbs-panel-light *)){background:rgba(255,255,255,.07);color:rgba(235,236,240,.68);border-color:rgba(255,255,255,.08)}',
     /* 账号健康徽标：good/warn/bad 三态，低饱和底色，与版本标签同一视觉语言 */
     '.wbs-health-badge{display:inline-flex;align-items:center;flex:0 0 auto;font-size:10px;line-height:1;padding:2px 7px;border-radius:999px;font-weight:500;white-space:nowrap;border:1px solid transparent;background:var(--wb-bg-tertiary,#eef0f3);color:var(--wb-color-text-secondary,#5f6368)}',
+    '.wbs-health-model-limit{cursor:pointer}',
     '.wbs-health-good{color:#1f7a45;background:rgba(52,168,83,.14);border-color:rgba(52,168,83,.22)}',
     '.wbs-health-warn{color:#9a5b00;background:rgba(255,176,58,.18);border-color:rgba(255,176,58,.26)}',
     '.wbs-health-bad{color:#a52828;background:rgba(239,98,98,.16);border-color:rgba(239,98,98,.24)}',
@@ -21130,6 +21341,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-acct-stat strong{color:var(--wb-color-text-primary,#1f1f1f);font-weight:700;font-variant-numeric:tabular-nums}',
     '.wbs-acct-stat-divider{width:1px;height:18px;background:var(--wb-border-subtle,#e8e8e8);flex-shrink:0}',
     '.wbs-acct-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}',
+    '.wbs-smart-rotation{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--wb-color-text-secondary,#555);white-space:nowrap;cursor:pointer;flex-shrink:0}',
     '.wbs-acct-io{display:inline-flex;align-items:center;justify-content:center;gap:4px;padding:5px 8px;border:1px solid var(--wb-border-subtle,#e6e6e6);border-radius:7px;background:var(--wb-bg-tertiary,#fafafa);color:var(--wb-color-text-secondary,#555);font-size:11px;font-weight:600;cursor:pointer;transition:all .15s;font-family:inherit;min-width:0;line-height:1.2}',
     '.wbs-acct-io:hover{background:var(--wb-bg-hover,#f0f0f0);border-color:var(--wb-border-default,#d5d5d5)}',
     '.wbs-acct-io svg{flex-shrink:0}',

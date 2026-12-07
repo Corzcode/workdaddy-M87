@@ -147,7 +147,19 @@ function ConvertTo-WorkDaddyProcessRecordIfPresent {
   try { return ConvertTo-WorkDaddyProcessRecord -Process $Process }
   catch {
     if (Test-CimProcessDisappearedError $_) { return $null }
-    throw
+    # 保留无法验证的匹配行作为错误标记，交给调用方标记枚举不完整；
+    # 不能静默丢弃，否则会被误判为“没有进程在运行”。
+    $processId = 0
+    $parsedProcessId = 0
+    if ([int]::TryParse([string]$Process.ProcessId, [ref]$parsedProcessId)) { $processId = $parsedProcessId }
+    return [pscustomobject]@{
+      WorkDaddyProcessError = [pscustomobject]@{
+        Code = 'unreadable-process'
+        Message = [string]$_.Exception.Message
+        ProcessId = $processId
+        Name = [string]$Process.Name
+      }
+    }
   }
 }
 

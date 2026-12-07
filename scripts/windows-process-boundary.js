@@ -101,25 +101,176 @@ function validateProcessRecord(row, options = {}) {
   };
 }
 
-function parseCimProcessResult(result, options = {}) {
+// 进程枚举结果必须携带完整性元信息：只有确认进程不存在才允许得到完整空列表；
+// 任何无法读取/验证的匹配行都要计入 skipped/errors 并标记 complete=false，
+// 不能被静默丢弃后误判为“没有进程在运行”。
+const PROCESS_ENUMERATION_METADATA = new WeakMap();
+const INCOMPLETE_PROCESS_ENUMERATION_MESSAGE = '无法确认客户端进程状态，已中止操作以保护数据';
+
+function normalizeEnumerationError(error) {
+  if (typeof error === 'string') return { code: 'invalid-process-record', message: error };
+  if (error && typeof error === 'object') {
+    return {
+      code: String(error.code || 'invalid-process-record'),
+      message: String(error.message || error.code || '进程记录无法验证'),
+      ...(Number.isSafeInteger(error.pid) && error.pid > 0 ? { pid: error.pid } : {}),
+      ...(typeof error.name === 'string' && error.name.trim() ? { name: error.name.trim() } : {}),
+    };
+  }
+  return { code: 'invalid-process-record', message: String(error) };
+}
+
+function createProcessEnumeration(input = {}) {
+  const source = Array.isArray(input.processes) ? input.processes.slice() : [];
+  const errors = Array.isArray(input.errors) ? input.errors.map(normalizeEnumerationError) : [];
+  const reportedSkipped = Number.isSafeInteger(input.skipped) && input.skipped > 0 ? input.skipped : 0;
+  const skipped = Math.max(reportedSkipped, errors.length);
+  const complete = input.complete === true && skipped === 0 && errors.length === 0;
+  const enumeration = { processes: source, skipped, errors, complete };
+  PROCESS_ENUMERATION_METADATA.set(source, enumeration);
+  return enumeration;
+}
+
+// 元信息挂在数组实例上（非 JSON 字段），二次 filter() 会生成新数组并丢失它；
+// 调用方必须使用下面的 filter 辅助函数，而不是直接调用 Array.prototype.filter。
+function attachProcessEnumerationMetadata(list, enumeration) {
+  if (!Array.isArray(list)) return list;
+  const metadata = enumeration && typeof enumeration === 'object'
+    ? createProcessEnumeration(enumeration)
+    : createProcessEnumeration({ processes: list });
+  PROCESS_ENUMERATION_METADATA.set(list, metadata);
+  return list;
+}
+
+function processEnumerationFromList(list) {
+  if (Array.isArray(list) && PROCESS_ENUMERATION_METADATA.has(list)) {
+    return PROCESS_ENUMERATION_METADATA.get(list);
+  }
+  return createProcessEnumeration({ processes: Array.isArray(list) ? list : [] });
+}
+
+function enumerationProcessList(enumeration) {
+  return createProcessEnumeration(enumeration).processes;
+}
+
+function filterProcessEnumeration(enumerationOrList, predicate) {
+  if (typeof predicate !== 'function') throw new Error('process enumeration filter requires a predicate');
+  const source = Array.isArray(enumerationOrList)
+    ? processEnumerationFromList(enumerationOrList)
+    : createProcessEnumeration(enumerationOrList);
+  const filtered = source.processes.filter((process, index) => predicate(process, index, source.processes));
+  return createProcessEnumeration({
+    processes: filtered,
+    skipped: source.skipped,
+    errors: source.errors,
+    complete: source.complete,
+  });
+}
+
+function filterProcessList(list, predicate) {
+  return enumerationProcessList(filterProcessEnumeration(list, predicate));
+}
+
+function processEnumerationError(enumeration, message = INCOMPLETE_PROCESS_ENUMERATION_MESSAGE) {
+  const metadata = Array.isArray(enumeration)
+    ? processEnumerationFromList(enumeration)
+    : createProcessEnumeration(enumeration);
+  const detail = metadata.errors.map((item) => item.message).filter(Boolean).join('; ');
+  const error = new Error(message + (detail ? `（${detail}）` : ''));
+  error.code = 'INCOMPLETE_PROCESS_ENUMERATION';
+  error.enumeration = metadata;
+  return error;
+}
+
+// 破坏性操作（退出、重启、替换文件、清理）必须调用本函数；枚举不完整时失败关闭。
+function assertProcessEnumerationComplete(enumeration, message) {
+  const metadata = Array.isArray(enumeration)
+    ? processEnumerationFromList(enumeration)
+    : createProcessEnumeration(enumeration);
+  if (metadata.complete !== true) throw processEnumerationError(metadata, message);
+  return metadata;
+}
+
+// 只读诊断只能区分 unknown / running / not-running，未知状态绝不能显示成“未运行”。
+function describeProcessEnumerationState(enumeration) {
+  const metadata = Array.isArray(enumeration)
+    ? processEnumerationFromList(enumeration)
+    : createProcessEnumeration(enumeration);
+  if (metadata.complete !== true) return 'unknown';
+  return metadata.processes.length ? 'running' : 'not-running';
+}
+
+function cimProcessRecordError(row, error) {
+  const pid = row && Number.isSafeInteger(row.ProcessId) && row.ProcessId > 0 ? row.ProcessId : null;
+  const name = row && typeof row.Name === 'string' && row.Name.trim() ? row.Name.trim() : '';
+  return {
+    code: 'unreadable-process',
+    message: error && error.message ? error.message : '进程记录无法验证',
+    ...(pid ? { pid } : {}),
+    ...(name ? { name } : {}),
+  };
+}
+
+function parseCimProcessResultDetailed(result, options = {}) {
+  const failed = (code, message) => createProcessEnumeration({
+    processes: [], skipped: 0, errors: [{ code, message }], complete: false,
+  });
   if (!result || result.error) {
-    throw (result && result.error) || new Error('CIM process query did not return a result');
+    return failed('query-failed', (result && result.error && result.error.message) ||
+      'CIM process query did not return a result');
   }
   if (result.status !== 0) {
     const detail = String(result.stderr || '').trim();
-    if (options.allowTransientNotFound && /(0x80041002|ObjectNotFound|not found)/i.test(detail)) return [];
-    throw new Error(`CIM process query exited with status ${result.status}${detail ? ': ' + detail : ''}`);
+    if (options.allowTransientNotFound && /(0x80041002|ObjectNotFound|not found)/i.test(detail)) {
+      // 明确确认对象不存在：这是完整的空结果，而不是读取失败。
+      return createProcessEnumeration({ processes: [], skipped: 0, errors: [], complete: true });
+    }
+    return failed('query-failed', `CIM process query exited with status ${result.status}${detail ? ': ' + detail : ''}`);
   }
   const output = String(result.stdout || '').trim();
-  if (!output) return [];
+  if (!output) return createProcessEnumeration({ processes: [], skipped: 0, errors: [], complete: true });
   let parsed;
   try {
     parsed = JSON.parse(output);
   } catch (error) {
-    throw new Error(`CIM process query returned invalid JSON: ${error.message}`);
+    return failed('invalid-json', `CIM process query returned invalid JSON: ${error.message}`);
   }
   const rows = Array.isArray(parsed) ? parsed : [parsed];
-  return rows.map((row) => validateProcessRecord(row, options));
+  const processes = [];
+  const errors = [];
+  for (const row of rows) {
+    // PowerShell 侧对不可读行输出错误标记，而不是让整个查询失败或丢弃该行。
+    if (row && typeof row === 'object' && row.WorkDaddyProcessError) {
+      const detail = row.WorkDaddyProcessError;
+      const pid = Number.isSafeInteger(detail.ProcessId) && detail.ProcessId > 0 ? detail.ProcessId : null;
+      const name = typeof detail.Name === 'string' && detail.Name.trim() ? detail.Name.trim() : '';
+      errors.push({
+        code: String(detail.Code || 'unreadable-process'),
+        message: String(detail.Message || '进程记录无法验证'),
+        ...(pid ? { pid } : {}),
+        ...(name ? { name } : {}),
+      });
+      continue;
+    }
+    try {
+      processes.push(validateProcessRecord(row, options));
+    } catch (error) {
+      errors.push(cimProcessRecordError(row, error));
+    }
+  }
+  return createProcessEnumeration({
+    processes,
+    skipped: errors.length,
+    errors,
+    complete: errors.length === 0,
+  });
+}
+
+// 兼容旧调用方：枚举不完整时仍然抛错（失败关闭），完整时返回带元信息的数组。
+function parseCimProcessResult(result, options = {}) {
+  const enumeration = parseCimProcessResultDetailed(result, options);
+  if (enumeration.complete !== true) throw processEnumerationError(enumeration);
+  return enumerationProcessList(enumeration);
 }
 
 function resolveWindowsExecutable(value, realpath = fs.realpathSync.native) {
@@ -390,18 +541,28 @@ function assertAuthenticatedDaemonCapability(options) {
 
 module.exports = {
   ALLOWED_WORKBUDDY_PROCESS_NAMES,
+  INCOMPLETE_PROCESS_ENUMERATION_MESSAGE,
   assertAuthenticatedDaemonCapability,
   assertDaemonServiceIdentity,
   assertDaemonTerminationIdentity,
+  assertProcessEnumerationComplete,
   assertSameProcessIdentity,
+  attachProcessEnumerationMetadata,
+  createProcessEnumeration,
+  describeProcessEnumerationState,
   detectWindowsPrivilege,
   detectNativeWindowsPrivilege,
   assertStandardWindowsPrivilege,
   assertVerifiedNodeProcess,
   buildNativeProcessQuery,
+  enumerationProcessList,
+  filterProcessEnumeration,
+  filterProcessList,
   filterVerifiedNodeProcesses,
   filterVerifiedWindowsProcesses,
   parseCimProcessResult,
+  parseCimProcessResultDetailed,
+  processEnumerationFromList,
   resolveWindowsExecutable,
   sameWindowsPath,
   selectRunningProfileBinary,

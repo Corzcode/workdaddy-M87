@@ -109,6 +109,26 @@ jobs:
             -IsccPath $iscc
           if ($LASTEXITCODE -ne 0) { throw "构建失败（退出码 $LASTEXITCODE）" }
 
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:GITHUB_WORKSPACE 'release\windows'
+          $version = '${{ steps.version.outputs.version }}'
+          $packages = @(
+            Get-ChildItem -LiteralPath $dir -File -Filter "*-Setup-$version.exe"
+            Get-ChildItem -LiteralPath $dir -File -Filter "*-Portable-$version.zip"
+          )
+          if ($packages.Count -ne 8) {
+            throw "期望生成 8 个 Setup/Portable 文件，实际 $($packages.Count) 个"
+          }
+          $lines = foreach ($file in ($packages | Sort-Object Name)) {
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
+          }
+          $out = Join-Path $dir 'SHA256SUMS.txt'
+          $lines | Set-Content -LiteralPath $out -Encoding ASCII
+          Get-Content -LiteralPath $out
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -118,6 +138,7 @@ jobs:
           path: |
             release/windows/*-Setup-*.exe
             release/windows/*-Portable-*.zip
+            release/windows/SHA256SUMS.txt
 
       - name: Publish GitHub Release
         if: github.ref_type == 'tag'
@@ -128,3 +149,4 @@ jobs:
           files: |
             release/windows/*-Setup-*.exe
             release/windows/*-Portable-*.zip
+            release/windows/SHA256SUMS.txt

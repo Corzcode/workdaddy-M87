@@ -37,7 +37,25 @@ const {
   mergeRestoredSharedPoolMeta,
   readSharedPoolBackupInfo,
 } = require('./shared-session-pool.js');
+const {
+  startJournal,
+  advanceJournal,
+  markJournalFailure,
+  readJournal,
+  inspectJournal,
+  clearJournal,
+  collectMessageSnapshots,
+  verifyMessageSnapshot,
+  verifyMessageSnapshots,
+} = require('./shared-pool-journal.js');
 const { isAllowedApiHost } = require('./api-host.js');
+const {
+  compareVersions,
+  selectReleaseAsset,
+  parseChecksums,
+  verifySha256,
+  validateAssetUrl,
+} = require('./update-service.js');
 const { createSessionSearch } = require('./session-search.js');
 const { normalizeSearchRequest } = require('./search-request.js');
 const net = require('net');
@@ -58,13 +76,18 @@ const { getWorkBuddyLaunchEnv } = require('./workbuddy-launch-env.js');
 const { inspectClientTemp, requestClientTempCleanup, runPendingClientTempCleanup } = require('./client-temp.js');
 const PROBE_CLIENT_RUNNING = process.argv.includes('--probe-client-running');
 const {
+  INCOMPLETE_PROCESS_ENUMERATION_MESSAGE,
+  assertProcessEnumerationComplete,
   assertSameProcessIdentity,
+  attachProcessEnumerationMetadata,
   detectWindowsPrivilege,
   detectNativeWindowsPrivilege,
   buildNativeProcessQuery,
+  enumerationProcessList,
   filterVerifiedWindowsProcesses,
   filterVerifiedNodeProcesses,
   parseCimProcessResult,
+  parseCimProcessResultDetailed,
   resolveWindowsExecutable,
   sameWindowsPath,
   selectRunningProfileBinary,
@@ -578,8 +601,8 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // #507: explicit cleanup of old Windows client temp files, only before a verified cold launch.
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
-const DAEMON_VERSION = '5.2.0.2';
-const DAEMON_BUILD_ID = 'release-5.2.0.2-global-client-discovery';
+const DAEMON_VERSION = '5.2.0.3';
+const DAEMON_BUILD_ID = 'release-5.2.0.3-global-client-discovery';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
@@ -634,6 +657,7 @@ const creditHistorySync = createCreditHistorySync({
 const CREDIT_USAGE_REFRESH_MS = 15000;
 const creditUsageSyncInFlight = new Map();
 const { selectRotationCandidate } = require('./credit-rotation.js');
+const { selectRotationCandidate: selectRotationPlanCandidate } = require('./rotation-plan.js');
 const WATCH_INTERVAL = 3000; // 文件监听兜底
 const BACKUP_DEBOUNCE = 1500; // CDP 事件触发的备份防抖
 const CDP_RECONNECT_MS = 5000;
@@ -806,6 +830,7 @@ const UPDATE_SOURCES = [
 const UPDATE_API = UPDATE_SOURCES[0].api; // 首选源（日志/调试兼容保留）
 const UPDATE_CHECK_INTERVAL = 6 * 3600 * 1000; // 每 6 小时检查一次（GitHub 未认证限流 60 次/h）
 const UPDATE_REQ_TIMEOUT = 10000; // 网络超时，超时静默失败不阻塞面板
+const UPDATE_MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024; // 单个更新包上限 500MB
 const UPDATE_DIR = path.join(DATA_DIR, 'update'); // 下载/解包目录
 const UPDATE_CHECK_CACHE = path.join(DATA_DIR, 'update-check.json');
 const UPDATE_ATTEMPT_FILE = path.join(UPDATE_DIR, 'last-attempt.json');
@@ -818,6 +843,11 @@ const updateState = {
   assetName: null,
   dmgSha256: null,
   downloaded: false,
+  verified: false,
+  packagePath: null,
+  publishedAt: null,
+  checksumsUrl: null,
+  assetSha256: null,
   progress: 0, // 0-100
   downloadedBytes: 0,
   totalBytes: 0,
@@ -831,6 +861,8 @@ const updateState = {
 };
 let updateTimer = null;
 let updateDownloadPromise = null;
+// Node 自带 CA 无法验证代理/杀毒软件证书链时，整个更新链路改用系统证书链。
+let updateUsesPowerShellTransport = false;
 let updateApplyPromise = null;
 
 // 启动时读取上次成功的更新源（粘性源）：下次检查优先用它，避免 GitHub 不通时每次都白等一次超时。
@@ -940,6 +972,50 @@ function semverCompare(a, b) {
   return 0;
 }
 
+function isCertificateError(error) {
+  const text = String((error && error.code) || '') + ' ' + String((error && error.message) || '');
+  return /UNABLE_TO_VERIFY_LEAF_SIGNATURE|UNABLE_TO_GET_ISSUER_CERT|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|CERT_|unable to verify the first certificate|unable to get (local )?issuer|certificate/i.test(text);
+}
+
+function powerShellQuote(value) {
+  return "'" + String(value == null ? '' : value).replace(/'/g, "''") + "'";
+}
+
+// Node 使用自带 CA，无法验证公司代理/杀毒软件注入的证书链时，
+// 退回 Windows 系统证书链（PowerShell Invoke-WebRequest）读取 JSON。
+function httpsGetPowerShell(url, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const seconds = Math.max(5, Math.ceil((Number(timeoutMs) || UPDATE_REQ_TIMEOUT) / 1000));
+    const script = [
+      '$ErrorActionPreference="Stop";',
+      '$ProgressPreference="SilentlyContinue";',
+      '[Console]::OutputEncoding=[Text.Encoding]::UTF8;',
+      `$r=Invoke-WebRequest -UseBasicParsing -Uri ${powerShellQuote(url)} -Headers @{'User-Agent'='WorkDaddy/${DAEMON_VERSION}';'Accept'='application/vnd.github+json'} -TimeoutSec ${seconds} -MaximumRedirection 5;`,
+      'Write-Output ("__STATUS__" + [int]$r.StatusCode);',
+      'Write-Output $r.Content',
+    ].join(' ');
+    let settled = false;
+    const finish = (fn, value) => { if (settled) return; settled = true; fn(value); };
+    let child;
+    try {
+      child = spawn('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-Command', script], { windowsHide: true });
+    } catch (error) {
+      return finish(reject, error);
+    }
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += String(chunk); });
+    child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+    child.on('error', (error) => finish(reject, error));
+    child.on('close', (code) => {
+      if (code !== 0) return finish(reject, new Error('系统证书链请求失败: ' + stderr.trim().slice(0, 200)));
+      const match = stdout.match(/__STATUS__(\d+)\r?\n([\s\S]*)$/);
+      if (!match) return finish(reject, new Error('系统证书链响应格式无效'));
+      finish(resolve, { status: Number(match[1]), body: match[2] });
+    });
+  });
+}
+
 // 带超时的 HTTPS GET（返回 statusCode + body + headers）
 function httpsGet(url, timeoutMs) {
   return new Promise((resolve, reject) => {
@@ -982,6 +1058,550 @@ function expectedUpdateSha256() {
   return updateState.dmgSha256 || parseSha256(updateState.notes);
 }
 
+// ---------------------------------------------------------------------------
+// Windows 更新链路（GitHub Releases + SHA256SUMS.txt + apply-update.ps1）
+// 检查只信任 GitHub 官方 API；下载与重定向地址必须通过 validateAssetUrl；
+// 下载完成后必须与 SHA256SUMS.txt 中的哈希一致，安装只允许发生在校验成功之后。
+// ---------------------------------------------------------------------------
+
+function updateCachePayload() {
+  return {
+    latest: updateState.latest,
+    source: updateState.source,
+    dmgUrl: updateState.dmgUrl,
+    dmgSize: updateState.dmgSize,
+    assetName: updateState.assetName,
+    checksumsUrl: updateState.checksumsUrl,
+    notes: updateState.notes,
+    publishedAt: updateState.publishedAt,
+    checkedAt: updateState.checkedAt,
+  };
+}
+
+function applyCachedUpdateCheck(cache) {
+  const cachedLatest = String((cache && cache.latest) || '').replace(/^v/i, '');
+  if (!cachedLatest) return false;
+  updateState.latest = cachedLatest;
+  updateState.hasUpdate = compareVersions(cachedLatest, DAEMON_VERSION) > 0;
+  updateState.dmgUrl = cache.dmgUrl || null;
+  updateState.dmgSize = Number(cache.dmgSize) || 0;
+  updateState.assetName = cache.assetName || null;
+  updateState.checksumsUrl = cache.checksumsUrl || null;
+  updateState.notes = cache.notes || '';
+  updateState.publishedAt = cache.publishedAt || null;
+  updateState.checkedAt = cache.checkedAt || Date.now();
+  updateState.message = updateState.hasUpdate ? '发现新版本 v' + cachedLatest : '已是最新版本';
+  return true;
+}
+
+function checkUpdateWindows(force) {
+  // 下载/校验/安装进行中时不要被面板刷新打断状态机。
+  if (['downloading', 'verifying', 'installing'].includes(updateState.status)) {
+    return Promise.resolve(updateState);
+  }
+  if (!force && updateState.latest && Date.now() - updateState.checkedAt < UPDATE_CHECK_INTERVAL) {
+    return Promise.resolve(updateState);
+  }
+  updateState.status = 'checking';
+  updateState.message = '正在检查更新…';
+  updateState.error = null;
+  updateDebug('check-start', { force: !!force, current: DAEMON_VERSION, source: 'github', portable: IS_PORTABLE_WIN });
+  updateUsesPowerShellTransport = false;
+  const fetchRelease = () => httpsGet(UPDATE_API).catch((error) => {
+    if (!isCertificateError(error)) throw error;
+    updateUsesPowerShellTransport = true;
+    log('[update] Node TLS 证书链不可用，改用系统证书链请求 GitHub Releases: ' + (error.message || error));
+    return httpsGetPowerShell(UPDATE_API, UPDATE_REQ_TIMEOUT);
+  });
+  return fetchRelease()
+    .then(({ status, body }) => {
+      if (status !== 200) {
+        throw new Error('GitHub Releases API ' + status + (status === 404 ? '（仓库暂无 Release）' : status === 403 ? '（请求被限流）' : ''));
+      }
+      let release;
+      try {
+        release = JSON.parse(body);
+      } catch (_) {
+        throw new Error('GitHub Releases 响应解析失败');
+      }
+      const latest = String(release.tag_name || '').replace(/^v/i, '') || String(release.name || '').replace(/^v/i, '');
+      if (!latest) throw new Error('Release 缺少版本标签');
+      const previousLatest = updateState.latest;
+      const previousAssetName = updateState.assetName;
+      const asset = selectReleaseAsset(release, { profileId: PROFILE.id, portable: IS_PORTABLE_WIN });
+      const safeAsset = asset && validateAssetUrl(asset.browser_download_url) ? asset : null;
+      const checksumsAsset = (release.assets || []).find((item) =>
+        item && item.name === 'SHA256SUMS.txt' && validateAssetUrl(item.browser_download_url)
+      ) || null;
+      const sameDownloadedPackage = updateState.downloaded && updateState.verified &&
+        updateState.packagePath && fs.existsSync(updateState.packagePath) &&
+        previousLatest === latest && previousAssetName === (safeAsset ? safeAsset.name : null);
+      updateState.latest = latest;
+      updateState.hasUpdate = compareVersions(latest, DAEMON_VERSION) > 0;
+      updateState.source = 'github';
+      updateState.releaseUrl = release.html_url || `https://github.com/${UPDATE_REPO}/releases`;
+      updateState.notes = String(release.body || '').slice(0, 4000);
+      updateState.publishedAt = release.published_at || null;
+      updateState.assetName = safeAsset ? safeAsset.name : null;
+      updateState.dmgUrl = safeAsset ? safeAsset.browser_download_url : null;
+      updateState.dmgSize = safeAsset ? (Number(safeAsset.size) || 0) : 0;
+      updateState.checksumsUrl = checksumsAsset ? checksumsAsset.browser_download_url : null;
+      if (!sameDownloadedPackage) {
+        updateState.assetSha256 = null;
+        updateState.downloaded = false;
+        updateState.verified = false;
+        updateState.packagePath = null;
+      }
+      updateState.checkedAt = Date.now();
+      updateState.status = 'idle';
+      if (!updateState.hasUpdate) {
+        updateState.message = '已是最新版本';
+      } else if (!safeAsset) {
+        updateState.message = '发现新版本 v' + latest + '，但没有适用于当前版本和平台的安装包';
+      } else {
+        updateState.message = '发现新版本 v' + latest;
+      }
+      try { fs.writeFileSync(UPDATE_CHECK_CACHE, JSON.stringify(updateCachePayload())); } catch (_) {}
+      log(`[update] 检查完成: source=github latest=${latest} hasUpdate=${updateState.hasUpdate} asset=${updateState.assetName || 'none'} (current=${DAEMON_VERSION})`);
+      updateDebug('check-result', {
+        source: 'github',
+        current: DAEMON_VERSION,
+        latest,
+        hasUpdate: updateState.hasUpdate,
+        assetName: updateState.assetName,
+        assetSize: updateState.dmgSize,
+        hasChecksums: !!updateState.checksumsUrl,
+        publishedAt: updateState.publishedAt,
+      });
+      return updateState;
+    })
+    .catch((error) => {
+      updateState.status = 'idle';
+      updateState.error = error.message;
+      updateState.message = '检查更新失败';
+      log(`[update] 检查失败: ${error.message}`);
+      updateDebug('check-error', { error: error.message });
+      try {
+        applyCachedUpdateCheck(JSON.parse(fs.readFileSync(UPDATE_CHECK_CACHE, 'utf8')));
+      } catch (_) {
+        updateState.latest = updateState.latest || DAEMON_VERSION;
+        updateState.hasUpdate = compareVersions(updateState.latest, DAEMON_VERSION) > 0;
+        updateState.message = updateState.hasUpdate ? '发现新版本 v' + updateState.latest : '检查更新失败';
+      }
+      return updateState;
+    });
+}
+
+// 仅从白名单域下载，自动跟随 GitHub 302，硬限制单个文件大小。
+// 系统证书链下载：PowerShell 使用 Windows 证书存储，能通过公司代理/杀毒软件注入的根证书。
+function downloadUrlToFilePowerShell(url, dest, options) {
+  const opts = options || {};
+  if (!validateAssetUrl(url)) return Promise.reject(new Error('下载地址不在允许的白名单: ' + url));
+  const maxBytes = Number(opts.maxBytes) || UPDATE_MAX_DOWNLOAD_BYTES;
+  try { fs.mkdirSync(path.dirname(dest), { recursive: true }); } catch (_) {}
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => { if (settled) return; settled = true; fn(value); };
+    const fail = (error) => {
+      try { fs.rmSync(dest, { force: true }); } catch (_) {}
+      finish(reject, error);
+    };
+    const script = [
+      '$ErrorActionPreference="Stop";',
+      '$ProgressPreference="SilentlyContinue";',
+      '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;',
+      `Invoke-WebRequest -UseBasicParsing -Uri ${powerShellQuote(url)} -Headers @{'User-Agent'='WorkDaddy/${DAEMON_VERSION}'} -TimeoutSec 600 -MaximumRedirection 5 -OutFile ${powerShellQuote(dest)};`,
+    ].join(' ');
+    let child;
+    try {
+      child = spawn('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-Command', script], { windowsHide: true });
+    } catch (error) {
+      return fail(error);
+    }
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+    child.on('error', fail);
+    child.on('close', (code) => {
+      if (code !== 0) return fail(new Error('系统证书链下载失败: ' + stderr.trim().slice(0, 200)));
+      let stat;
+      try { stat = fs.statSync(dest); } catch (error) { return fail(error); }
+      if (!stat.isFile() || stat.size <= 0) return fail(new Error('下载文件为空'));
+      if (stat.size > maxBytes) return fail(new Error('更新包超过大小限制（500MB）'));
+      if (typeof opts.onProgress === 'function') {
+        try { opts.onProgress(stat.size, stat.size); } catch (_) {}
+      }
+      finish(resolve, { size: stat.size, totalBytes: stat.size });
+    });
+  });
+}
+
+async function downloadAssetWithFallback(url, dest, options) {
+  if (updateUsesPowerShellTransport) return downloadUrlToFilePowerShell(url, dest, options);
+  try {
+    return await downloadUrlToFile(url, dest, options);
+  } catch (error) {
+    if (!isCertificateError(error)) throw error;
+    updateUsesPowerShellTransport = true;
+    log('[update] Node TLS 证书链不可用，改用系统证书链下载: ' + (error.message || error));
+    return downloadUrlToFilePowerShell(url, dest, options);
+  }
+}
+
+function downloadUrlToFile(url, dest, options) {
+  const opts = options || {};
+  const maxBytes = Number(opts.maxBytes) || UPDATE_MAX_DOWNLOAD_BYTES;
+  const onProgress = opts.onProgress;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let redirects = 0;
+    const removePartial = () => { try { fs.rmSync(dest, { force: true }); } catch (_) {} };
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      fn(value);
+    };
+    const fail = (error) => {
+      removePartial();
+      finish(reject, error);
+    };
+    const visit = (current) => {
+      if (!validateAssetUrl(current)) return fail(new Error('下载地址不在允许的白名单: ' + current));
+      if (redirects > 5) return fail(new Error('下载重定向次数过多'));
+      let req;
+      try {
+        req = require('https').get(current, {
+          headers: { 'User-Agent': 'WorkDaddy/' + DAEMON_VERSION, Accept: 'application/octet-stream' },
+        }, (res) => {
+          if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+            redirects++;
+            res.resume();
+            let next;
+            try {
+              next = new URL(res.headers.location, current).toString();
+            } catch (_) {
+              return fail(new Error('下载重定向地址无效'));
+            }
+            return visit(next);
+          }
+          if (res.statusCode !== 200) {
+            res.resume();
+            return fail(new Error('下载失败 HTTP ' + res.statusCode));
+          }
+          const total = parseInt(res.headers['content-length'] || '0', 10) || 0;
+          if (total > maxBytes) {
+            res.resume();
+            return fail(new Error('更新包超过大小限制（500MB）'));
+          }
+          let received = 0;
+          let out;
+          try {
+            out = fs.createWriteStream(dest, { flags: 'wx' });
+          } catch (error) {
+            res.resume();
+            return fail(error);
+          }
+          out.on('error', fail);
+          res.on('error', fail);
+          res.on('data', (chunk) => {
+            received += chunk.length;
+            if (received > maxBytes) {
+              try { req.destroy(); } catch (_) {}
+              try { out.destroy(); } catch (_) {}
+              return fail(new Error('更新包超过大小限制（500MB）'));
+            }
+            if (onProgress) onProgress(received, total);
+          });
+          out.on('finish', () => {
+            if (received <= 0) return fail(new Error('下载文件为空'));
+            finish(resolve, { size: received, totalBytes: total });
+          });
+          res.pipe(out);
+        });
+      } catch (error) {
+        return fail(error);
+      }
+      req.on('error', fail);
+      req.setTimeout(UPDATE_REQ_TIMEOUT, () => {
+        try { req.destroy(); } catch (_) {}
+        fail(new Error('下载超时'));
+      });
+    };
+    visit(url);
+  });
+}
+
+function downloadUpdateWindows() {
+  if (updateDownloadPromise) return updateDownloadPromise;
+  updateDownloadPromise = Promise.resolve()
+    .then(() => downloadUpdateWindowsInternal())
+    .finally(() => { updateDownloadPromise = null; });
+  return updateDownloadPromise;
+}
+
+async function downloadUpdateWindowsInternal() {
+  updateState.downloaded = false;
+  updateState.verified = false;
+  updateState.packagePath = null;
+  updateState.error = null;
+  updateState.progress = 0;
+  updateState.downloadedBytes = 0;
+  updateState.totalBytes = Number(updateState.dmgSize) || 0;
+  updateState.downloadRate = 0;
+  updateState.etaSeconds = null;
+
+  if (!updateState.dmgUrl || !updateState.assetName) {
+    throw new Error('没有可下载的更新包，请重新检查更新');
+  }
+  const assetName = path.basename(updateState.assetName);
+  if (!/\.(exe|zip)$/i.test(assetName)) {
+    throw new Error('更新包类型不受支持: ' + assetName);
+  }
+  if (!validateAssetUrl(updateState.dmgUrl)) {
+    throw new Error('更新包下载地址不在允许的白名单');
+  }
+  if (!updateState.checksumsUrl) {
+    throw new Error('发布缺少 SHA256SUMS.txt，无法校验更新包');
+  }
+  if (!validateAssetUrl(updateState.checksumsUrl)) {
+    throw new Error('校验文件下载地址不在允许的白名单');
+  }
+
+  fs.mkdirSync(UPDATE_DIR, { recursive: true });
+  const tempDir = fs.mkdtempSync(path.join(UPDATE_DIR, 'download-'));
+  const assetTemp = path.join(tempDir, assetName);
+  const checksumsTemp = path.join(tempDir, 'SHA256SUMS.txt');
+  const finalPath = path.join(UPDATE_DIR, assetName);
+  const cleanup = () => { try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {} };
+  const startedAt = Date.now();
+
+  try {
+    updateState.status = 'downloading';
+    updateState.message = '正在下载校验文件…';
+    updateDebug('download-start', {
+      assetName,
+      assetUrl: updateState.dmgUrl,
+      checksumsUrl: updateState.checksumsUrl,
+      expectedSize: updateState.dmgSize,
+    });
+    await downloadAssetWithFallback(updateState.checksumsUrl, checksumsTemp, { maxBytes: 1024 * 1024 });
+
+    const checksumMap = parseChecksums(fs.readFileSync(checksumsTemp, 'utf8'));
+    const expectedSha = checksumMap[assetName];
+    if (!expectedSha) {
+      throw new Error('SHA256SUMS.txt 中找不到 ' + assetName + ' 的校验值');
+    }
+    updateState.assetSha256 = expectedSha;
+
+    if (fs.existsSync(finalPath) && verifySha256(finalPath, expectedSha)) {
+      const size = fs.statSync(finalPath).size;
+      updateState.downloaded = true;
+      updateState.verified = true;
+      updateState.packagePath = finalPath;
+      updateState.progress = 100;
+      updateState.downloadedBytes = size;
+      updateState.totalBytes = size;
+      updateState.downloadRate = 0;
+      updateState.etaSeconds = 0;
+      updateState.status = 'idle';
+      updateState.message = '安装包已就绪（校验通过）';
+      updateDebug('download-cache-hit', { assetName, size, sha256: expectedSha });
+      return finalPath;
+    }
+    if (fs.existsSync(finalPath)) {
+      try { fs.rmSync(finalPath, { force: true }); } catch (_) {}
+    }
+
+    updateState.message = '正在下载安装包…';
+    await downloadAssetWithFallback(updateState.dmgUrl, assetTemp, {
+      maxBytes: UPDATE_MAX_DOWNLOAD_BYTES,
+      onProgress: (received, total) => {
+        updateState.downloadedBytes = received;
+        const expectedTotal = total || updateState.dmgSize || 0;
+        updateState.totalBytes = expectedTotal || 0;
+        const elapsed = Math.max(0.001, (Date.now() - startedAt) / 1000);
+        updateState.downloadRate = Math.round(received / elapsed);
+        if (expectedTotal) {
+          updateState.progress = Math.min(99, Math.round((received / expectedTotal) * 100));
+          updateState.etaSeconds = updateState.downloadRate > 0
+            ? Math.max(0, Math.ceil((expectedTotal - received) / updateState.downloadRate))
+            : null;
+        }
+      },
+    });
+
+    updateState.status = 'verifying';
+    updateState.progress = 100;
+    updateState.message = '校验安装包…';
+    const stat = fs.statSync(assetTemp);
+    if (!stat.isFile() || stat.size <= 0) {
+      throw new Error('下载的安装包为空');
+    }
+    if (!verifySha256(assetTemp, expectedSha)) {
+      throw new Error('SHA-256 校验失败，已删除损坏的安装包');
+    }
+    try { fs.rmSync(finalPath, { force: true }); } catch (_) {}
+    fs.renameSync(assetTemp, finalPath);
+
+    updateState.downloaded = true;
+    updateState.verified = true;
+    updateState.packagePath = finalPath;
+    updateState.progress = 100;
+    updateState.downloadedBytes = stat.size;
+    updateState.totalBytes = stat.size;
+    updateState.downloadRate = 0;
+    updateState.etaSeconds = 0;
+    updateState.status = 'idle';
+    updateState.message = '安装包已就绪（校验通过）';
+    log(`[update] 下载并校验完成 ${assetName} sha256=${expectedSha}`);
+    updateDebug('download-verified', { assetName, size: stat.size, sha256: expectedSha });
+    return finalPath;
+  } catch (error) {
+    updateState.status = 'error';
+    updateState.error = error && error.message ? error.message : String(error);
+    updateState.message = '更新包下载或校验失败';
+    log(`[update] 下载失败 ${assetName}: ${updateState.error}`);
+    updateDebug('download-error', { assetName, error: updateState.error });
+    throw error;
+  } finally {
+    cleanup();
+  }
+}
+
+function applyUpdateWindows() {
+  if (updateApplyPromise) return updateApplyPromise;
+  updateApplyPromise = Promise.resolve()
+    .then(() => applyUpdateWindowsInternal())
+    .finally(() => { updateApplyPromise = null; });
+  return updateApplyPromise;
+}
+
+async function applyUpdateWindowsInternal() {
+  if (!updateState.downloaded || !updateState.verified || !updateState.packagePath) {
+    updateState.status = 'error';
+    updateState.error = '尚未下载并校验更新包，已停止安装';
+    updateState.message = '更新包未通过校验';
+    throw new Error(updateState.error);
+  }
+  const packagePath = path.resolve(updateState.packagePath);
+  if (!/\.(exe|zip)$/i.test(packagePath) || !fs.existsSync(packagePath)) {
+    updateState.status = 'error';
+    updateState.error = '已校验的更新包不存在';
+    updateState.message = '更新包不存在';
+    throw new Error(updateState.error);
+  }
+  if (!updateState.assetSha256 || !verifySha256(packagePath, updateState.assetSha256)) {
+    updateState.status = 'error';
+    updateState.error = '安装前复核 SHA-256 失败，已停止安装';
+    updateState.message = '更新包校验失败';
+    throw new Error(updateState.error);
+  }
+  // 复用安装目录内已有的 apply-update.ps1：停止 watchdog/客户端、替换文件、
+  // 启动新版并验证，失败时回滚。daemon 不直接剪切安装目录。
+  const scriptPath = path.join(WORKDADDY_DIR_WIN, 'scripts', 'apply-update.ps1');
+  if (!fs.existsSync(scriptPath)) {
+    updateState.status = 'error';
+    updateState.error = '安装目录缺少 apply-update.ps1';
+    updateState.message = '无法启动更新脚本';
+    throw new Error(updateState.error);
+  }
+  const attempt = {
+    id: crypto.randomUUID(),
+    status: 'starting',
+    platform: process.platform,
+    fromVersion: DAEMON_VERSION,
+    targetVersion: updateState.latest,
+    startedAt: new Date().toISOString(),
+    pid: process.pid,
+    dataDir: DATA_DIR,
+    packagePath,
+    assetName: updateState.assetName,
+    debugLog: UPDATE_DEBUG_LOG,
+  };
+  updateState.attemptId = attempt.id;
+  writeUpdateAttempt(attempt);
+  updateState.status = 'installing';
+  updateState.message = '正在安装新版本…';
+  updateState.error = null;
+  updateDebug('apply-start', {
+    attemptId: attempt.id,
+    fromVersion: DAEMON_VERSION,
+    targetVersion: updateState.latest,
+    packagePath,
+    appDir: WORKDADDY_DIR_WIN,
+    portable: IS_PORTABLE_WIN,
+  });
+
+  // 替换程序文件前必须确认客户端进程枚举完整；不可读进程可能仍在运行并锁住文件。
+  try {
+    assertProcessEnumerationComplete(enumerateWindowsWorkBuddyProcesses());
+  } catch (error) {
+    attempt.status = 'blocked';
+    attempt.finishedAt = new Date().toISOString();
+    attempt.error = error.message;
+    writeUpdateAttempt(attempt);
+    updateState.status = 'error';
+    updateState.message = '无法确认客户端进程状态，已停止安装';
+    updateState.error = error.message;
+    updateDebug('apply-error', {
+      attemptId: attempt.id, stage: 'process-enumeration', error: error.message,
+    });
+    throw error;
+  }
+
+  const vbsPath = resolveApplyUpdateVbs();
+  const wscriptPath = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'wscript.exe');
+  const args = [
+    '//nologo', vbsPath,
+    scriptPath,
+    '-SrcPackage', packagePath,
+    '-AppDir', WORKDADDY_DIR_WIN,
+    '-Port', String(ACTUAL_PORT),
+    '-Profile', PROFILE.id,
+    '-AttemptId', attempt.id,
+  ];
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    const child = spawn(wscriptPath, args, { detached: true, stdio: 'ignore', windowsHide: true });
+    child.once('error', (error) => {
+      if (settled) return;
+      settled = true;
+      attempt.status = 'spawn-error';
+      attempt.finishedAt = new Date().toISOString();
+      attempt.error = error.message;
+      writeUpdateAttempt(attempt);
+      updateState.status = 'error';
+      updateState.message = '无法启动更新脚本';
+      updateState.error = error.message;
+      updateDebug('apply-error', { attemptId: attempt.id, error: error.message });
+      reject(error);
+    });
+    child.once('spawn', () => {
+      if (settled) return;
+      settled = true;
+      child.unref();
+      attempt.status = 'script-started';
+      attempt.scriptPid = child.pid;
+      writeUpdateAttempt(attempt);
+      log('[update] apply-update.ps1 已启动 pid=' + child.pid + ' attempt=' + attempt.id);
+      updateDebug('apply-script-spawned', {
+        attemptId: attempt.id,
+        pid: child.pid,
+        scriptPath,
+        packagePath,
+        appDir: WORKDADDY_DIR_WIN,
+      });
+      resolve();
+    });
+  });
+  return {
+    ok: true,
+    started: true,
+    status: 'installing',
+    message: '已开始安装新版本，请稍候…',
+    attemptId: attempt.id,
+  };
+}
+
 // 多源同时可用时取最高版本；同版本优先使用带安装包的候选。
 function selectBestUpdateCandidate(candidates) {
   return (candidates || []).filter((candidate) => candidate && candidate.latest).sort((a, b) => {
@@ -1022,6 +1642,7 @@ function makeUpdateCandidate(source, rel, order) {
 
 // 检查更新：同时请求所有更新源，选择最高版本（同版本优先有包），结果写缓存。
 function checkUpdate(force) {
+  if (IS_WIN) return checkUpdateWindows(force);
   if (REMOTE_UPDATE_DISABLED) {
     updateState.status = 'idle';
     updateState.hasUpdate = false;
@@ -1116,6 +1737,7 @@ function checkUpdate(force) {
 // 下载安装包（macOS .dmg / Windows Setup.exe 或旧 ZIP），流式写文件更新 progress，带 SHA-256 校验
 // 同一 daemon 内只允许一个下载流程，避免并发请求互相删除/覆盖固定目标文件。
 function downloadUpdate() {
+  if (IS_WIN) return downloadUpdateWindows();
   if (REMOTE_UPDATE_DISABLED) return Promise.reject(new Error('远程自动更新已停用'));
   if (IS_PORTABLE_WIN) return Promise.reject(new Error('便携版请从发布页手动下载新版 ZIP'));
   if (updateDownloadPromise) return updateDownloadPromise;
@@ -1604,6 +2226,7 @@ function extractAppFromDmg(dmgPath) {
 // 安装：macOS 继续使用 apply-update.sh；Windows 打开已校验的可见 Setup.exe，
 // 由 Inno Setup 确认 WorkBuddy 已退出、替换文件并启动新版。
 function applyUpdate() {
+  if (IS_WIN) return applyUpdateWindows();
   if (REMOTE_UPDATE_DISABLED) return Promise.reject(new Error('远程自动更新已停用'));
   if (updateState.status === 'installer-opened' && updateState.attemptId) {
     updateDebug('installer-already-open', { attemptId: updateState.attemptId, assetName: updateState.assetName });
@@ -3193,7 +3816,8 @@ const PROFILE_BINARY_NAMES = new Set((
     PROFILE.id === 'workbuddy-cn' ? ['workbuddy.exe'] : ['codebuddy.exe'])
 ).map((name) => String(name).toLowerCase()));
 
-function queryWindowsWorkBuddyProcesses() {
+// 返回带完整性元信息的枚举结果；不可读的匹配行会标记 complete=false。
+function enumerateWindowsWorkBuddyProcesses() {
   const names = [...PROFILE_BINARY_NAMES].map((name) => `\"${name}\"`).join(',');
   const helper = path.join(__dirname, 'windows-process-boundary.ps1');
   const command = buildNativeProcessQuery(helper,
@@ -3201,10 +3825,14 @@ function queryWindowsWorkBuddyProcesses() {
   const result = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], {
     encoding: 'utf8', timeout: 10000, windowsHide: true,
   });
-  return parseCimProcessResult(result, {
+  return parseCimProcessResultDetailed(result, {
     requireCommandLine: true, requireCurrentOwner: true, requireNativeArguments: true,
     allowTransientNotFound: true,
   });
+}
+
+function queryWindowsWorkBuddyProcesses() {
+  return enumerationProcessList(enumerateWindowsWorkBuddyProcesses());
 }
 
 function resolveWorkBuddyBinary() {
@@ -3223,7 +3851,10 @@ function resolveWorkBuddyBinary() {
   };
   const { execFileSync } = require('child_process');
   const psCmd = (cmd) => execFileSync('powershell', ['-NoProfile', '-Command', cmd], { encoding: 'utf8', timeout: 8000, windowsHide: true });
-  const runningBin = selectRunningProfileBinary(PROFILE_BINARY_NAMES, queryWindowsWorkBuddyProcesses());
+  const processEnumeration = enumerateWindowsWorkBuddyProcesses();
+  // 解析运行中的安装目录前必须确认枚举完整，部分结果不得用来选择或无进程结论。
+  assertProcessEnumerationComplete(processEnumeration);
+  const runningBin = selectRunningProfileBinary(PROFILE_BINARY_NAMES, processEnumeration.processes);
   const configuredTarget = readWorkBuddyTarget({ dataDir: DATA_DIR, profileId: PROFILE.id });
   const configuredBin = tryFile(configuredTarget.binary);
   if (configuredTarget.configured && !configuredBin) {
@@ -3374,14 +4005,21 @@ async function restoreWorkBuddyWindow(pid) {
 
 function verifiedWindowsWorkBuddyProcesses(binary) {
   if (!binary) throw new Error('未找到 WorkBuddy 可执行文件，无法验证运行中的进程');
-  const processes = queryWindowsWorkBuddyProcesses();
+  const enumeration = enumerateWindowsWorkBuddyProcesses();
+  // 退出/重启/替换等破坏性路径都依赖本函数：枚举不完整时必须失败关闭。
+  assertProcessEnumerationComplete(enumeration);
   const verified = filterVerifiedWindowsProcesses(
-    binary, processes, fs.realpathSync.native, PROFILE.customTarget ? PROFILE_BINARY_NAMES : null
+    binary, enumeration.processes, fs.realpathSync.native, PROFILE.customTarget ? PROFILE_BINARY_NAMES : null
   );
-  if (processes.length !== verified.length) {
+  if (enumeration.processes.length !== verified.length) {
     throw new Error('存在当前 profile 进程，但没有进程属于已验证安装目录；登录信息未修改');
   }
-  return verified;
+  return attachProcessEnumerationMetadata(verified, {
+    processes: verified,
+    skipped: enumeration.skipped,
+    errors: enumeration.errors,
+    complete: enumeration.complete,
+  });
 }
 
 function revalidateWindowsWorkBuddyProcess(original, binary, options = {}) {
@@ -5763,14 +6401,45 @@ async function insertCopiedSession(src, targetUid, newId) {
   });
 }
 
+// fork 只需要会话主记录 JSONL，不能为了定位它去遍历整个附件目录
+// （大工作区可能超过 MAX_SESSION_EXPORT_FILES，导致误报“附件文件过多”）。
+function findSessionTranscriptFile(wbHome, sessionId) {
+  if (!isValidSessionId(sessionId)) throw new Error('无效的会话 ID');
+  const projects = path.join(wbHome, 'projects');
+  let projectEntries;
+  try { projectEntries = fs.readdirSync(projects, { withFileTypes: true }); }
+  catch (error) { if (error && error.code === 'ENOENT') return null; throw error; }
+  let found = null;
+  for (const project of projectEntries) {
+    if (!project.isDirectory() || project.isSymbolicLink()) continue;
+    const file = path.join(projects, project.name, sessionId + '.jsonl');
+    try {
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      if (found) return null; // 多个项目目录命中时拒绝猜测
+      found = { source: file, path: 'projects/' + project.name + '/' + sessionId + '.jsonl', size: stat.size };
+    } catch (error) {
+      if (!error || error.code !== 'ENOENT') throw error;
+    }
+  }
+  return found;
+}
+
 async function createForkSession(src, selection) {
   const root = PROFILE.dataRoot;
-  const sourceFiles = collectSessionArchiveFiles(root, src.id).filter((entry) => {
-    const parts = entry.path.split('/');
-    return parts.length === 3 && parts[0] === 'projects' && parts[2] === src.id + '.jsonl';
-  });
-  if (sourceFiles.length !== 1) throw new Error('无法唯一定位源会话记录');
-  const source = sourceFiles[0].source;
+  let sourceEntry;
+  if (codeBuddyFiles) {
+    const sourceFiles = collectSessionArchiveFiles(root, src.id).filter((entry) => {
+      const parts = entry.path.split('/');
+      return parts.length === 3 && parts[0] === 'projects' && parts[2] === src.id + '.jsonl';
+    });
+    if (sourceFiles.length !== 1) throw new Error('无法唯一定位源会话记录');
+    sourceEntry = sourceFiles[0];
+  } else {
+    sourceEntry = findSessionTranscriptFile(root, src.id);
+    if (!sourceEntry) throw new Error('无法唯一定位源会话记录');
+  }
+  const source = sourceEntry.source;
   const stat = await fs.promises.lstat(source);
   if (!stat.isFile() || stat.size > 64 * 1024 * 1024) throw new Error('源会话记录不可读取');
   const contents = await fs.promises.readFile(source, 'utf8');
@@ -7320,11 +7989,33 @@ function sharedSessionPoolEnabled() {
   try { return readSharedSessionPool(DATA_DIR).enabled === true; } catch (_) { return false; }
 }
 
+// journal 只暴露摘要：阶段、操作、时间与失败原因，避免面板拿到完整删除清单。
+function sharedPoolJournalSummary(journal) {
+  if (!journal || typeof journal !== 'object') return null;
+  return {
+    stage: journal.stage || '',
+    operationId: journal.operationId || '',
+    startedAt: journal.startedAt || '',
+    updatedAt: journal.updatedAt || '',
+    error: journal.error || null,
+    keepCount: Array.isArray(journal.keep) ? journal.keep.length : 0,
+    removeCount: Array.isArray(journal.remove) ? journal.remove.length : 0,
+    branchCount: Array.isArray(journal.branches) ? journal.branches.length : 0,
+    backupDir: journal.backupDir || '',
+  };
+}
+
 function sharedPoolPublicStatus() {
   const settings = readSharedSessionPool(DATA_DIR);
   const supported = PROFILE.kind === 'workbuddy';
+  let inspection = { recoveryRequired: false, journal: null, reason: '' };
+  // journal 损坏时 inspectJournal 不抛错；这里再兜一层，状态接口不能因此失败。
+  try { inspection = inspectJournal(DATA_DIR); } catch (_) {}
   return Object.assign({}, settings, {
     supported,
+    recoveryRequired: supported && inspection.recoveryRequired === true,
+    recoveryReason: inspection.reason || '',
+    journal: supported ? sharedPoolJournalSummary(inspection.journal) : null,
     // 面板据此显示「恢复备份」入口；没有备份时按钮隐藏。
     backup: supported
       ? readSharedPoolBackupInfo(DATA_DIR, settings.backupDir)
@@ -7456,7 +8147,12 @@ function collectSessionMessageIds(dataRoot, ids) {
   if (!wanted.size) return result;
   let entries;
   try { entries = fs.readdirSync(path.join(dataRoot, 'projects'), { withFileTypes: true }); }
-  catch (_) { return result; }
+  catch (error) {
+    // 目录不存在表示还没有消息文件；其他读取失败必须中止去重，不能把“读不到”
+    // 当成“没有消息”而选错 canonical、误删唯一有正文的副本。
+    if (error && error.code === 'ENOENT') return result;
+    throw new Error('无法读取会话消息目录，已停止去重以保护数据: ' + error.message);
+  }
   const projectDirs = entries.filter((entry) => entry.isDirectory() && !entry.isSymbolicLink()).map((entry) => entry.name);
   if (!projectDirs.length) return result;
   for (const id of wanted) {
@@ -7468,7 +8164,10 @@ function collectSessionMessageIds(dataRoot, ids) {
           result.add(id);
           break;
         }
-      } catch (_) {}
+      } catch (error) {
+        if (error && error.code === 'ENOENT') continue;
+        throw new Error('无法确认会话消息文件状态，已停止去重以保护数据: ' + error.message);
+      }
     }
   }
   return result;
@@ -7516,6 +8215,11 @@ async function migrateSharedPoolOwnership(targetUid, reason = 'shared-pool') {
 
 async function enableSharedSessionPool(options = {}) {
   if (PROFILE.kind !== 'workbuddy') throw new Error('共享会话池仅支持 WorkBuddy 客户端');
+  // 上次去重中断后必须先恢复备份，避免在未知的数据库/附件状态下再次删除副本。
+  const journalInspection = inspectJournal(DATA_DIR);
+  if (journalInspection.recoveryRequired) {
+    throw new Error('上次共享池去重未完成，请先在会话页使用「恢复备份」完成恢复后再开启');
+  }
   const existing = readSharedSessionPool(DATA_DIR);
   if (existing.enabled) return { settings: existing, alreadyEnabled: true, deduped: existing.deduped, migrated: null, backupDir: existing.backupDir };
   const account = currentAccount() || {};
@@ -7550,20 +8254,59 @@ async function enableSharedSessionPool(options = {}) {
       });
       const removeIds = Array.from(new Set(plan.remove.map((item) => item.id)));
       if (removeIds.length) {
+        // 任何数据库行或消息文件被修改前先落盘计划与附件快照；这是崩溃后
+        // 识别恢复状态的唯一依据，必须早于破坏性写入。
+        const snapshots = collectMessageSnapshots(PROFILE.dataRoot, removeIds);
+        const snapshotById = new Map(snapshots.map((item) => [item.id, item]));
+        startJournal(DATA_DIR, {
+          backupDir: backup.dir,
+          keep: plan.keep,
+          remove: plan.remove.map((item) => Object.assign({}, item, {
+            file: snapshotById.get(item.id) || { path: '', size: 0, mtimeMs: 0, exists: false },
+          })),
+          branches: plan.branches,
+        });
+        // 写库前预检：此时尚未修改任何数据，附件变化只需丢弃 journal 并重试，
+        // 不要留下需要用户恢复的 recoveryRequired 状态。
+        const preflight = verifyMessageSnapshots(snapshots, PROFILE.dataRoot);
+        if (!preflight.ok) {
+          clearJournal(DATA_DIR);
+          throw new Error('去重计划生成后会话消息文件已变化（' + preflight.changed.join(', ') + '），未删除任何数据，请重试');
+        }
         // 先删数据库行再删文件：即使文件删除失败，也只会留下不可见的孤儿文件，
         // 不会在列表中出现指向缺失消息的会话行。
+        advanceJournal(DATA_DIR, 'APPLYING');
         for (let offset = 0; offset < removeIds.length; offset += 90) {
           const chunk = removeIds.slice(offset, offset + 90);
           // 先清附属事件再删会话行；即使官方库未开启外键级联也不会留下孤儿。
           await sqliteRun('DELETE FROM session_model_switch_events WHERE session_id IN (' + sqlPlaceholders(chunk) + ');', chunk);
           await sqliteRun('DELETE FROM sessions WHERE id IN (' + sqlPlaceholders(chunk) + ');', chunk);
         }
+        advanceJournal(DATA_DIR, 'DB_COMMITTED');
+        let deleteFailure = null;
         for (const id of removeIds) {
+          // 删除每个副本前逐一复验；一旦变化立即中止，不再删除该副本及后续副本。
+          if (!verifyMessageSnapshot(snapshotById.get(id), PROFILE.dataRoot)) {
+            const changeError = new Error('会话消息文件在去重计划后发生变化: ' + id);
+            try { markJournalFailure(DATA_DIR, 'ROLLBACK_REQUIRED', changeError); } catch (_) {}
+            throw changeError;
+          }
           try { deleteSessionFiles(PROFILE.dataRoot, id); }
-          catch (error) { log(`[shared-pool] 删除重复副本文件失败 ${id}: ${error.message}`); }
+          catch (error) {
+            log(`[shared-pool] 删除重复副本文件失败 ${id}: ${error.message}`);
+            if (!deleteFailure) deleteFailure = error;
+          }
           invalidateSessionSize(id);
           try { SESSION_SEARCH.removeSession(id); } catch (_) {}
         }
+        // 数据库行已删除但文件未全部清理时，必须停留为恢复状态，不能标记完成。
+        if (deleteFailure) {
+          try { markJournalFailure(DATA_DIR, 'RECOVERY_REQUIRED', deleteFailure); } catch (_) {}
+          throw new Error('删除重复副本文件失败，已标记恢复状态: ' + deleteFailure.message);
+        }
+        advanceJournal(DATA_DIR, 'COMPLETED');
+        clearJournal(DATA_DIR);
+        log('[shared-pool] 去重 journal 已完成并清理');
       }
       removeAutoCopyLineageMembers(DATA_DIR, plan.detach);
       const freedBytes = plan.remove.reduce((sum, item) => {
@@ -7579,6 +8322,17 @@ async function enableSharedSessionPool(options = {}) {
       };
       log(`[shared-pool] 去重完成 removed=${deduped.removed} groups=${deduped.kept} branches=${deduped.branches} freed=${freedBytes}`);
     } catch (error) {
+      // 去重中断时把未完成 journal 标记为恢复状态；已标记过的失败不覆盖原因，
+      // 例如附件变化已经写入 ROLLBACK_REQUIRED 时不再改成 RECOVERY_REQUIRED。
+      try {
+        const journal = readJournal(DATA_DIR);
+        if (journal && !journal.error &&
+            journal.stage !== 'COMPLETED' &&
+            journal.stage !== 'ROLLBACK_REQUIRED' &&
+            journal.stage !== 'RECOVERY_REQUIRED') {
+          markJournalFailure(DATA_DIR, 'RECOVERY_REQUIRED', error);
+        }
+      } catch (_) {}
       error.backupDir = backup.dir;
       throw error;
     }
@@ -7639,6 +8393,9 @@ async function restoreSharedPoolBackup(backupDir, options = {}) {
         deduped: { removed: 0, kept: 0, branches: 0, freedBytes: 0, at: null },
       });
       log(`[shared-pool] 已恢复备份 ${path.basename(result.dir)}，共享池已自动关闭`);
+      // 数据库与 meta 都已恢复成功，去重 journal 不再有意义；清理后解除恢复状态。
+      try { clearJournal(DATA_DIR); }
+      catch (clearError) { log('[shared-pool] 清理去重 journal 失败: ' + clearError.message); }
     } catch (error) {
       // 数据库覆盖失败时客户端已经退出；仍然拉起客户端，避免用户被留在程序关闭状态。
       if (options.restart === true && clientQuit) {
@@ -7892,8 +8649,6 @@ const PUBLIC_API_PATHS = new Set([
   '/api/about/',
   '/api/update-check',
   '/api/update-status',
-  // 一键恢复重启：仅 loopback 可达，权限等同于本地 launcher；由用户在状态页确认触发，不静默执行。
-  '/api/client/relaunch',
 ]);
 
 function isAllowedApiOrigin(origin) {
@@ -12199,13 +12954,17 @@ function handleApi(req, res) {
 
   // 一键恢复：客户端在运行但调试端口丢失时（通常是官方自动更新后重启），
   // 用带 --remote-debugging-port 的方式重启客户端以恢复注入。
-  // 放在 PUBLIC_API_PATHS：仅 loopback 可达，与 launcher 同等权限；
+  // 与其它本地 API 一致，需要当前 profile 的 X-WorkDaddy-Token；
   // 不做静默自动重启，由用户在状态页确认后触发。
   if (req.method === 'POST' && p === '/api/client/relaunch') {
     // The flag is deliberately sticky until CDP recovers, so re-check the
     // process immediately before acting. A stale flag or an unknown probe
     // must never turn this diagnostic action into an unsolicited launch.
     const clientRunning = safeClientRunning();
+    if (clientRunning === null) {
+      // 枚举不完整时不能把未知状态显示成“未运行”，破坏性操作直接失败关闭。
+      return json(res, 409, { ok: false, error: INCOMPLETE_PROCESS_ENUMERATION_MESSAGE });
+    }
     if (clientRunning !== true) {
       return json(res, 409, { ok: false, error: '客户端未在运行，无需重启' });
     }
@@ -12526,6 +13285,35 @@ function handleApi(req, res) {
           });
         });
       });
+  }
+
+  // 智能轮换候选：只基于本地积分缓存计算，不切换账号、不发送任何消息。
+  if (req.method === 'GET' && p === '/api/accounts/rotation-plan') {
+    try {
+      const accounts = listAccountsWithRuntimeTokenCache();
+      const current = currentAccount();
+      const currentUid = String(url.searchParams.get('uid') || (current && current.uid) || '');
+      const enriched = accounts.map((account) => {
+        const cached = isAccountIdentityExpired(account) ? {} : accountCreditCache.get(account.uid);
+        return Object.assign({}, account, cached);
+      });
+      const plan = selectRotationPlanCandidate(enriched, currentUid, { threshold: 100 });
+      const currentEntry = enriched.find((account) => String(account.uid) === currentUid);
+      const currentCredits = currentEntry ? currentEntry.credits : null;
+      return json(res, 200, {
+        ok: true,
+        current: {
+          uid: currentUid,
+          credits: typeof currentCredits === 'number' && Number.isFinite(currentCredits) ? currentCredits : null,
+          unlimited: !!(currentEntry && currentEntry.creditUnlimited === true),
+        },
+        candidate: plan.candidate,
+        reason: plan.reason,
+      });
+    } catch (error) {
+      log('[rotation-plan] 计算轮换候选失败: ' + redactDiagnosticText(error && error.message || error, 300));
+      return json(res, 500, { ok: false, error: '计算轮换候选失败' });
+    }
   }
 
   // 查询指定账号的剩余积分（v2 全量资源 Account 汇总）
@@ -13716,6 +14504,13 @@ function handleApi(req, res) {
           }
           // 手动清理合并后产生的重复工作区（同一项目路径只保留一条 spaces）。
           if (body && body.action === 'dedupe-spaces') {
+            if (sharedPoolRestoreInProgress) {
+              return json(res, 409, { ok: false, error: '正在恢复共享池备份，请稍候' });
+            }
+            const journalInspection = inspectJournal(DATA_DIR);
+            if (journalInspection.recoveryRequired) {
+              return json(res, 409, { ok: false, error: '上次共享池去重未完成，请先在会话页使用「恢复备份」完成恢复' });
+            }
             const result = await dedupeSharedPoolSpaces('shared-pool-dedupe-spaces');
             return json(res, 200, { ok: true, ...result, sharedPool: sharedPoolPublicStatus() });
           }
@@ -13727,12 +14522,20 @@ function handleApi(req, res) {
             log('[shared-pool] 已关闭共享会话池（会话数据未改动）');
             return json(res, 200, { ok: true, sharedPool: sharedPoolPublicStatus() });
           }
+          if (sharedPoolRestoreInProgress) {
+            return json(res, 409, { ok: false, error: '正在恢复共享池备份，请稍候' });
+          }
           const existing = readSharedSessionPool(DATA_DIR);
           if (existing.enabled) {
             return json(res, 200, { ok: true, sharedPool: sharedPoolPublicStatus(), alreadyEnabled: true });
           }
           if (body.confirm !== true) {
             return json(res, 400, { ok: false, error: '开启共享会话池需要确认备份与去重操作' });
+          }
+          // 路由层提前返回 409，让面板能显示可读的恢复提示；enable 内部仍有兜底检查。
+          const journalInspection = inspectJournal(DATA_DIR);
+          if (journalInspection.recoveryRequired) {
+            return json(res, 409, { ok: false, error: '上次共享池去重未完成，请先在会话页使用「恢复备份」完成恢复' });
           }
           const result = await enableSharedSessionPool({
             keepSessionId: typeof body.keepSessionId === 'string' ? body.keepSessionId : '',
@@ -14450,9 +15253,6 @@ function handleApi(req, res) {
   }
 
   // 自动更新：检查（GET /api/update-check，force=1 强制刷新）→ 下载（POST /api/update-download）→ 状态（GET /api/update-status）→ 安装（POST /api/update-apply）
-  if (IS_PORTABLE_WIN && ['/api/update-download', '/api/update-apply'].includes(p)) {
-    return json(res, 409, { ok: false, error: '便携版请从发布页手动下载新版 ZIP' });
-  }
   if (req.method === 'GET' && p === '/api/update-check') {
     const force = url.searchParams.get('force') === '1';
     return Promise.resolve(checkUpdate(force)).then((st) =>
@@ -14464,7 +15264,9 @@ function handleApi(req, res) {
         dmgUrl: st.dmgUrl,
         dmgSize: st.dmgSize,
         assetName: st.assetName,
+        assetSize: Number(st.dmgSize) || 0,
         notes: st.notes,
+        publishedAt: st.publishedAt || null,
         message: st.message,
         error: st.error || null,
         checkedAt: st.checkedAt,
@@ -14485,7 +15287,12 @@ function handleApi(req, res) {
       error: updateState.error || null,
       latest: updateState.latest,
       hasUpdate: updateState.hasUpdate,
+      publishedAt: updateState.publishedAt || null,
+      assetName: updateState.assetName || null,
+      assetSize: Number(updateState.dmgSize) || 0,
+      notes: updateState.notes || '',
       downloaded: updateState.downloaded,
+      verified: !!updateState.verified,
       downloadedBytes: updateState.downloadedBytes,
       totalBytes: updateState.totalBytes,
       downloadRate: updateState.downloadRate,
@@ -14504,8 +15311,11 @@ function handleApi(req, res) {
     downloadUpdate().then(() => {
       log('[update] 后台下载任务完成');
     }).catch((e) => {
-      updateState.error = e.message;
-      updateState.message = '下载失败';
+      if (!updateState.error) updateState.error = e.message;
+      if (updateState.status !== 'error') {
+        updateState.status = 'error';
+        updateState.message = '下载失败';
+      }
     });
     return json(res, 202, {
       ok: true,
@@ -14707,8 +15517,10 @@ function handleApi(req, res) {
     return readBody(req).then(async (body) => {
       const uid = (body.uid || '').trim();
       if (!uid) return json(res, 400, { ok: false, error: '缺少 uid' });
-      const releaseRendererReload = body.reload ? beginRendererReloadPriority() : null;
+      let releaseRendererReload = body.reload ? beginRendererReloadPriority() : null;
       let releaseAccountSwitch = null;
+      let releasesDeferred = false;
+      let deferredReload = null;
       try {
         // 只记录源账号；自动复制队列会在 renderer 刷新并完成组件注入后重新规划。
         // 不在这里预规划，否则大量会话的同步 SQLite/文件扫描会让切换界面长时间无响应。
@@ -14763,28 +15575,35 @@ function handleApi(req, res) {
         }
         let reloaded = false;
         if (body.reload) {
-          try {
-            pendingAutomationAccountSwitch = { account: { uid: acct.uid, nickname: acct.nickname } };
-            // The user-facing switch must not wait for the injected panel's
-            // readiness promise (which can take the full 5s timeout on a slow
-            // renderer). The pending injection remains in place and the copy
-            // worker will yield on it before touching session files.
-            await reloadWorkBuddyPage({ waitForInjection: false, account: acct });
-            reloaded = true;
-            log('[switch] 已通过 CDP 刷新 WorkBuddy 窗口');
-            // 某些 renderer 不发送 Page.loadEventFired；给正常 load 事件
-            // 留出时间后再兜底派发，避免在空白页面上启动自动化任务。
-            const fallbackNavigationSerial = mainFrameNavigationSerial;
-            setTimeout(() => {
-              if (!pendingAutomationAccountSwitch) return;
-              const switchEvent = pendingAutomationAccountSwitch;
-              pendingAutomationAccountSwitch = null;
-              dispatchAutomationEvent('pageReady', { navigationSerial: fallbackNavigationSerial, source: 'account-switch-fallback', account: switchEvent.account });
+          // 先返回切换结果，再由延迟任务刷新页面。否则渲染进程被导航销毁时，
+          // 发起切换的 fetch 会以 "Failed to fetch" 失败，面板误报切换失败。
+          // The user-facing switch must not wait for the injected panel's
+          // readiness promise (which can take the full 5s timeout on a slow
+          // renderer). The pending injection remains in place and the copy
+          // worker will yield on it before touching session files.
+          pendingAutomationAccountSwitch = { account: { uid: acct.uid, nickname: acct.nickname } };
+          reloaded = true;
+          deferredReload = async () => {
+            try {
+              await reloadWorkBuddyPage({ waitForInjection: false, account: acct });
+              log('[switch] 已通过 CDP 刷新 WorkBuddy 窗口');
+              // 某些 renderer 不发送 Page.loadEventFired；给正常 load 事件
+              // 留出时间后再兜底派发，避免在空白页面上启动自动化任务。
+              const fallbackNavigationSerial = mainFrameNavigationSerial;
+              setTimeout(() => {
+                if (!pendingAutomationAccountSwitch) return;
+                const switchEvent = pendingAutomationAccountSwitch;
+                pendingAutomationAccountSwitch = null;
+                dispatchAutomationEvent('pageReady', { navigationSerial: fallbackNavigationSerial, source: 'account-switch-fallback', account: switchEvent.account });
               }, 1500);
-          } catch (e) {
-            pendingAutomationAccountSwitch = null;
-            log(`[switch] CDP 刷新失败: ${e.message}`);
-          }
+            } catch (e) {
+              pendingAutomationAccountSwitch = null;
+              log(`[switch] CDP 刷新失败: ${e.message}`);
+            } finally {
+              if (releaseRendererReload) { try { releaseRendererReload(); } catch (_) {} releaseRendererReload = null; }
+              if (releaseAccountSwitch) { try { releaseAccountSwitch(); } catch (_) {} releaseAccountSwitch = null; }
+            }
+          };
         }
         // 空间规则可能因切换前后的会话索引时序暂时无法生成初始计划，但规则本身仍需触发复制任务；
         // 任务规则通常能直接命中，所以旧逻辑只表现为“任务能复制、空间不复制”。
@@ -14800,7 +15619,7 @@ function handleApi(req, res) {
             openSessionId: autoCopyOpenSessionId,
           })
           : null;
-        return json(res, 200, {
+        const responsePayload = {
           ok: true,
           uid: acct.uid,
           nickname: acct.nickname,
@@ -14813,12 +15632,22 @@ function handleApi(req, res) {
           automationSync,
           officialAutomationSync,
           hint: reloaded ? '已切换并触发窗口刷新' : hint,
-        });
+        };
+        if (deferredReload) {
+          json(res, 200, responsePayload);
+          // 先把成功结果送回渲染进程，再延迟刷新；锁由 deferredReload 的 finally 释放。
+          releasesDeferred = true;
+          setTimeout(deferredReload, 250);
+          return;
+        }
+        return json(res, 200, responsePayload);
       } catch (e) {
         return json(res, 500, { ok: false, error: e.message });
       } finally {
-        if (releaseRendererReload) releaseRendererReload();
-        if (releaseAccountSwitch) releaseAccountSwitch();
+        if (!releasesDeferred) {
+          if (releaseRendererReload) { try { releaseRendererReload(); } catch (_) {} }
+          if (releaseAccountSwitch) { try { releaseAccountSwitch(); } catch (_) {} }
+        }
       }
     });
   }
@@ -15011,6 +15840,12 @@ function startServer() {
     if (req.method === 'GET' && (req.url === '/' || req.url === '/index.html')) {
       // web/ 调试界面已移除（web 目录不再打包），根路径返回自包含的状态提示页
       const c = currentAccount();
+      // 状态页只在本机回环地址提供，内嵌当前 profile 的 API token 供重启按钮携带；
+      // 用 JSON 序列化并转义 <、>、&，避免破坏 HTML/JS 上下文。token 不进入 URL 或日志。
+      const relaunchTokenLiteral = JSON.stringify(API_TOKEN)
+        .replace(/</g, '\\u003c')
+        .replace(/>/g, '\\u003e')
+        .replace(/&/g, '\\u0026');
       const needRelaunch = clientDebugState.needsDebugRelaunch;
       const targetMismatch = !cdp.connected && cdp.endpointReachable;
       const warnBlock = targetMismatch
@@ -15023,7 +15858,7 @@ function startServer() {
           '<p id="wbs-relaunch-msg" style="margin:8px 0 0;color:#9a9aa0;font-size:12px"></p></div>' +
           '<script>(function(){var b=document.getElementById("wbs-relaunch"),m=document.getElementById("wbs-relaunch-msg");' +
           'b.onclick=function(){b.disabled=true;m.textContent="正在重启客户端…";' +
-          'fetch("/api/client/relaunch",{method:"POST"}).then(function(r){return r.json();}).then(function(j){' +
+          'fetch("/api/client/relaunch",{method:"POST",headers:{"X-WorkDaddy-Token":' + relaunchTokenLiteral + '}}).then(function(r){return r.json();}).then(function(j){' +
           'm.textContent=j.ok?"已发送重启指令，请等待客户端重新出现":"恢复失败："+(j.error||"未知错误");b.disabled=false;}).catch(function(e){' +
           'm.textContent="请求失败："+e.message;b.disabled=false;});};})();</script>'
         : '';
@@ -15194,6 +16029,14 @@ if (PROBE_CLIENT_RUNNING) {
 
 ensureDirs(DATA_DIR, log);
 if (!acquireDaemonLock()) process.exit(0);
+// 只记录告警，不阻塞启动：面板/状态接口会继续暴露 recoveryRequired 并引导恢复。
+try {
+  const journalInspection = inspectJournal(DATA_DIR);
+  if (journalInspection.recoveryRequired) {
+    const stage = journalInspection.journal && journalInspection.journal.stage ? journalInspection.journal.stage : 'unknown';
+    log('[shared-pool] 检测到未完成的去重 journal stage=' + stage + '；请在会话页使用「恢复备份」恢复：' + journalInspection.reason);
+  }
+} catch (_) {}
 startClientRunningMonitor();
 const sessionBackupCleanup = sessionSync.pruneSyncBackups(path.join(DATA_DIR, 'session-sync-backups'));
 if (sessionBackupCleanup.removed || sessionBackupCleanup.retainedRecovery) {
