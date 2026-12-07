@@ -20,6 +20,10 @@ if [ -z "$PYTHON_BIN" ]; then
   echo "错误：缺少可用 Python（可设置 WORKDADDY_PYTHON 指向 python.exe）" >&2
   exit 2
 fi
+# Windows 英文环境（如 GitHub Actions）的 Python stdout 默认是 cp1252，
+# 打包脚本中的中文 print 会抛 UnicodeEncodeError；统一强制 UTF-8。
+export PYTHONUTF8=1
+export PYTHONIOENCODING=utf-8
 
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$DIR"
@@ -364,7 +368,7 @@ patch('scripts/verify-win.cmd', [
     (r'Desktop\WorkDaddy.lnk', r'Desktop\WorkDaddy AI.lnk'),
     ('桌面已有 WorkDaddy 图标', '桌面已有 WorkDaddy AI 图标'),
 ])
-print('==>  品牌化替换完成（Start/Stop/install-win/launcher/verify-win + base64 提示）')
+print('==> branding patches applied (Start/Stop/install-win/launcher/verify-win + base64 hints)')
 PY
 fi
 # CodeDaddy keeps stable internal launcher filenames; visible labels follow the package.
