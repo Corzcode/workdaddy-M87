@@ -166,6 +166,156 @@ function wdCompatVersionedAppCandidates(rootDir, appNames) {
   return result;
 }
 
+// ===== Windows 客户端全局定位（任意盘符/安装目录） =====
+// 账号解密必须用「当前正在使用的那份 WorkBuddy」取 at-rest 密钥。除了显式配置和
+// C 盘默认目录，还依次尝试：运行中进程映像、注册表安装记录、固定磁盘有限深度扫描。
+// 结果缓存 5 分钟，避免每次读取账号都拉起 PowerShell 或遍历磁盘。
+const WD_COMPAT_DISCOVERY = { at: 0, key: '', paths: [] };
+const WD_COMPAT_DISCOVERY_TTL_MS = 5 * 60 * 1000;
+
+function wdCompatPowerShell(script, timeoutMs) {
+  try {
+    const result = require('child_process').spawnSync('powershell', [
+      '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass',
+      '-Command', '[Console]::OutputEncoding=[Text.Encoding]::UTF8; ' + script,
+    ], { encoding: 'utf8', timeout: timeoutMs || 12000, windowsHide: true });
+    if (!result || result.error || result.status !== 0) return '';
+    return String(result.stdout || '');
+  } catch (_) {
+    return '';
+  }
+}
+
+function wdCompatOutputLines(output) {
+  return String(output || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+}
+
+function wdCompatRunningExePaths() {
+  const script = "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | " +
+    "Where-Object { $_.ExecutablePath -and ($_.Name -match '^(WorkBuddy|WorkBuddyAI|CodeBuddy)') } | " +
+    'Select-Object -ExpandProperty ExecutablePath';
+  return wdCompatOutputLines(wdCompatPowerShell(script, 12000));
+}
+
+function wdCompatRegistryExePaths() {
+  const script = [
+    '$out=@();',
+    "$appKeys=@('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\WorkBuddy.exe','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\WorkBuddy.exe','HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\WorkBuddyAI.exe','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\WorkBuddyAI.exe','HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\CodeBuddy.exe','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\CodeBuddy.exe');",
+    "foreach($k in $appKeys){ $p=Get-ItemProperty -LiteralPath $k -ErrorAction SilentlyContinue; if($p){ if($p.'(default)'){ $out += $p.'(default)' }; if($p.Path){ $out += $p.Path } } };",
+    "$uninstall=@('HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*');",
+    "Get-ItemProperty -Path $uninstall -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match 'WorkBuddy|CodeBuddy' } | ForEach-Object { if($_.DisplayIcon){ $out += ($_.DisplayIcon -replace ',.*$','').Trim() }; if($_.InstallLocation){ $out += (Join-Path $_.InstallLocation 'WorkBuddy.exe'); $out += (Join-Path $_.InstallLocation 'WorkBuddyAI.exe') } };",
+    '$out | Where-Object { $_ } | Select-Object -Unique',
+  ].join(' ');
+  return wdCompatOutputLines(wdCompatPowerShell(script, 15000));
+}
+
+function wdCompatFixedDriveRoots() {
+  const output = wdCompatPowerShell(
+    "(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue).DeviceID",
+    8000
+  );
+  return [...new Set(wdCompatOutputLines(output)
+    .filter((item) => /^[A-Za-z]:$/.test(item))
+    .map((item) => item.toUpperCase() + '\\'))];
+}
+
+// 有限深度扫描所有固定磁盘。只在前两种方式都失败时调用，并设 6 秒预算，
+// 跳过系统/缓存目录，避免在装有大量文件的机器上长时间阻塞取钥。
+function wdCompatScanFixedDrives(appNames) {
+  const targets = new Set(appNames.map((name) => String(name).toLowerCase()));
+  const skip = new Set([
+    'windows', 'programdata', '$recycle.bin', 'system volume information', 'recovery', 'perflogs',
+    'appdata', 'node_modules', '.git', '.svn', '.cache', 'cache', 'temp', 'tmp', 'logs',
+  ]);
+  const common = [
+    'Program Files', 'Program Files (x86)', 'Programs', 'Apps', 'Software', 'Tools',
+    'WorkBuddy', 'WorkBuddyAI', 'workbuddy', 'workbuddy-ai',
+  ];
+  const queue = [];
+  for (const root of wdCompatFixedDriveRoots()) {
+    queue.push({ dir: root, depth: 0 });
+    for (const name of common) queue.push({ dir: path.win32.join(root, name), depth: 0 });
+  }
+  const visited = new Set();
+  const found = [];
+  const deadline = Date.now() + 6000;
+  while (queue.length && Date.now() < deadline) {
+    const item = queue.shift();
+    const visitKey = String(item.dir || '').toLowerCase();
+    if (!visitKey || visited.has(visitKey)) continue;
+    visited.add(visitKey);
+    let entries;
+    try { entries = fs.readdirSync(item.dir, { withFileTypes: true }); } catch (_) { continue; }
+    for (const entry of entries) {
+      if (entry.isFile() && targets.has(entry.name.toLowerCase())) {
+        found.push(path.win32.join(item.dir, entry.name));
+      }
+    }
+    if (item.depth >= 3) continue;
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const lower = entry.name.toLowerCase();
+      if (skip.has(lower) || lower.startsWith('.')) continue;
+      queue.push({ dir: path.win32.join(item.dir, entry.name), depth: item.depth + 1 });
+    }
+  }
+  return found;
+}
+
+function wdCompatAllowedExeNames(appNames) {
+  const names = new Set(appNames.map((name) => String(name).toLowerCase()));
+  for (const name of appNames) {
+    // 版本化安装的根目录只有启动桩（WorkBuddy.exe），也允许它，
+    // 后续会从所在目录继续找 versions/<版本>/ 下的真实 Electron 入口。
+    if (/-app\.exe$/i.test(name)) names.add(name.replace(/-app\.exe$/i, '.exe').toLowerCase());
+  }
+  return names;
+}
+
+function wdCompatExpandDiscoveredExe(exe, appNames) {
+  const pathApi = path.win32;
+  // 注册表 DisplayIcon 可能是 "C:\...\WorkBuddy.exe",0 或 C:\...\WorkBuddy.exe,-1，
+  // 统一去掉引号和图标索引，再做文件名白名单判断。
+  const normalized = pathApi.normalize(
+    String(exe || '').trim()
+      .replace(/^"(.*)"\s*(?:,\s*-?\d+)?$/, '$1')
+      .replace(/\s*,\s*-?\d+$/, '')
+      .trim()
+  );
+  if (!normalized) return [];
+  const allowed = wdCompatAllowedExeNames(appNames);
+  if (!allowed.has(pathApi.basename(normalized).toLowerCase())) return [];
+  return [
+    ...wdCompatVersionedAppCandidates(pathApi.dirname(normalized), appNames),
+    normalized,
+  ];
+}
+
+function wdCompatDiscoveredWindowsExeCandidates(appNames) {
+  const now = Date.now();
+  const cacheKey = appNames.map((name) => String(name).toLowerCase()).sort().join('|');
+  if (WD_COMPAT_DISCOVERY.key === cacheKey && WD_COMPAT_DISCOVERY.at &&
+      now - WD_COMPAT_DISCOVERY.at < WD_COMPAT_DISCOVERY_TTL_MS) {
+    return WD_COMPAT_DISCOVERY.paths.slice();
+  }
+  const candidates = [];
+  const add = (paths) => {
+    for (const exe of paths) {
+      for (const expanded of wdCompatExpandDiscoveredExe(exe, appNames)) {
+        if (expanded && !candidates.includes(expanded)) candidates.push(expanded);
+      }
+    }
+  };
+  add(wdCompatRunningExePaths());
+  add(wdCompatRegistryExePaths());
+  // 进程和注册表都没命中时才做全盘扫描；日常取钥通常在第一步就已命中。
+  if (!candidates.length) add(wdCompatScanFixedDrives(appNames));
+  WD_COMPAT_DISCOVERY.at = now;
+  WD_COMPAT_DISCOVERY.key = cacheKey;
+  WD_COMPAT_DISCOVERY.paths = candidates;
+  return candidates.slice();
+}
+
 function wdCompatWindowsExeCandidates(options = {}) {
   const pathApi = path.win32;
   const localAppData = String(options.localAppData || process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'));
@@ -175,6 +325,9 @@ function wdCompatWindowsExeCandidates(options = {}) {
     ? ['WorkBuddyAI-app.exe', 'WorkBuddy-app.exe']
     : ['WorkBuddy-app.exe'];
   const candidates = [];
+  // 运行中/注册表/全盘发现的客户端优先级最高：机器上可能同时存在多份安装，
+  // 只有当前运行的那份掌握账号密文对应的 at-rest 密钥；显式 target 次之。
+  candidates.push(...wdCompatDiscoveredWindowsExeCandidates(appNames));
   // 真正的 Electron 入口优先于根目录启动桩，避免每次取钥都拉起一个客户端实例。
   if (configured) candidates.push(...wdCompatVersionedAppCandidates(pathApi.dirname(configured), appNames));
   // CodeBuddy cannot expose WorkBuddy's storage binding. Keep both official

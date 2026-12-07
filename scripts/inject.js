@@ -11419,6 +11419,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         // 已受理：客户端马上会被关闭并重启，保持弹窗状态等待重启即可。
         sessionsState.sharedPool = (result && result.sharedPool) || sessionsState.sharedPool;
         toast('正在恢复备份并重启 WorkBuddy，请稍候…', false, root);
+        // 如果客户端因权限/进程问题没有退出，20 秒后恢复可重试状态，避免弹窗永久卡住。
+        setBuildTimeout(function () {
+          if (!sessionsState.restoreBackupBusy) return;
+          sessionsState.restoreBackupBusy = false;
+          updateSharedPoolButton();
+          if (cancelBtn) cancelBtn.disabled = false;
+          if (okBtn) {
+            okBtn.classList.remove('is-loading');
+            okBtn.removeAttribute('aria-busy');
+          }
+          toast('恢复未完成：WorkBuddy 未能退出，请手动关闭后重试', true, root);
+          confirmRestoreBackup();
+        }, 20000);
       }).catch(function (e) {
         sessionsState.restoreBackupBusy = false;
         updateSharedPoolButton();

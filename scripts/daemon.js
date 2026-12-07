@@ -578,8 +578,8 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // #507: explicit cleanup of old Windows client temp files, only before a verified cold launch.
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
-const DAEMON_VERSION = '5.2.0.1';
-const DAEMON_BUILD_ID = 'release-5.2.0.1-shared-pool-backup-restore';
+const DAEMON_VERSION = '5.2.0.2';
+const DAEMON_BUILD_ID = 'release-5.2.0.2-global-client-discovery';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
@@ -7604,6 +7604,10 @@ async function enableSharedSessionPool(options = {}) {
   }
 }
 
+// 恢复是“退出客户端 → 覆盖数据库 → 重启客户端”的异步流程；用一个进程内标记
+// 阻止用户在 400ms 响应窗口内重复触发，避免两个恢复任务同时写同一个数据库。
+let sharedPoolRestoreInProgress = false;
+
 // 恢复共享池备份：必须保证 WorkBuddy 已退出，避免在客户端持有数据库时覆盖文件。
 // 只还原会话数据库与自动同步配置，保留当前账号列表和账号身份数据；共享池自动关闭。
 async function restoreSharedPoolBackup(backupDir, options = {}) {
@@ -13683,6 +13687,9 @@ function handleApi(req, res) {
         try {
           // 用共享池备份恢复会话数据库：先回复请求，再退出客户端、覆盖数据库并自动重启。
           if (body && body.action === 'restore-backup') {
+            if (sharedPoolRestoreInProgress) {
+              return json(res, 409, { ok: false, error: '已有恢复任务正在进行，请稍候' });
+            }
             const settings = readSharedSessionPool(DATA_DIR);
             const info = readSharedPoolBackupInfo(DATA_DIR, settings.backupDir);
             if (!info.exists) return json(res, 404, { ok: false, error: '没有可恢复的共享池备份' });
@@ -13691,6 +13698,7 @@ function handleApi(req, res) {
             if (running === null) {
               return json(res, 409, { ok: false, error: '无法确认 WorkBuddy 是否在运行，请手动关闭 WorkBuddy 后重试' });
             }
+            sharedPoolRestoreInProgress = true;
             json(res, 202, {
               ok: true,
               pending: true,
@@ -13701,7 +13709,8 @@ function handleApi(req, res) {
             // 留出时间让面板收到响应并提示用户，再执行退出/恢复。
             setTimeout(() => {
               restoreSharedPoolBackup(info.dir, { restart: running === true })
-                .catch((error) => log('[shared-pool] 恢复备份失败: ' + error.message));
+                .catch((error) => log('[shared-pool] 恢复备份失败: ' + error.message))
+                .finally(() => { sharedPoolRestoreInProgress = false; });
             }, 400);
             return;
           }

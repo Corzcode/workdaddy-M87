@@ -1,0 +1,129 @@
+name: Windows Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Setup.exe and Portable ZIP
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run tests
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -LiteralPath scripts/test -Filter *.test.js |
+            ForEach-Object { $_.FullName }
+          if (-not $files) { throw '未找到测试文件' }
+          node --test $files
+          if ($LASTEXITCODE -ne 0) { throw "测试失败（退出码 $LASTEXITCODE）" }
+
+      - name: Resolve release version
+        id: version
+        shell: pwsh
+        run: |
+          $source = Get-Content -LiteralPath scripts/daemon.js -Raw -Encoding UTF8
+          $match = [regex]::Match($source, "const DAEMON_VERSION = '([^']+)'")
+          if (-not $match.Success) { throw 'daemon.js 中找不到 DAEMON_VERSION' }
+          $version = $match.Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $expected = 'v' + $version
+            if ($env:GITHUB_REF_NAME -ne $expected) {
+              throw "Tag $($env:GITHUB_REF_NAME) 与 daemon.js 版本 $version 不一致（应为 $expected）"
+            }
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "Release version: $version"
+
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $candidates = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+          )
+          $iscc = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $iscc) {
+            Write-Host 'Inno Setup 6 未安装，通过 Chocolatey 安装…'
+            choco install innosetup --no-progress -y
+            $iscc = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw '未找到 Inno Setup 6 的 ISCC.exe' }
+          Write-Host "ISCC: $iscc"
+
+      - name: Build installer and portable ZIP
+        shell: pwsh
+        run: |
+          $python = (Get-Command python.exe -ErrorAction Stop).Source
+          $go = (Get-Command go.exe -ErrorAction Stop).Source
+          $bash = @(
+            (Join-Path $env:ProgramFiles 'Git\bin\bash.exe'),
+            (Join-Path $env:ProgramFiles 'Git\usr\bin\bash.exe')
+          ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $bash) { throw '未找到 Git Bash（bash.exe）' }
+          $iscc = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $iscc) { throw '未找到 Inno Setup 6 的 ISCC.exe' }
+
+          ./scripts/build-win-release.ps1 `
+            -Version '${{ steps.version.outputs.version }}' `
+            -GitBashPath $bash `
+            -PythonPath $python `
+            -GoPath $go `
+            -IsccPath $iscc
+          if ($LASTEXITCODE -ne 0) { throw "构建失败（退出码 $LASTEXITCODE）" }
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: WorkDaddy-Windows-${{ steps.version.outputs.version }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            release/windows/*-Setup-*.exe
+            release/windows/*-Portable-*.zip
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release/windows/*-Setup-*.exe
+            release/windows/*-Portable-*.zip
