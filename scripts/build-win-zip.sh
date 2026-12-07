@@ -289,11 +289,17 @@ for name in ('install-win.ps1', 'uninstall-win.ps1', 'apply-update.ps1'):
         f.write(s)
 PY
 # 3.2a) Logo 图标：放入 scripts\（install-win.ps1 从 SrcDir 同名找并复制到安装目录根）
-if [ -f "$DIR/release/WorkDaddy.ico" ]; then
-  cp "$DIR/release/WorkDaddy.ico" "$STAGE/scripts/WorkDaddy.ico"
-  echo "==> 内置 logo 图标 -> scripts/WorkDaddy.ico"
+#      优先使用生成好的 release/WorkDaddy.ico；干净 clone / CI 没有生成步骤时
+#      回退到仓库内置的官方版本图标，否则 Setup 编译会因缺少 Source 文件而失败。
+ICON_SRC="$DIR/release/WorkDaddy.ico"
+if [ ! -f "$ICON_SRC" ]; then
+  ICON_SRC="$DIR/scripts/WorkDaddy-1.2.23.ico"
+fi
+if [ -f "$ICON_SRC" ]; then
+  cp "$ICON_SRC" "$STAGE/scripts/WorkDaddy.ico"
+  echo "==> 内置 logo 图标: ${ICON_SRC#"$DIR"/} -> scripts/WorkDaddy.ico"
 else
-  echo "==> 警告: 未找到 release/WorkDaddy.ico，桌面图标将回退为 cmd 默认"
+  echo "==> 警告: 未找到 WorkDaddy.ico，桌面图标将回退为 cmd 默认"
 fi
 # 3.3) 排除开发/临时文件 + scripts\ 内旧版安装/卸载入口副本。
 rm -rf "$STAGE/scripts/win/probe" "$STAGE/scripts/win/probe/"* 2>/dev/null || true
