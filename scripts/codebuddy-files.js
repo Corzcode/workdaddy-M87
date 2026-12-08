@@ -9,7 +9,7 @@ const validId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,200}$/.t
 // CodeBuddy's extension owns per-account history trees. Expose their files in
 // the existing archive/snapshot vocabulary so panel and sync transactions stay
 // shared; never synthesize an empty WorkBuddy transcript for a native session.
-function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid}) {
+function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journalPath: configuredJournalPath}) {
   const rows = new Map();
   function parseIndex(text) {
     try { return JSON.parse(text); } catch (_) { throw Error('CodeBuddy 会话索引格式不兼容'); }
@@ -248,17 +248,127 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid}) {
       }finally{fs.rmdirSync(lock);}
     };
   }
-  async function commit(changes,write) {
-    const undo=[];
+  const journalPath = configuredJournalPath ? path.resolve(configuredJournalPath) : path.join(root, '.codedaddy-migration.json');
+  function saveJournal(journal) {
+    if (!journal) return;
+    journal.updatedAt = Date.now();
+    const temporary = journalPath + '.' + crypto.randomUUID() + '.tmp';
+    fs.mkdirSync(path.dirname(journalPath), {recursive:true, mode:0o700});
+    let fd;
     try {
+      fd = fs.openSync(temporary, 'wx', 0o600);
+      fs.writeFileSync(fd, JSON.stringify(journal));
+      fs.fsyncSync(fd);
+      fs.closeSync(fd); fd = undefined;
+      fs.renameSync(temporary, journalPath);
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+      if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
+    }
+  }
+  function readJournal() {
+    if (!fs.existsSync(journalPath)) return null;
+    return parseIndex(fs.readFileSync(journalPath, 'utf8'));
+  }
+  function recoveryError(message, journal) {
+    const error = new Error(message + '；迁移状态已保存，请先恢复');
+    error.code = 'CODEBUDDY_MIGRATION_RECOVERY_REQUIRED';
+    error.journalPath = journalPath;
+    error.outcomes = journal.records.map(record=>({id:record.id, status:record.outcome || 'unknown'}));
+    return error;
+  }
+  function inspectMigration() {
+    if (!fs.existsSync(journalPath)) return {recoveryRequired:false, outcomes:[]};
+    const journal = readJournal();
+    const outcomes = journal.records.map(record=>({id:record.id, status:record.outcome || 'unknown'}));
+    const recoveryRequired = journal.records.some(record=>!record.outcome || record.outcome==='unknown');
+    return {recoveryRequired, outcomes, journalPath,
+      reason:recoveryRequired ? 'catalog 提交结果未知，等待核对' : '迁移恢复未完成'};
+  }
+  async function recoverMigrations(reconcile) {
+    const journal = readJournal();
+    if (!journal) return {recovered:0, outcomes:[]};
+    let outcomes = journal.records.map(record=>({id:record.id, status:record.outcome || 'unknown'}));
+    if (outcomes.some(item=>item.status==='unknown') && typeof reconcile === 'function') {
+      outcomes = await reconcile(journal.records.map(record=>({id:record.id,
+        userId:record.after.userId, fromUserId:record.before.userId}))) || outcomes;
+    }
+    const byId = new Map(outcomes.map(item=>[String(item.id), item.status]));
+    let recovered = 0;
+    for (const record of journal.records.reverse()) {
+      let status = byId.get(record.id) || 'unknown';
+      // 没有发生任何文件搬移的未知记录：会话正文从未离开原目录，唯一不确定
+      // 的是 catalog 归属。按未提交结算可清掉可能写入目标账号的索引，避免
+      // 一条早已不存在的会话把整个共享池永久卡在 recoveryRequired。
+      if (status === 'unknown' && (!record.moves || record.moves.length === 0)) {
+        status = 'not_committed';
+      }
+      record.outcome = status;
+      if (status === 'unknown') continue;
+      if (status === 'committed') {
+        for (const move of record.moves) {
+          if (move.moved && !fs.existsSync(safe(move.target))) throw recoveryError('已提交会话正文缺失', journal);
+        }
+        if (!record.targetPublished) {
+          register(record.after);
+          await publish(record.id, null, record.metadata);
+          record.targetPublished = true;
+        }
+      } else if (status === 'not_committed') {
+        if (record.targetPublished) {
+          register(record.after); removeIndex(record.id);
+          record.targetPublished = false;
+        }
+        for (const move of [...record.moves].reverse()) {
+          if (!move.moved) continue;
+          const source=safe(move.source),target=safe(move.target);
+          if (fs.existsSync(target)) {
+            if (fs.existsSync(source)) throw recoveryError('迁移目录状态冲突', journal);
+            fs.mkdirSync(path.dirname(source), {recursive:true, mode:0o700});
+            fs.renameSync(target, source);
+          } else if (fs.existsSync(source)) {
+            move.moved = false;
+          } else throw recoveryError('迁移目录缺失', journal);
+          move.moved = false;
+        }
+        if (record.sourceIndexExisted) {
+          register(record.before);
+          await publish(record.id, null, record.metadata);
+        }
+      }
+      recovered++;
+    }
+    if (journal.records.every(record => record.outcome && record.outcome !== 'unknown')) {
+      fs.unlinkSync(journalPath);
+    } else saveJournal(journal);
+    return {recovered, outcomes};
+  }
+  async function commit(changes,write,options={}) {
+    const moving = changes.filter(change=>change.before && change.after && change.before.userId!==change.after.userId);
+    if (moving.length && fs.existsSync(journalPath)) throw recoveryError('存在未恢复的会话迁移', readJournal());
+    const undo=[];
+    const journal = moving.length ? {version:1, records:moving.map(change=>({
+      id:change.id, before:{...change.before,id:change.id,user_id:change.before.userId,cwd:change.before.cwd},
+      after:{...change.after,id:change.id,user_id:change.after.userId,cwd:change.after.cwd},
+      metadata:null, sourceIndexExisted:false, targetPublished:false, moves:[], outcome:null,
+    }))} : null;
+    const byId = new Map(journal ? journal.records.map(record=>[record.id,record]) : []);
+    let writeStarted = false;
+    // recoverMigrations 已经完成回滚/发布时，外层不能再执行一次 undo，
+    // 否则第二次 rename 会因目录已恢复而失败，被误报成「迁移回滚未确认」。
+    let settled = false;
+    try {
+      if (journal) saveJournal(journal);
       for(const change of changes) {
         if(!change.before || !change.after || change.before.userId===change.after.userId)continue;
         const before={...change.before,id:change.id,user_id:change.before.userId,cwd:change.before.cwd};
         const after={...change.after,id:change.id,user_id:change.after.userId,cwd:change.after.cwd};
+        const record = byId.get(change.id);
         register(before);const sourceBases=bases(change.id);
         const sourceIndex=safe(path.posix.dirname(sourceBases[0][1])+'/index.json');
         let metadata;
         if(fs.existsSync(sourceIndex))metadata=parseIndex(fs.readFileSync(sourceIndex,'utf8')).conversations?.find(c=>c.id===change.id);
+        if (record) { record.metadata = metadata || null; record.sourceIndexExisted = !!metadata; saveJournal(journal); }
         const restoreIndex=removeIndex(change.id);undo.push(restoreIndex);
         register(after);undo.push(()=>register(before));const targets=bases(change.id);
         for(let i=0;i<sourceBases.length;i++) {
@@ -267,12 +377,52 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid}) {
           if(fs.existsSync(target))throw Error('目标账号已有同名会话文件，未覆盖');
           fs.mkdirSync(path.dirname(target),{recursive:true,mode:0o700});
           fs.renameSync(source,target);undo.push(()=>fs.renameSync(target,source));
+          if (record) { record.moves.push({source:path.relative(root,source).split(path.sep).join('/'),
+            target:path.relative(root,target).split(path.sep).join('/'),moved:true}); saveJournal(journal); }
         }
         undo.push(await publish(change.id,null,metadata));
+        if (record) { record.targetPublished = true; saveJournal(journal); }
       }
-      return await write();
+      let result;
+      try { writeStarted = true; result = await write(); }
+      catch (error) {
+        if (!journal) throw error;
+        let outcomes;
+        try {
+          if (typeof options.reconcile !== 'function') throw new Error('无归属核对入口');
+          outcomes = await options.reconcile(journal.records);
+        } catch (_) { throw recoveryError('catalog 写入结果未知', journal); }
+        const uncertain = !outcomes || outcomes.length !== journal.records.length || outcomes.some(item=>!['committed','not_committed'].includes(item.status));
+        if (uncertain) throw recoveryError('catalog 写入结果未知', journal);
+        error.migrationOutcomes = outcomes;
+        throw error;
+      }
+      if (result && result.migrationError) {
+        for (const record of journal ? journal.records : []) {
+          const outcome = result.outcomes?.find(item=>String(item.id)===String(record.id));
+          record.outcome = outcome ? outcome.status : 'unknown';
+        }
+        saveJournal(journal);
+        const recovered = await recoverMigrations(options.reconcile);
+        if (recovered.outcomes.some(item=>item.status==='unknown')) {
+          throw recoveryError('部分会话迁移结果未知', journal);
+        }
+        settled = true;
+        throw Object.assign(new Error(result.error || 'CodeBuddy 未确认会话归属迁移'), {code:'CODEBUDDY_MIGRATION_FAILED', outcomes:result.outcomes});
+      }
+      if (journal) fs.unlinkSync(journalPath);
+      return result;
     } catch(error) {
-      for(const restore of undo.reverse())await restore();
+      if (error.code === 'CODEBUDDY_MIGRATION_RECOVERY_REQUIRED') throw error;
+      if (settled) throw error;
+      // Only a proven not-committed catalog can be rolled back blindly. Unknown
+      // outcomes keep the moved files and journal for explicit reconciliation.
+      const proven = !writeStarted || (error.migrationOutcomes && error.migrationOutcomes.every(item=>item.status==='not_committed'));
+      if (journal && fs.existsSync(journalPath) && !proven && error.code !== 'CODEBUDDY_MIGRATION_RECOVERY_REQUIRED') throw recoveryError('迁移未完成，禁止盲目回滚', journal);
+      let failed=false;
+      for(const restore of undo.reverse()) {try {await restore();}catch(_){failed=true;}}
+      if (failed) throw recoveryError('迁移回滚未确认', journal);
+      if (journal && fs.existsSync(journalPath)) fs.unlinkSync(journalPath);
       throw error;
     }
   }
@@ -301,7 +451,8 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid}) {
     return staged.length;
   }
   function remove(id) {removeIndex(id);let count=0;for(const [,relative] of bases(id)){const file=safe(relative);if(fs.existsSync(file)){fs.rmSync(file,{recursive:true});count++;}}return count;}
-  return {register,collect,tokenOptions,restore,remove,snapshot,publish,commit,deleteSessions,
+  return {register,collect,tokenOptions,restore,remove,snapshot,publish,commit,deleteSessions,recoverMigrations,inspectMigration,
+    get journalPath(){return journalPath;},
     sync:{...sync,readSnapshot:snapshot,readSnapshotAsync:async(...args)=>snapshot(...args),
       readSessionSizes:async(_root,ids)=>{const result=new Map();for(const id of ids){try{result.set(id,(await fileMarkers(id)).totalBytes);}catch{result.set(id,null);}}return result;},
       readSessionFingerprintAsync:async(_root,id)=>(await fileMarkers(id)).fingerprint,

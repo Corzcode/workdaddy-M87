@@ -38,22 +38,56 @@ function tokenIssuerOrigin(accessToken) {
     const padded = part.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (part.length % 4)) % 4);
     const payload = JSON.parse(Buffer.from(padded, 'base64').toString('utf8'));
     const raw = String(payload.iss || '');
-    return new URL(raw).origin.toLowerCase();
+    const origin = normalizeCheckinOrigin(raw);
+    return ISSUER_HOST_MAP.has(origin) || origin === 'https://copilot.tencent.com' ? origin : null;
   } catch (_) {
     return null;
+  }
+}
+
+function normalizeCheckinOrigin(value) {
+  try {
+    const raw = String(value || '').trim();
+    if (!raw) return '';
+    const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`);
+    if (url.protocol !== 'https:') return '';
+    return url.origin.toLowerCase();
+  } catch (_) {
+    return '';
   }
 }
 
 function checkinEndpointsForToken(accessToken, profile = {}) {
   const issuerOrigin = tokenIssuerOrigin(accessToken);
   const issuerHost = issuerOrigin ? ISSUER_HOST_MAP.get(issuerOrigin) : null;
-  const hosts = issuerHost ? [issuerHost] : [String(profile.apiHost || 'https://www.workbuddy.cn').replace(/\/+$/, '')];
-  if (!issuerHost && profile.region === 'cn') {
-    for (const host of ['https://www.codebuddy.cn', 'https://www.workbuddy.cn']) {
-      if (!hosts.includes(host)) hosts.push(host);
-    }
+  const region = profile.region === 'intl' ? 'intl' : profile.region === 'cn' ? 'cn' : '';
+  const fallbackHosts = region === 'cn'
+    ? ['https://www.workbuddy.cn', 'https://www.codebuddy.cn']
+    : region === 'intl' ? ['https://www.workbuddy.ai', 'https://www.codebuddy.ai'] : [];
+  const profileHost = normalizeCheckinOrigin(profile.apiHost);
+  const hosts = issuerHost ? [issuerHost] : fallbackHosts.slice();
+  if (!issuerHost && profileHost && (region ? fallbackHosts.includes(profileHost) : ISSUER_HOST_MAP.has(profileHost))) {
+    if (!hosts.includes(profileHost)) hosts.unshift(profileHost);
   }
   return hosts.flatMap((host) => CHECKIN_PATHS.map((pathname) => host + pathname));
 }
 
-module.exports = { classifyCheckinResult, tokenIssuerOrigin, checkinEndpointsForToken, ISSUER_HOST_MAP, INACTIVE_MESSAGE, ALREADY_MESSAGE };
+function resolveCheckinIdentity(account = {}, knownIdentities = {}) {
+  const uid = String(account.uid || '').trim();
+  const rawUid = String(account.rawUid || '').trim();
+  if (!uid) throw new Error('签到账号 ID 无效');
+  // meta.accountIdentities 的格式为 { 官方rawUid: [规范账号ID...] }。
+  // 官方 ID 只对应一个规范账号时才复用；多个账号共用同一官方 ID 时无法判断归属。
+  const identities = knownIdentities && typeof knownIdentities === 'object' ? knownIdentities : {};
+  for (const key of [rawUid, uid]) {
+    if (!key) continue;
+    const aliases = identities[key];
+    if (!Array.isArray(aliases)) continue;
+    const scoped = Array.from(new Set(aliases.map((value) => String(value || '').trim()).filter(Boolean)));
+    if (scoped.length === 1) return scoped[0];
+    if (scoped.length > 1) return uid;
+  }
+  return uid;
+}
+
+module.exports = { classifyCheckinResult, tokenIssuerOrigin, checkinEndpointsForToken, resolveCheckinIdentity, ISSUER_HOST_MAP, INACTIVE_MESSAGE, ALREADY_MESSAGE };

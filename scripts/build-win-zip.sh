@@ -52,18 +52,32 @@ fi
 node "$DIR/scripts/check-release-config.js" "${VERSION_CHECK_ARGS[@]}"
 PROFILE="${WORKDADDY_BUILD_PROFILE:-}"
 if [ -z "$PROFILE" ]; then
-  for profile in workbuddy-cn workbuddy-ai codebuddy-cn codebuddy-intl; do
+  # 全量构建：先把 release/ 下的旧产物永久清空（保留 .cache 构建缓存）。
+  # 否则新旧 ZIP / 解压出来的旧便携版混在一起，会出现「测的是旧包」和
+  # 「安装目录被占用」两类假故障。单产品构建由 build-win-release.ps1 统一清场。
+  if ! node "$DIR/scripts/clean-release.js"; then
+    echo "错误：release/ 清场失败，已中止构建（见上方占用提示）" >&2
+    exit 2
+  fi
+  PROFILE_IDS="$(node -p "Object.keys(require('./scripts/profiles.js').BUILD_PRODUCTS).join(' ')")"
+  for profile in $PROFILE_IDS; do
     WORKDADDY_BUILD_PROFILE="$profile" bash "$0"
   done
   exit 0
 fi
-case "$PROFILE" in
-  workbuddy-ai) PACKAGE_NAME="WorkDaddy AI"; OUT="release/windows/WorkDaddy-AI-${VERSION}-win64.zip" ;;
-  codebuddy-cn) PACKAGE_NAME="CodeDaddy CN"; OUT="release/windows/CodeDaddy-CN-${VERSION}-win64.zip" ;;
-  codebuddy-intl) PACKAGE_NAME="CodeDaddy"; OUT="release/windows/CodeDaddy-${VERSION}-win64.zip" ;;
-  workbuddy-cn) PACKAGE_NAME="WorkDaddy"; OUT="release/windows/WorkDaddy-${VERSION}-win64.zip" ;;
-  *) echo "未知 profile: $PROFILE" >&2; exit 2 ;;
-esac
+if [ "${WORKDADDY_CLEAN_RELEASE:-0}" = "1" ]; then
+  if ! node "$DIR/scripts/clean-release.js"; then
+    echo "错误：release/ 清场失败，已中止构建（见上方占用提示）" >&2
+    exit 2
+  fi
+  # 清场会连 release/windows 一起删掉，而脚本开头的 mkdir 早于这里；
+  # 不重建的话后面写 ZIP 会因父目录不存在失败。
+  mkdir -p "$DIR/release/windows"
+fi
+PRODUCT_FIELDS="$(node -e 'const { getBuildProduct } = require("./scripts/profiles.js"); const p = getBuildProduct(process.argv[1]); console.log([p.packageName, p.productName, p.fileBase || String(p.productName || "").replace(/\s+/g, "")].join("\t"));' "$PROFILE")"
+IFS=$'\t' read -r PACKAGE_NAME PACKAGE_APP_NAME FILE_BASE <<< "$PRODUCT_FIELDS"
+OUT="release/windows/${PACKAGE_NAME}-${VERSION}-win64.zip"
+node -e "require('./scripts/profiles.js').validateBuildInputs(process.cwd(), 'windows')"
 
 echo "==> profile: ${PROFILE}"
 echo "==> 版本: ${VERSION}"
@@ -102,8 +116,15 @@ if ! command -v "$GO_BIN" >/dev/null 2>&1 && [ ! -x "$GO_BIN" ]; then
 fi
 NATIVE_LAUNCHER="$NODE_CACHE/WorkDaddyLauncher.exe"
 echo "==> 编译原生 Windows 启动器"
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 "$GO_BIN" build -trimpath \
-  -ldflags '-s -w -H=windowsgui' -o "$NATIVE_LAUNCHER" ./scripts/windows-native/main.go
+# 必须用目录模式（GO111MODULE=off + 包目录）编译，不能传 main.go：
+# 传 .go 文件走的是「文件列表」模式，会静默忽略同目录的 rsrc.syso，
+# 打出来的 EXE 就没有图标（Explorer/任务栏显示成白纸）。
+if [ ! -s scripts/windows-native/rsrc.syso ]; then
+  echo "错误：缺少 scripts/windows-native/rsrc.syso（启动器图标资源），便携版 EXE 会没有图标" >&2
+  exit 2
+fi
+CGO_ENABLED=0 GO111MODULE=off GOOS=windows GOARCH=amd64 "$GO_BIN" build -trimpath \
+  -ldflags '-s -w -H=windowsgui' -o "$NATIVE_LAUNCHER" ./scripts/windows-native
 test -s "$NATIVE_LAUNCHER"
 NODE_ARCHIVE_PATH="${WORKDADDY_NODE_ARCHIVE:-$NODE_CACHE/$NODE_ARCHIVE}"
 if [ ! -f "$NODE_ARCHIVE_PATH" ]; then
@@ -125,14 +146,22 @@ fi
 echo "==> Node.js 运行时校验通过: ${NODE_ARCHIVE}"
 
 # 1) 内置 ws（面板 DevTools 代理需要）；已存在则跳过
+# 版本必须固定：ws 已被 vendored 在 scripts/node_modules/ws，构建时联网补装
+# 若不带版本号，不同构建机会拿到不同实现，CDP 代理行为随之漂移。
+WS_VERSION="8.21.3"
 if [ ! -d scripts/node_modules/ws ]; then
-  echo "==> 生成 node_modules/ws（DevTools 代理依赖）"
+  echo "==> 生成 node_modules/ws@${WS_VERSION}（DevTools 代理依赖）"
   TMPNODE="$(mktemp -d)"
-  (cd "$TMPNODE" && npm init -y >/dev/null 2>&1 && npm install ws --no-audit --no-fund >/dev/null 2>&1)
+  (cd "$TMPNODE" && npm init -y >/dev/null 2>&1 && npm install "ws@${WS_VERSION}" --no-audit --no-fund >/dev/null 2>&1)
   mkdir -p scripts/node_modules
   rm -rf scripts/node_modules/ws
   mv "$TMPNODE/node_modules/ws" scripts/node_modules/ws
   rm -rf "$TMPNODE"
+fi
+WS_ACTUAL="$(node -p "require('./scripts/node_modules/ws/package.json').version" 2>/dev/null || true)"
+if [ "$WS_ACTUAL" != "$WS_VERSION" ]; then
+  echo "错误：scripts/node_modules/ws 版本 ${WS_ACTUAL:-未知} 与固定版本 ${WS_VERSION} 不一致" >&2
+  exit 2
 fi
 
 # 2) 内置资产（官方壁纸 + nebula 主题）。Windows 安装包必须自带这些文件，
@@ -425,11 +454,101 @@ for name in ['Start-WorkDaddy.cmd', 'Stop-WorkDaddy.cmd', 'scripts/launcher.cmd'
                      ('WorkDaddy lifecycle', brand + ' lifecycle'), ('WorkDaddy Windows', brand + ' Windows'),
                      ('WorkDaddy 安装包', brand + ' 安装包'), ('WorkDaddy is ready', brand + ' is ready'),
                      ('WorkDaddy Node runtime', brand + ' Node runtime'), ('Close WorkBuddy', 'Close ' + client),
+                     # verify-win.cmd 的安装目录硬编码在 WorkDaddy，CodeDaddy 包自检会去查
+                     # 另一个产品的目录，装完提示「未安装」。
+                     ('%LOCALAPPDATA%\\Programs\\WorkDaddy', '%LOCALAPPDATA%\\Programs\\' + brand),
                      ('Desktop\\WorkDaddy.lnk', 'Desktop\\' + brand + '.lnk')]:
         text = text.replace(old, new)
     file.write_bytes((b'\xef\xbb\xbf' if raw.startswith(b'\xef\xbb\xbf') else b'') + text.encode('utf-8'))
 PYCODE
 fi
+# 3.3.3) 包内文件名产品化：四个产品不能都叫 WorkDaddy*，否则用户解压 CodeDaddy 包
+#        看到 WorkDaddyLauncher.exe / Start-WorkDaddy.cmd 根本分不清是哪个产品。
+#        源文件仍统一用 WorkDaddy 命名（开发/测试只有一套），只在打包时按 fileBase
+#        重命名根入口并替换安装/更新脚本里的引用；JS 侧（daemon/win-launcher）已经
+#        按 PROFILE.fileBase 动态计算，不需要替换。
+if [ "${FILE_BASE}" != "WorkDaddy" ]; then
+  echo "==> 包内文件名产品化: *WorkDaddy* -> *${FILE_BASE}*"
+  FILE_BASE="$FILE_BASE" PACKAGE_APP_NAME="$PACKAGE_APP_NAME" "$PYTHON_BIN" - "$(winpath "$STAGE")" <<'PY'
+import os
+import re
+import sys
+
+stage = sys.argv[1]
+base = os.environ['FILE_BASE']
+brand = os.environ.get('PACKAGE_APP_NAME') or base
+renames = {
+    'Start-WorkDaddy.cmd': 'Start-%s.cmd' % base,
+    'Stop-WorkDaddy.cmd': 'Stop-%s.cmd' % base,
+    'WorkDaddy.portable': '%s.portable' % base,
+    'WorkDaddyLauncher.exe': '%sLauncher.exe' % base,
+}
+for old, new in renames.items():
+    src = os.path.join(stage, old)
+    if os.path.exists(src):
+        os.replace(src, os.path.join(stage, new))
+
+ico_old = os.path.join(stage, 'scripts', 'WorkDaddy.ico')
+if os.path.exists(ico_old):
+    os.replace(ico_old, os.path.join(stage, 'scripts', base + '.ico'))
+
+pairs = [
+    ('WorkDaddyLauncher.exe', base + 'Launcher.exe'),
+    ('Start-WorkDaddy.cmd', 'Start-%s.cmd' % base),
+    ('Stop-WorkDaddy.cmd', 'Stop-%s.cmd' % base),
+    ('WorkDaddy.portable', '%s.portable' % base),
+    ('WorkDaddy.ico', base + '.ico'),
+]
+touched = 0
+for root, _dirs, files in os.walk(stage):
+    for name in files:
+        if not name.lower().endswith(('.cmd', '.ps1', '.iss', '.vbs')):
+            continue
+        path = os.path.join(root, name)
+        try:
+            raw = open(path, 'rb').read()
+        except OSError:
+            continue
+        try:
+            text = raw.decode('utf-8-sig')
+        except UnicodeDecodeError:
+            continue
+        updated = text
+        for old, new in pairs:
+            updated = updated.replace(old, new)
+        if updated != text:
+            prefix = b'\xef\xbb\xbf' if raw.startswith(b'\xef\xbb\xbf') else b''
+            open(path, 'wb').write(prefix + updated.encode('utf-8'))
+            touched += 1
+print('==> renamed entries + patched %d script files' % touched)
+
+# 面板文案品牌化：inject.js 的 i18n 表里长期把品牌写成 WorkDaddy，CodeDaddy 包里
+# 用户会在面板看到"WorkDaddy 主题""通过 WorkDaddy 启动"之类的错品牌文案。
+# WorkDaddyAutomationRepository 是对外协议关键词（仓库描述必须原样），必须保护。
+inject_path = os.path.join(stage, 'scripts', 'inject.js')
+if base != 'WorkDaddy' and os.path.exists(inject_path):
+    raw = open(inject_path, 'rb').read()
+    text = raw.decode('utf-8-sig')
+    repo_token = '\x00WBS_REPO_TOKEN\x00'
+    ai_token = '\x00WBS_AI_TOKEN\x00'
+    text = text.replace('WorkDaddyAutomationRepository', repo_token)
+    text = text.replace('WorkDaddy AI', ai_token)
+    text = re.sub(r'WorkDaddy', brand, text)
+    text = text.replace(ai_token, brand).replace(repo_token, 'WorkDaddyAutomationRepository')
+    prefix = b'\xef\xbb\xbf' if raw.startswith(b'\xef\xbb\xbf') else b''
+    open(inject_path, 'wb').write(prefix + text.encode('utf-8'))
+    print('==> 面板品牌化: WorkDaddy -> %s' % brand)
+PY
+fi
+# 3.3.4) 安装器与便携版共用此暂存树；打包前强制执行同一份资源/版本/更新脚本契约。
+STAGE_ROOT="$STAGE" BUILD_PROFILE="$PROFILE" BUILD_VERSION="$VERSION" node - <<'NODE'
+const { validateStagedBuild } = require('./scripts/profiles.js');
+validateStagedBuild(process.env.STAGE_ROOT, {
+  platform: 'windows',
+  profile: process.env.BUILD_PROFILE,
+  version: process.env.BUILD_VERSION,
+});
+NODE
 # 3.3.5) 非 ASCII 文件名守护：Windows 安装包路径必须保持 ASCII。
 #        macOS 自带 Info-ZIP 会使用 UTF-8 条目写入；安装/更新脚本本身仍全部使用 ASCII 路径。
 NON_ASCII_PATHS="$(find "$STAGE" -not -path '*/node_modules/*' 2>/dev/null | LC_ALL=C grep '[^ -~]' || true)"

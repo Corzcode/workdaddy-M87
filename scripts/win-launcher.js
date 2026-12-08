@@ -45,7 +45,9 @@ const {
   selectPreferredDiscoveredBinary,
 } = require('./windows-process-boundary.js');
 let WINDOWS_PRIVILEGE = 'standard';
-if (process.platform === 'win32') {
+// --discover 是只读诊断入口（不启动客户端），必须在权限/安装授权校验之前放行：
+// 便携包没有安装记录，先跑校验会让排障命令直接以「无法验证启动权限」退出。
+if (process.platform === 'win32' && !process.argv.includes('--discover')) {
   try {
     WINDOWS_PRIVILEGE = process.env.WBSWITCH_NATIVE_LAUNCHER === '1'
       ? detectNativeWindowsPrivilege(path.resolve(__dirname, '..'), process.env.WBSWITCH_PROFILE || 'workbuddy-cn')
@@ -72,6 +74,10 @@ const PROFILE_ID = process.env.WBSWITCH_PROFILE || 'workbuddy-cn';
 if (!process.env.WBSWITCH_PROFILE) process.env.WBSWITCH_PROFILE = PROFILE_ID;
 const PROFILE = getProfile(PROFILE_ID);
 const WBS_BRAND = PROFILE.appName || 'WorkDaddy'; // 品牌显示名跟随 profile（WorkDaddy AI / WorkDaddy）
+// 包内文件基名同样跟随产品：CodeDaddy 包必须是 CodeDaddyLauncher.exe / Start-CodeDaddy.cmd，
+// 四个产品共用 WorkDaddy* 命名会让用户解压后分不清包与快捷方式属于哪个产品。
+const FILE_BASE = PROFILE.fileBase || String(WBS_BRAND).replace(/\s+/g, '') || 'WorkDaddy';
+const LAUNCHER_FILE_NAME = FILE_BASE + 'Launcher.exe';
 const DATA_DIR =
   process.env.WBSWITCH_DATA_DIR ||
   profileDataDir(PROFILE);
@@ -420,7 +426,13 @@ function strictPowerShellLines(cmd) {
     encoding: 'utf8', timeout: 10000, windowsHide: true,
   });
   if (result.error) throw result.error;
-  if (result.status !== 0) throw new Error(`PowerShell 路径发现失败: ${String(result.stderr || '').trim()}`);
+  if (result.status !== 0) {
+    // 空 stderr 在真实机器上出现过（PowerShell 起不来/被安全软件拦），补上退出码与信号，
+    // 否则日志里只剩「PowerShell 路径发现失败:」一句，完全无法定位。
+    const stderr = String(result.stderr || '').trim();
+    const detail = stderr || ('exit=' + result.status + (result.signal ? ' signal=' + result.signal : ''));
+    throw new Error(`PowerShell 路径发现失败: ${detail}`);
+  }
   return String(result.stdout || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 }
 
@@ -435,6 +447,64 @@ function bestEffortPowerShellLines(cmd, label) {
 
 function powershellLiteral(value) {
   return "'" + String(value).replace(/'/g, "''") + "'";
+}
+
+// reg.exe 兜底：内存紧张或受限环境里 PowerShell 可能起不来（实测超时被杀，日志只剩
+// 一条空错误），但注册表里的安装路径仍然可读。reg.exe 启动只要几十毫秒，且不依赖
+// PowerShell 运行时，所以排在 PowerShell 之后作为第二来源。
+function regQueryLines(args) {
+  try {
+    const result = spawnSync('reg', args, { encoding: 'utf8', timeout: 8000, windowsHide: true });
+    if (result.error || result.status !== 0) return [];
+    return String(result.stdout || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  } catch (_) { return []; }
+}
+
+function regAppPathCandidates(names) {
+  const out = [];
+  for (const name of names) {
+    for (const root of [
+      'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\',
+      'HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\',
+    ]) {
+      for (const line of regQueryLines(['query', root + name, '/ve'])) {
+        const match = line.match(/REG_(?:EXPAND_)?SZ\s+(.+)$/i);
+        if (match) out.push(match[1].trim().replace(/^"(.*)"$/, '$1'));
+      }
+    }
+  }
+  return out;
+}
+
+// 盘符一级目录扫描：绿色版/自定义安装路径（例如 E:\CodeBuddy CN\CodeBuddy CN.exe）
+// 既不在 App Paths 也不在 %LOCALAPPDATA%\Programs，注册表也可能没写。只扫盘符根和
+// 它的一级子目录，代价是每盘几十次 readdir，比全盘扫描快几个数量级。
+function scanDriveRootsForClient(names) {
+  const wanted = new Set(names.map((name) => String(name).toLowerCase()));
+  const out = [];
+  // 覆盖所有盘符：绿色版可能装在 P:\ 或 Z:\，只扫到 K: 会让六路探测全部落空。
+  // A/B 是软驱，跳过避免无谓等待。
+  for (const letter of 'CDEFGHIJKLMNOPQRSTUVWXYZ') {
+    const root = letter + ':\\';
+    let entries;
+    try {
+      if (!fs.existsSync(root)) continue;
+      entries = fs.readdirSync(root, { withFileTypes: true });
+    } catch (_) { continue; }
+    for (const entry of entries) {
+      try {
+        if (!entry.isDirectory()) {
+          if (wanted.has(entry.name.toLowerCase())) out.push(path.join(root, entry.name));
+          continue;
+        }
+        const dir = path.join(root, entry.name);
+        for (const file of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (file.isFile() && wanted.has(file.name.toLowerCase())) out.push(path.join(dir, file.name));
+        }
+      } catch (_) {}
+    }
+  }
+  return out;
 }
 
 // 通过 CIM 查询当前 profile 主程序的路径、父 PID 和命令行；命令行正文绝不写入日志/Sentry。
@@ -1384,12 +1454,17 @@ function hasElevatedSessionConsent() {
 }
 
 function nativeHelperPath() {
-  return path.join(WORKDADDY_APP_DIR, 'WorkDaddyLauncher.exe');
+  const preferred = path.join(WORKDADDY_APP_DIR, LAUNCHER_FILE_NAME);
+  if (fs.existsSync(preferred)) return preferred;
+  // 开发目录/旧包只有 WorkDaddyLauncher.exe（四个产品共用一个开发入口），
+  // 找不到产品名启动器时回退，避免 `--list-workbuddy` 直接失效。
+  const legacy = path.join(WORKDADDY_APP_DIR, 'WorkDaddyLauncher.exe');
+  return fs.existsSync(legacy) ? legacy : preferred;
 }
 
 function runNativeHelper(args, options = {}) {
   const helper = nativeHelperPath();
-  if (!fs.existsSync(helper)) throw new Error('缺少原生启动器 WorkDaddyLauncher.exe');
+  if (!fs.existsSync(helper)) throw new Error('缺少原生启动器 ' + LAUNCHER_FILE_NAME);
   const result = spawnSync(helper, args, {
     encoding: 'utf8',
     windowsHide: true,
@@ -1498,14 +1573,22 @@ function findWorkBuddyNative() {
   if (process.env.WBSWITCH_WORKBUDDY_DIR) {
     for (const name of expectedNames) add(path.join(process.env.WBSWITCH_WORKBUDDY_DIR, name), 'explicit');
   }
-  const appPathNames = PROFILE.customTarget ? [] : (PROFILE.kind === 'codebuddy' ? ['CodeBuddy.exe'] : (PROFILE.id === 'workbuddy-ai' ? ['WorkBuddyAI.exe'] : ['WorkBuddy.exe']));
+  // App Paths 查询名必须覆盖产品全部可执行名：CodeBuddy CN 的实际文件名是
+  // "CodeBuddy CN.exe"，只查 "CodeBuddy.exe" 会漏掉 CN 版（本机实测）。
+  const appPathNames = PROFILE.customTarget ? [] : PROFILE_BINARY_NAME_LIST.slice();
   const appPathKeys = [];
   for (const name of appPathNames) {
     appPathKeys.push(`HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${name}`);
     appPathKeys.push(`HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${name}`);
   }
-  const appPathCommand = "$k=@(" + appPathKeys.map(powershellLiteral).join(',') + "); Get-ItemProperty $k -ErrorAction SilentlyContinue | ForEach-Object { if ($_.'(default)') { $_.'(default)' } elseif ($_.Path) { Join-Path $_.Path " + powershellLiteral(expectedName) + " } }";
+  // App Paths 的默认值不能写成 $_.'(default)'：spawnSync 传给 powershell -Command 后
+  // 这段会被重新解析，实测直接让整条命令失败（日志只剩一条空错误）。改用
+  // Get-Item + GetValue('') 读默认值，语法稳定。
+  const appPathCommand = "$k=@(" + appPathKeys.map(powershellLiteral).join(',') + "); foreach($p in $k){ $i=Get-Item -LiteralPath $p -ErrorAction SilentlyContinue; if($i){ $d=$i.GetValue(''); if($d){ $d } else { $q=$i.GetValue('Path'); if($q){ Join-Path $q " + powershellLiteral(expectedName) + " } } } }";
   for (const candidate of bestEffortPowerShellLines(appPathCommand, 'App Paths')) add(candidate, 'registered');
+  // PowerShell 起不来时（内存紧张会被 kill）用 reg.exe 再读一次同样的键，
+  // 避免「客户端明明装了却报告找不到」。
+  for (const candidate of regAppPathCandidates(appPathNames)) add(candidate, 'registered');
   const uninstallCommand = "$k=@('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'); Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match 'WorkBuddy|CodeBuddy' } | ForEach-Object { if($_.DisplayIcon){ ($_.DisplayIcon -replace ',.*$','').Trim() } elseif($_.InstallLocation){ Join-Path $_.InstallLocation " + powershellLiteral(expectedName) + " } }";
   for (const candidate of bestEffortPowerShellLines(uninstallCommand, '卸载注册表')) add(candidate, 'registered');
   if (PROFILE.kind === 'codebuddy') {
@@ -1522,6 +1605,9 @@ function findWorkBuddyNative() {
     add(path.join(programFiles, 'WorkBuddy', 'WorkBuddy.exe'), 'portable');
     add(path.join(programFilesX86, 'WorkBuddy', 'WorkBuddy.exe'), 'portable');
   }
+  // 绿色版/自定义安装目录兜底（例如 E:\CodeBuddy CN\CodeBuddy CN.exe）：这类路径既不在
+  // App Paths 也不在卸载表，更不在 %LOCALAPPDATA%\Programs。扫盘符一级目录，代价很小。
+  for (const candidate of scanDriveRootsForClient(PROFILE_BINARY_NAME_LIST)) add(candidate, 'portable');
   const driveRoots = bestEffortPowerShellLines('(Get-PSDrive -PSProvider FileSystem).Root', '磁盘根目录');
   for (const root of driveRoots) {
     add(path.join(root, 'Software', PROFILE.id === 'workbuddy-ai' ? 'workbuddy-ai' : 'workbuddy', expectedName), 'portable');
@@ -1846,7 +1932,7 @@ async function nativeStartupMain() {
     notifyFirstWorkBuddyDiscovery();
     wb = findWorkBuddyNative();
     if (!wb) {
-      const error = new Error('未找到安装时选择的 WorkBuddy 客户端；请重新运行 WorkDaddy 安装程序修改路径');
+      const error = new Error('未找到 ' + PROFILE.name + ' 客户端；请先安装 ' + PROFILE.name + '，或用环境变量 WBSWITCH_WORKBUDDY_BIN 指定 ' + (PROFILE_BINARY_NAME_LIST[0] || '客户端') + ' 的完整路径');
       error.sentryStage = 'windows-native-launcher-workbuddy-path';
       error.sentryExtra = {
         discovery: nativeWorkBuddyDiscoverySummary(),
@@ -1870,7 +1956,7 @@ async function nativeStartupMain() {
     notifyFirstWorkBuddyDiscovery();
     wb = findWorkBuddyNative();
     if (!wb) {
-      const error = new Error('未找到安装时选择的 WorkBuddy 客户端；请重新运行 WorkDaddy 安装程序修改路径');
+      const error = new Error('未找到 ' + PROFILE.name + ' 客户端；请先安装 ' + PROFILE.name + '，或用环境变量 WBSWITCH_WORKBUDDY_BIN 指定 ' + (PROFILE_BINARY_NAME_LIST[0] || '客户端') + ' 的完整路径');
       error.sentryStage = 'windows-native-launcher-workbuddy-path';
       error.sentryExtra = {
         discovery: nativeWorkBuddyDiscoverySummary(),
@@ -1908,7 +1994,27 @@ async function nativeStartupMain() {
 // ---------- legacy script entry ----------
 
 // ---------- main ----------
-if (require.main === module && process.env.WBSWITCH_NATIVE_LAUNCHER === '1') {
+// 诊断入口：只解析客户端路径并打印每个来源的发现摘要，不启动任何进程。
+// 排障用 `node scripts/win-launcher.js --discover`，能直接看出是哪个来源找到了客户端、
+// 哪些来源失败（PowerShell/注册表/盘符扫描），避免只能靠「启动失败 错误码 4」猜。
+if (require.main === module && process.argv.includes('--discover')) {
+  (async () => {
+    try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (_) {}
+    const found = findWorkBuddyNative();
+    console.log(JSON.stringify({
+      profile: PROFILE.id,
+      brand: WBS_BRAND,
+      fileBase: FILE_BASE,
+      launcherFile: LAUNCHER_FILE_NAME,
+      scriptsDir: SCRIPTS_DIR,
+      dataDir: DATA_DIR,
+      binaryNames: [...PROFILE_BINARY_NAME_LIST],
+      found: found || null,
+      discovery: nativeDiscoveryState,
+    }, null, 2));
+    process.exit(found ? 0 : 1);
+  })();
+} else if (require.main === module && process.env.WBSWITCH_NATIVE_LAUNCHER === '1') {
   nativeStartupMain().then((code) => process.exit(code)).catch((error) => {
     log('原生启动路径异常: ' + (error && error.stack || error));
     console.error(error && error.message || error);

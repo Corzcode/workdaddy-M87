@@ -32,6 +32,48 @@ if ! node scripts/check-release-config.js; then
   exit 1
 fi
 
+# 语法错误在 CI 上要等整个 verify 跑完才暴露；本地先拦一遍，代价只有几百毫秒。
+echo '[pre-push] JS 语法检查…'
+git_dir=$(git rev-parse --git-dir 2>/dev/null || echo "$root/.git")
+js_list="$git_dir/pre-push-js.txt"
+git ls-files '*.js' > "$js_list"
+syntax_failed=0
+while IFS= read -r file; do
+  [ -n "$file" ] || continue
+  if ! node --check "$file" >/dev/null 2>&1; then
+    echo "  语法错误: $file" >&2
+    node --check "$file" >&2 || true
+    syntax_failed=1
+  fi
+done < "$js_list"
+rm -f "$js_list"
+if [ "$syntax_failed" -ne 0 ]; then
+  echo '[pre-push] JS 语法检查失败，已阻止推送。' >&2
+  exit 1
+fi
+
+# 四产品产物/别名/运行时依赖的静态一致性，CI verify 也会跑，本地提前拦。
+echo '[pre-push] 构建矩阵检查…'
+if ! node scripts/check-build-matrix.js; then
+  echo '[pre-push] 构建矩阵检查失败（四产品产物或别名不一致），已阻止推送。' >&2
+  exit 1
+fi
+
+# 发布包里的 .ps1 会在用户机器上直接执行；node --check 不覆盖它们。
+if command -v powershell >/dev/null 2>&1; then
+  echo '[pre-push] PowerShell 语法检查…'
+  if ! powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-powershell.ps1; then
+    echo '[pre-push] PowerShell 语法检查失败，已阻止推送。' >&2
+    exit 1
+  fi
+fi
+
+echo '[pre-push] 测试清单检查…'
+if ! node scripts/check-test-inventory.js; then
+  echo '[pre-push] 测试清单检查失败（孤岛测试或临时脚本入库），已阻止推送。' >&2
+  exit 1
+fi
+
 set -- scripts/test/*.test.js
 if [ ! -f "$1" ]; then
   echo '[pre-push] 未找到 scripts/test/*.test.js，拒绝零测试推送。' >&2
@@ -46,7 +88,7 @@ fi
 
 echo "[pre-push] 运行 $# 个测试文件…"
 # shellcheck disable=SC2086
-if node --test $reporter "$@" >"$log" 2>&1; then
+if node --test --test-timeout=120000 $reporter "$@" >"$log" 2>&1; then
   tail -n 5 "$log"
   echo '[pre-push] 全部检查通过。'
 else

@@ -16,6 +16,27 @@ $repoRoot = Split-Path -Parent $scriptsRoot
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $repoRoot 'release\windows' }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 
+# 每次构建前永久清空 release/ 下的旧产物（保留 .cache 构建缓存）。
+# 旧 ZIP、旧 Setup.exe、解压出来的旧便携版混在产物目录里，会反复造成
+# 「测到的其实是旧包」和「安装/改名时目录正在使用中」两类假故障。
+function Clear-ReleaseArtifacts {
+  param([Parameter(Mandatory)][string]$Directory)
+  if (-not (Test-Path -LiteralPath $Directory -PathType Container)) { return }
+  $node = Get-Command node -ErrorAction SilentlyContinue
+  if (-not $node -or -not $node.Source) { throw '缺少 Node.js，无法执行构建前的 release 清场' }
+  & $node.Source (Join-Path $scriptsRoot 'clean-release.js') --root $Directory
+  if ($LASTEXITCODE -ne 0) {
+    throw "清理 $Directory 失败：请先完全退出从该目录启动的产品（含托盘图标与 node.exe 残留）后重试。"
+  }
+}
+
+$releaseRoot = Join-Path $repoRoot 'release'
+Clear-ReleaseArtifacts -Directory $releaseRoot
+if (-not $OutputDirectory.StartsWith($releaseRoot, [StringComparison]::OrdinalIgnoreCase)) {
+  Clear-ReleaseArtifacts -Directory $OutputDirectory
+}
+New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
+
 function Find-Executable {
   param(
     [string]$ExplicitPath,
@@ -88,6 +109,7 @@ function Invoke-WindowsZipBuild {
 function Invoke-WindowsInstallerBuild {
   param(
     [Parameter(Mandatory)][string]$Profile,
+    [Parameter(Mandatory)][string]$PackageName,
     [Parameter(Mandatory)][string]$ReleaseVersion,
     [Parameter(Mandatory)][string]$Compiler
   )
@@ -101,9 +123,8 @@ function Invoke-WindowsInstallerBuild {
   if ($LASTEXITCODE -ne 0) {
     throw "$Profile Setup.exe 生成失败（退出码 $LASTEXITCODE）。"
   }
-  $packageName = (@{'workbuddy-cn'='WorkDaddy'; 'workbuddy-ai'='WorkDaddy-AI'; 'codebuddy-cn'='CodeDaddy-CN'; 'codebuddy-intl'='CodeDaddy'})[$Profile]
-  $setup = Join-Path $OutputDirectory "$packageName-Setup-$ReleaseVersion.exe"
-  $portable = Join-Path $OutputDirectory "$packageName-Portable-$ReleaseVersion.zip"
+  $setup = Join-Path $OutputDirectory "$PackageName-Setup-$ReleaseVersion.exe"
+  $portable = Join-Path $OutputDirectory "$PackageName-Portable-$ReleaseVersion.zip"
   if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) {
     throw "未找到生成的安装包: $setup"
   }
@@ -131,6 +152,12 @@ try {
   if ($env:WORKDADDY_RELEASE_TAG) { $versionCheckArgs += @('--tag', $env:WORKDADDY_RELEASE_TAG) }
   & $nodeCommand.Source @versionCheckArgs
   if ($LASTEXITCODE -ne 0) { throw '发布版本一致性检查失败，已停止构建。' }
+
+  $buildProductJson = & $nodeCommand.Source -e 'console.log(JSON.stringify(require("./scripts/profiles.js").BUILD_PRODUCTS))'
+  if ($LASTEXITCODE -ne 0) { throw '无法读取集中式产品构建矩阵。' }
+  $buildProducts = ConvertFrom-Json ($buildProductJson -join "`n")
+  $profileIds = @($buildProducts.PSObject.Properties.Name)
+  if ($profileIds.Count -ne 4) { throw "构建矩阵必须恰好包含四种产品，实际为 $($profileIds.Count)。" }
 
   $gitBashCandidates = @(
     (Join-Path ${env:ProgramFiles} 'Git\bin\bash.exe'),
@@ -168,9 +195,25 @@ try {
 
   New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
   $packages = @()
-  foreach ($profile in @('workbuddy-cn', 'workbuddy-ai', 'codebuddy-cn', 'codebuddy-intl')) {
+  $expectedPackages = @()
+  $legacyPrefixes = @{ 'workdaddyai' = 'WorkDaddy-AI'; 'codedaddycn' = 'CodeDaddy-CN' }
+  foreach ($profile in $profileIds) {
+    $packageName = $buildProducts.PSObject.Properties[$profile].Value.packageName
+    $expectedPackages += "${packageName}-Setup-${Version}.exe"
+    $expectedPackages += "${packageName}-Portable-${Version}.zip"
+    if ($legacyPrefixes.ContainsKey($packageName)) {
+      $legacyPrefix = $legacyPrefixes[$packageName]
+      $expectedPackages += "${legacyPrefix}-Setup-${Version}.exe"
+      $expectedPackages += "${legacyPrefix}-Portable-${Version}.zip"
+    }
     Invoke-WindowsZipBuild -Bash $bash -Profile $profile -ReleaseVersion $Version -CachedPython $PythonPath -GoExecutable $GoPath
-    $packages += Invoke-WindowsInstallerBuild -Profile $profile -ReleaseVersion $Version -Compiler $iscc
+    $packages += Invoke-WindowsInstallerBuild -Bash $bash -Profile $profile -PackageName $packageName -ReleaseVersion $Version -Compiler $iscc
+  }
+  $actualPackages = @(Get-ChildItem -LiteralPath $OutputDirectory -File |
+    Where-Object { $_.Name -like "*-Setup-$Version.exe" -or $_.Name -like "*-Portable-$Version.zip" } |
+    ForEach-Object { $_.Name })
+  if ($actualPackages.Count -ne $expectedPackages.Count -or @(Compare-Object $expectedPackages $actualPackages).Count -ne 0) {
+    throw "发布产物必须与矩阵中的 Setup/Portable（含旧名别名）完全一致，实际: $($actualPackages -join ', ')"
   }
 
   Write-Host "`n============================================================"

@@ -7,6 +7,8 @@ param(
   [string]$Port = '47832',
   [string]$LogPath = '',
   [string]$AttemptId = 'unknown',
+  [string]$DeadlineAt = '',
+  [int]$AttemptTimeoutMs = 0,
   # 占位符：构建时按产品替换成对应 profile（build-win-zip.sh 只替换这一行）；
   # 源码直接运行时由下面的兜底逻辑当成 workbuddy-cn。
   [string]$Profile = '__WBS_DEFAULT_PROFILE__'
@@ -39,6 +41,144 @@ function Stop-ApplyTranscript {
   }
 }
 
+# 与 update-service.js 的 UPDATE_STAGE_TIMEOUT_MS / UPDATE_ATTEMPT_TIMEOUT_MS 对齐。
+# daemon 可传 -DeadlineAt 覆盖总截止时间；安装阶段不再独立写死 600 秒。
+$script:StageTimeoutMs = @{
+  precheck = 30000
+  stop = 60000
+  backup = 300000
+  install = 600000
+  extract = 180000
+  copy = 300000
+  restart = 60000
+  verify = 60000
+  rollback = 180000
+  done = 0
+}
+$script:AttemptTimeoutMs = 1800000
+$script:ReceiptPath = ''
+$script:Attempt = $null
+# 阶段日志前缀保持字面量：daemon 与测试都按 "STAGE <stage> attempt=" 解析，
+# 不能只输出格式化后的 "{0}"。新增阶段时必须同步补充此处。
+$script:StageLogPrefix = @{
+  precheck = 'STAGE precheck attempt='
+  stop = 'STAGE stop attempt='
+  backup = 'STAGE backup attempt='
+  install = 'STAGE install attempt='
+  extract = 'STAGE extract attempt='
+  copy = 'STAGE copy attempt='
+  restart = 'STAGE restart attempt='
+  verify = 'STAGE verify attempt='
+  rollback = 'STAGE rollback attempt='
+  done = 'STAGE done attempt='
+}
+
+function Write-ApplyAttempt {
+  param(
+    [string]$Status = 'installing',
+    [string]$Error = '',
+    [string]$ErrorCode = '',
+    [bool]$Retryable = $true,
+    [bool]$ManualRequired = $false,
+    [bool]$RollbackSucceeded = $false
+  )
+  if (-not $script:Attempt) { return }
+  $now = [DateTimeOffset]::UtcNow
+  $progress = $null
+  $progressKnown = $false
+  if ($Status -eq 'done') { $progress = 100; $progressKnown = $true }
+  if ($Status -eq 'done') { $Retryable = $false; $ManualRequired = $false }
+  $receipt = [ordered]@{
+    attemptId = $AttemptId
+    status = $Status
+    stage = $script:Attempt.stage
+    stageStartedAt = $script:Attempt.stageStartedAt
+    stageDeadlineAt = $script:Attempt.stageDeadlineAt
+    deadlineAt = $script:Attempt.deadlineAt
+    pid = $PID
+    error = if ($Error) { $Error } else { $null }
+    errorCode = if ($ErrorCode) { $ErrorCode } else { $null }
+    retryable = $Retryable
+    manualRequired = $ManualRequired
+    progressKnown = $progressKnown
+    progress = $progress
+    rollbackSucceeded = $RollbackSucceeded
+    finishedAt = if ($Status -eq 'done' -or $Status -eq 'error') { $now.ToString('o') } else { $null }
+  }
+  $script:Attempt = $receipt
+  $json = ConvertTo-Json -InputObject $receipt -Compress -Depth 4
+  Write-ApplyLog ('ATTEMPT ' + $json)
+  if ($script:ReceiptPath) {
+    try {
+      $receiptDir = Split-Path -Parent $script:ReceiptPath
+      if ($receiptDir -and -not (Test-Path -LiteralPath $receiptDir)) {
+        New-Item -ItemType Directory -Force -Path $receiptDir | Out-Null
+      }
+      $temporary = $script:ReceiptPath + '.tmp.' + $PID
+      [IO.File]::WriteAllText($temporary, $json + [Environment]::NewLine, (New-Object Text.UTF8Encoding($false)))
+      Move-Item -LiteralPath $temporary -Destination $script:ReceiptPath -Force -ErrorAction Stop
+    } catch {
+      Write-ApplyLog "回执文件写入失败: $($_.Exception.Message)"
+    }
+  }
+}
+
+function Set-ApplyStage {
+  param([Parameter(Mandatory = $true)][string]$Stage)
+  if (-not $script:Attempt) { return }
+  if (-not $script:StageTimeoutMs.ContainsKey($Stage)) { throw "未知更新阶段: $Stage" }
+  $now = [DateTimeOffset]::UtcNow
+  $attemptDeadline = [DateTimeOffset]::Parse($script:Attempt.deadlineAt)
+  $stageDeadline = if ($Stage -eq 'rollback') {
+    $now.AddMilliseconds([int]$script:StageTimeoutMs[$Stage])
+  } else {
+    $deadline = $now.AddMilliseconds([int]$script:StageTimeoutMs[$Stage])
+    if ($deadline -gt $attemptDeadline) { $attemptDeadline } else { $deadline }
+  }
+  $script:Attempt.stage = $Stage
+  $script:Attempt.stageStartedAt = $now.ToString('o')
+  $script:Attempt.stageDeadlineAt = $stageDeadline.ToString('o')
+  $stagePrefix = $script:StageLogPrefix[$Stage]
+  if (-not $stagePrefix) { $stagePrefix = 'STAGE ' + $Stage + ' attempt=' }
+  Write-ApplyLog ($stagePrefix + $AttemptId)
+  if ($Stage -eq 'done') { Write-ApplyLog "done attempt=$AttemptId" }
+  Write-ApplyAttempt -Status $(if ($Stage -eq 'done') { 'done' } else { 'installing' })
+  if ($Stage -notin @('done', 'rollback') -and $stageDeadline -le [DateTimeOffset]::UtcNow) {
+    throw "更新阶段 $Stage 已超过统一截止时间"
+  }
+}
+
+function Write-ApplyFailure {
+  param(
+    [Parameter(Mandatory = $true)][string]$Stage,
+    [Parameter(Mandatory = $true)][string]$Message,
+    [string]$ErrorCode = 'unknown',
+    [bool]$RollbackSucceeded = $false
+  )
+  if (-not $script:Attempt) { return }
+  $retryable = $false
+  $manualRequired = $true
+  if ($ErrorCode -in @('timeout', 'directory-busy', 'spawn-error', 'install-failed') -and $RollbackSucceeded) {
+    $retryable = $true
+    $manualRequired = $false
+  }
+  if (-not $RollbackSucceeded -and $ErrorCode -in @('timeout', 'directory-busy', 'spawn-error', 'install-failed')) {
+    $ErrorCode = 'rollback-failed'
+  }
+  $script:Attempt.stage = $Stage
+  Write-ApplyLog ("FAILED attempt={0} stage={1} error={2}" -f $AttemptId, $Stage, $Message)
+  Write-ApplyAttempt -Status 'error' -Error $Message -ErrorCode $ErrorCode -Retryable $retryable -ManualRequired $manualRequired -RollbackSucceeded $RollbackSucceeded
+}
+
+function Get-ApplyErrorCode {
+  param([Parameter(Mandatory = $true)][string]$Message)
+  if ($Message -match '(?i)超时|未就绪|deadline|timeout') { return 'timeout' }
+  if ($Message -match '(?i)占用|正在使用|locked|Move-Item|robocopy') { return 'directory-busy' }
+  if ($Message -match '(?i)权限|拒绝访问|access.*denied|permission') { return 'permission-denied' }
+  if ($Message -match '(?i)SHA|校验|版本.*不一致|缺少|损坏') { return 'integrity-error' }
+  return 'install-failed'
+}
+
 # 日志必须在任何校验之前就可用：daemon 只认 apply.log 里的 FAILED/done 回执，
 # 早退（权限不足、脚本缺失、路径不符）如果不写日志，面板只能干等到超时。
 $script:LogPath = $LogPath
@@ -51,6 +191,39 @@ if ([string]::IsNullOrWhiteSpace($script:LogPath)) {
   }
   $script:LogPath = Join-Path (Join-Path $probeRoot 'update') 'apply.log'
 }
+$receiptDirectory = Split-Path -Parent $script:LogPath
+if ([string]::IsNullOrWhiteSpace($receiptDirectory)) { $receiptDirectory = $env:TEMP }
+$script:ReceiptPath = Join-Path $receiptDirectory 'apply-attempt.json'
+if ($AttemptTimeoutMs -gt 0) { $script:AttemptTimeoutMs = $AttemptTimeoutMs }
+$attemptStartedAt = [DateTimeOffset]::UtcNow
+$attemptDeadline = $attemptStartedAt.AddMilliseconds($script:AttemptTimeoutMs)
+$parsedDeadline = [DateTimeOffset]::MinValue
+if (-not [string]::IsNullOrWhiteSpace($DeadlineAt) -and
+    [DateTimeOffset]::TryParse($DeadlineAt, [ref]$parsedDeadline)) {
+  $attemptDeadline = $parsedDeadline.ToUniversalTime()
+} elseif (-not [string]::IsNullOrWhiteSpace($DeadlineAt)) {
+  Write-ApplyLog "无效 DeadlineAt=$DeadlineAt，使用默认总截止时间"
+}
+$stageDeadline = $attemptStartedAt.AddMilliseconds([int]$script:StageTimeoutMs.precheck)
+if ($stageDeadline -gt $attemptDeadline) { $stageDeadline = $attemptDeadline }
+$script:Attempt = [ordered]@{
+  attemptId = $AttemptId
+  status = 'installing'
+  stage = 'precheck'
+  stageStartedAt = $attemptStartedAt.ToString('o')
+  stageDeadlineAt = $stageDeadline.ToString('o')
+  deadlineAt = $attemptDeadline.ToString('o')
+  pid = $PID
+  error = $null
+  errorCode = $null
+  retryable = $true
+  manualRequired = $false
+  progressKnown = $false
+  progress = $null
+  rollbackSucceeded = $false
+  finishedAt = $null
+}
+Write-ApplyAttempt
 # 把工作目录挪出安装目录：daemon 以 <AppDir>\scripts 为 cwd 拉起 wscript，
 # 继承下来的 CWD 会让安装目录「正在使用中」，便携版 Move-Item 直接抛错。
 try { Set-Location -LiteralPath $env:TEMP } catch {}
@@ -62,26 +235,26 @@ try {
   $isElevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
   $env:WBSWITCH_PRIVILEGE_MODE = if ($isElevated) { 'elevated' } else { 'standard' }
 } catch {
-  Write-ApplyLog "FAILED attempt=$AttemptId stage=identity error=无法确认当前 PowerShell 的 Windows 权限模式"
+  Write-ApplyFailure -Stage 'identity' -ErrorCode 'permission-denied' -Message '无法确认当前 PowerShell 的 Windows 权限模式'
   [Console]::Error.WriteLine('无法确认当前 PowerShell 的 Windows 权限模式；更新已停止。')
   exit 5
 }
 
 $ErrorActionPreference = 'Stop'
 try { . (Join-Path $PSScriptRoot 'windows-process-boundary.ps1') } catch {
-  Write-ApplyLog "FAILED attempt=$AttemptId stage=boundary error=无法加载 Windows 进程身份边界: $($_.Exception.Message)"
+  Write-ApplyFailure -Stage 'boundary' -ErrorCode 'permission-denied' -Message "无法加载 Windows 进程身份边界: $($_.Exception.Message)"
   [Console]::Error.WriteLine('无法加载 Windows 进程身份边界；更新已停止。')
   exit 5
 }
 if ([string]::IsNullOrWhiteSpace($Profile) -or $Profile -eq '__WBS_DEFAULT_PROFILE__') { $Profile = 'workbuddy-cn' }
 if ($Profile -notin @('workbuddy-cn', 'workbuddy-ai', 'codebuddy-cn', 'codebuddy-intl')) {
-  Write-ApplyLog "FAILED attempt=$AttemptId stage=profile error=Unknown client profile $Profile"
+  Write-ApplyFailure -Stage 'profile' -ErrorCode 'unknown' -Message "Unknown client profile $Profile"
   exit 1
 }
 $productName = (@{'workbuddy-cn'='WorkDaddy'; 'workbuddy-ai'='WorkDaddy AI'; 'codebuddy-cn'='CodeDaddy CN'; 'codebuddy-intl'='CodeDaddy'})[$Profile]
 if ([string]::IsNullOrWhiteSpace($AppDir)) { $AppDir = Join-Path $env:LOCALAPPDATA (Join-Path 'Programs' $productName) }
 if (-not (Test-SameWindowsPath -Left $PSScriptRoot -Right (Join-Path $AppDir 'scripts'))) {
-  Write-ApplyLog "FAILED attempt=$AttemptId stage=precheck error=更新脚本位置与目标安装目录不一致 script=$PSScriptRoot appDir=$AppDir"
+  Write-ApplyFailure -Stage 'precheck' -ErrorCode 'permission-denied' -Message "更新脚本位置与目标安装目录不一致 script=$PSScriptRoot appDir=$AppDir"
   exit 1
 }
 $dataRoot = if ($env:WBSWITCH_DATA_DIR) { $env:WBSWITCH_DATA_DIR } else { Join-Path $env:APPDATA 'WorkDaddy' }
@@ -112,27 +285,89 @@ function Stop-WorkBuddyForUpdate {
   if ($stopped -gt 0) { Write-ApplyLog "已停止 $processName 进程数=$stopped，释放安装目录文件锁" }
 }
 
+function Wait-ApplyDaemonReady {
+  param(
+    [Parameter(Mandatory = $true)][string]$ExpectedVersion,
+    [string]$ExpectedBuildId = '',
+    [Parameter(Mandatory = $true)][DateTimeOffset]$Deadline,
+    [string]$Label = '新版 daemon'
+  )
+  $profilePorts = @{
+    'workbuddy-cn' = @(47832, 17832, 27832, 37832)
+    'workbuddy-ai' = @(47833, 17833, 27833, 37833)
+    'codebuddy-cn' = @(47834, 17834, 27834, 37834)
+    'codebuddy-intl' = @(47835, 17835, 27835, 37835)
+  }
+  $candidatePorts = @([int]$Port) + @($profilePorts[$Profile])
+  $uiPortStatePath = Join-Path $DataDir 'ui-port.json'
+  if (Test-Path -LiteralPath $uiPortStatePath -PathType Leaf) {
+    try {
+      $uiPortState = Get-Content -LiteralPath $uiPortStatePath -Raw | ConvertFrom-Json
+      if ($uiPortState.profileId -eq $Profile -and [int]$uiPortState.port -ge 1024 -and [int]$uiPortState.port -le 65535) {
+        $candidatePorts = @([int]$uiPortState.port) + $candidatePorts
+      }
+    } catch {
+      Write-ApplyLog "ui-port.json 无法解析，使用默认候选端口: $($_.Exception.Message)"
+    }
+  }
+  $candidatePorts = @($candidatePorts | Sort-Object -Unique)
+  $lastProbeError = ''
+  while ([DateTimeOffset]::UtcNow -lt $Deadline) {
+    foreach ($probePort in $candidatePorts) {
+      try {
+        $status = Invoke-RestMethod -Uri ("http://127.0.0.1:{0}/api/status" -f $probePort) -Method Get -TimeoutSec 2
+        [void](Assert-DaemonStatusIdentity `
+          -Status $status `
+          -Port ([int]$probePort) `
+          -ExpectedProfile $Profile `
+          -ExpectedVersion $ExpectedVersion `
+          -ExpectedDaemonScript (Join-Path $AppDir 'scripts\daemon.js') `
+          -ExpectedBuildId $ExpectedBuildId)
+        if ($status.version) {
+          Write-ApplyLog "$Label 已就绪 version=$($status.version) port=$probePort"
+          return $status
+        }
+      } catch {
+        $lastProbeError = $_.Exception.Message
+      }
+    }
+    $remaining = [int][Math]::Floor(($Deadline - [DateTimeOffset]::UtcNow).TotalMilliseconds)
+    if ($remaining -le 0) { break }
+    Start-Sleep -Milliseconds ([int][Math]::Min(1000, $remaining))
+  }
+  throw "$Label 在统一截止时间前未就绪（最后错误：$lastProbeError）"
+}
+
 function Rollback-App {
   param([string]$OldDir, [string]$TargetDir)
   Write-ApplyLog "开始回滚旧版本"
-  Stop-WatchdogAndPort
-  Stop-WorkBuddyForUpdate
-  try { if (Test-Path -LiteralPath $TargetDir) { Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction SilentlyContinue } } catch {}
-  if (Test-Path -LiteralPath $OldDir) {
-    try { Move-Item -LiteralPath $OldDir -Destination $TargetDir -Force -ErrorAction Stop } catch {
-      Write-ApplyLog "回滚失败: $($_.Exception.Message)"
-    }
-  }
-  $oldLauncher = Join-Path $TargetDir 'scripts\launcher.cmd'
-  $oldLauncherVbs = Join-Path $TargetDir 'scripts\launcher-hidden.vbs'
   try {
+    Stop-WatchdogAndPort
+    Stop-WorkBuddyForUpdate
+    if (Test-Path -LiteralPath $TargetDir) { Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction Stop }
+    if (-not (Test-Path -LiteralPath $OldDir)) { throw '旧版本备份不存在，无法回滚' }
+    Move-Item -LiteralPath $OldDir -Destination $TargetDir -Force -ErrorAction Stop
+    $daemonText = Get-Content -LiteralPath (Join-Path $TargetDir 'scripts\daemon.js') -Raw
+    $versionMatch = [regex]::Match($daemonText, "const DAEMON_VERSION = '([^']+)'")
+    $buildMatch = [regex]::Match($daemonText, "const DAEMON_BUILD_ID = '([^']+)'")
+    if (-not $versionMatch.Success) { throw '旧版本 daemon.js 缺少 DAEMON_VERSION，无法验证回滚' }
+    $oldVersion = $versionMatch.Groups[1].Value
+    $oldBuildId = if ($buildMatch.Success) { $buildMatch.Groups[1].Value } else { '' }
+    $oldLauncher = Join-Path $TargetDir 'scripts\launcher.cmd'
+    $oldLauncherVbs = Join-Path $TargetDir 'scripts\launcher-hidden.vbs'
     if (Test-Path -LiteralPath $oldLauncherVbs) {
       Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('//nologo "' + $oldLauncherVbs + '"') -WorkingDirectory (Split-Path $oldLauncher) -ErrorAction Stop | Out-Null
     } elseif (Test-Path -LiteralPath $oldLauncher) {
       Start-Process -FilePath $oldLauncher -WorkingDirectory (Split-Path $oldLauncher) -ErrorAction Stop | Out-Null
+    } else {
+      throw '旧版本 launcher 不存在，无法启动回滚服务'
     }
+    $rollbackDeadline = [DateTimeOffset]::Parse($script:Attempt.stageDeadlineAt)
+    [void](Wait-ApplyDaemonReady -ExpectedVersion $oldVersion -ExpectedBuildId $oldBuildId -Deadline $rollbackDeadline -Label '旧版 daemon')
+    return $true
   } catch {
-    Write-ApplyLog "回滚后启动旧 launcher 失败: $($_.Exception.Message)"
+    Write-ApplyLog "回滚失败: $($_.Exception.Message)"
+    return $false
   }
 }
 
@@ -145,10 +380,22 @@ try {
   Write-ApplyLog "start attempt=$AttemptId src=$SrcPackage dst=$AppDir port=$Port pid=$PID"
   if (-not (Test-Path -LiteralPath $SrcPackage -PathType Leaf)) { throw "更新包不存在: $SrcPackage" }
   $isSetupPackage = ([IO.Path]::GetExtension($SrcPackage) -ieq '.exe')
+  $previousDaemonVersion = ''
+  $previousBuildId = ''
+  $previousDaemonPath = Join-Path $AppDir 'scripts\daemon.js'
+  if (Test-Path -LiteralPath $previousDaemonPath -PathType Leaf) {
+    try {
+      $previousDaemonText = Get-Content -LiteralPath $previousDaemonPath -Raw
+      $previousVersionMatch = [regex]::Match($previousDaemonText, "const DAEMON_VERSION = '([^']+)'")
+      $previousBuildMatch = [regex]::Match($previousDaemonText, "const DAEMON_BUILD_ID = '([^']+)'")
+      if ($previousVersionMatch.Success) { $previousDaemonVersion = $previousVersionMatch.Groups[1].Value }
+      if ($previousBuildMatch.Success) { $previousBuildId = $previousBuildMatch.Groups[1].Value }
+    } catch {}
+  }
+  Set-ApplyStage 'stop'
   Stop-WatchdogAndPort
   Stop-WorkBuddyForUpdate
   $lifecycleValidated = $true
-  Write-ApplyLog "STAGE stop attempt=$AttemptId"
 
   foreach ($launcherPath in @((Join-Path $AppDir 'scripts\launcher.cmd'), (Join-Path $oldDir 'scripts\launcher.cmd'))) {
     if (-not (Release-VerifiedLauncherLock -LauncherPath $launcherPath)) { throw "无法释放 launcher.cmd 文件锁: $launcherPath" }
@@ -163,28 +410,31 @@ try {
     # 安装器必须显式指定 /DIR：否则它会装回自己上次记住的目录，$AppDir 里仍是旧版，
     # 后面的版本校验必然失败（用户表现就是「更新永远装不上」）。
     if (Test-Path -LiteralPath $AppDir) {
+      Set-ApplyStage 'backup'
       if (Test-Path -LiteralPath $oldDir) { Remove-Item -LiteralPath $oldDir -Recurse -Force -ErrorAction SilentlyContinue }
       New-Item -ItemType Directory -Force -Path $oldDir | Out-Null
       & robocopy $AppDir $oldDir /E /NFL /NDL /NJH /NJS /NP | Out-Null
       if ($LASTEXITCODE -ge 8) { throw "备份安装目录失败 (robocopy code=$LASTEXITCODE)" }
       $backupMade = $true
       Write-ApplyLog "已备份旧安装目录到 $oldDir"
-      Write-ApplyLog "STAGE backup attempt=$AttemptId"
     }
-    Write-ApplyLog "STAGE install attempt=$AttemptId"
+    Set-ApplyStage 'install'
     $installerArgs = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="' + $AppDir + '"'
     $installer = Start-Process -FilePath $SrcPackage -ArgumentList $installerArgs -WorkingDirectory (Split-Path $SrcPackage) -PassThru -WindowStyle Hidden -ErrorAction Stop
-    # -Wait 没有上限：安装器被 UAC/安全软件卡住时会永久挂起，这里给 10 分钟硬上限。
-    if (-not $installer.WaitForExit(600000)) {
+    $installDeadline = [DateTimeOffset]::Parse($script:Attempt.stageDeadlineAt)
+    $installWaitMs = [int][Math]::Floor(($installDeadline - [DateTimeOffset]::UtcNow).TotalMilliseconds)
+    if ($installWaitMs -le 0) { throw 'Setup.exe 启动前安装阶段已超过统一截止时间' }
+    if (-not $installer.WaitForExit($installWaitMs)) {
       try { Stop-Process -Id $installer.Id -Force -ErrorAction SilentlyContinue } catch {}
-      throw 'Setup.exe 超过 600 秒未结束，已终止'
+      throw ('Setup.exe 超过统一阶段截止时间（' + [int]($script:StageTimeoutMs.install / 1000) + ' 秒）未结束，已终止')
     }
     Write-ApplyLog "Setup.exe 已退出 code=$($installer.ExitCode)"
     if ($installer.ExitCode -ne 0) { throw "Setup.exe 安装失败 (code=$($installer.ExitCode))" }
-    Write-ApplyLog "STAGE copy attempt=$AttemptId"
+    Set-ApplyStage 'copy'
     $sourceDaemonVersion = $packageVersion
     $sourceBuildId = ''
   } else {
+    Set-ApplyStage 'backup'
   # 上一次留下的 .old 可能才是唯一完整的一份（上次在 Move 之后崩溃），
   # 删之前必须先确认当前目录自身是好的。
   if (Test-Path -LiteralPath $oldDir) {
@@ -213,11 +463,9 @@ try {
     if (-not $moved) { throw "无法移动安装目录（可能仍被进程占用）: $AppDir" }
     $backupMade = $true
   }
-  Write-ApplyLog "STAGE backup attempt=$AttemptId"
-
   New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+  Set-ApplyStage 'extract'
   Expand-Archive -LiteralPath $SrcPackage -DestinationPath $tmpDir -Force
-  Write-ApplyLog "STAGE extract attempt=$AttemptId"
   $srcRoot = $tmpDir
   if (-not (Test-Path (Join-Path $tmpDir 'scripts\daemon.js'))) {
     $hit = Get-ChildItem -LiteralPath $tmpDir -Recurse -Filter 'daemon.js' -File | Select-Object -First 1
@@ -245,7 +493,7 @@ try {
   # 绝对不用 /MIR：镜像会删掉「包内没有」的文件——用户的 .git 仓库、.workbuddy
   # 记忆目录、docs、自己下载的安装包全都属于这一类，一次便携更新就会全没了。
   # /E 只覆盖包内文件，目录里的其它内容原样保留。
-  Write-ApplyLog "STAGE copy attempt=$AttemptId"
+  Set-ApplyStage 'copy'
   & robocopy $srcRoot $AppDir /E /NFL /NDL /NJH /NJS /NP | Out-Null
   $rc = $LASTEXITCODE
   Write-ApplyLog "robocopy code=$rc"
@@ -254,63 +502,16 @@ try {
 
   $launcher = Join-Path $AppDir 'scripts\launcher.cmd'
   $launcherVbs = Join-Path $AppDir 'scripts\launcher-hidden.vbs'
-  Write-ApplyLog "STAGE restart attempt=$AttemptId"
+  Set-ApplyStage 'restart'
   if (Test-Path -LiteralPath $launcherVbs) {
     $started = Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('//nologo "' + $launcherVbs + '"') -WorkingDirectory (Split-Path $launcher) -PassThru -ErrorAction Stop
   } else {
     $started = Start-Process -FilePath $launcher -WorkingDirectory (Split-Path $launcher) -PassThru -ErrorAction Stop
   }
   Write-ApplyLog "已启动新版 launcher pid=$($started.Id)，等待 daemon"
-  Write-ApplyLog "STAGE verify attempt=$AttemptId"
-  $ready = $false
-  $readyPort = [int]$Port
-  $lastProbeError = ''
-  # 与 scripts/ui-port.js 保持一致：端口不足时 daemon 切换到 1xxxx/2xxxx/3xxxx，
-  # 不是 Port+1。探测列表还包含当前端口与持久化端口，避免误判成功更新为失败。
-  $profilePorts = @{
-    'workbuddy-cn' = @(47832, 17832, 27832, 37832)
-    'workbuddy-ai' = @(47833, 17833, 27833, 37833)
-    'codebuddy-cn' = @(47834, 17834, 27834, 37834)
-    'codebuddy-intl' = @(47835, 17835, 27835, 37835)
-  }
-  $candidatePorts = @([int]$Port) + @($profilePorts[$Profile])
-  $uiPortStatePath = Join-Path $DataDir 'ui-port.json'
-  if (Test-Path -LiteralPath $uiPortStatePath -PathType Leaf) {
-    try {
-      $uiPortState = Get-Content -LiteralPath $uiPortStatePath -Raw | ConvertFrom-Json
-      if ($uiPortState.profileId -eq $Profile -and [int]$uiPortState.port -ge 1024 -and [int]$uiPortState.port -le 65535) {
-        $candidatePorts = @([int]$uiPortState.port) + $candidatePorts
-      }
-    } catch {
-      Write-ApplyLog "ui-port.json 无法解析，使用默认候选端口: $($_.Exception.Message)"
-    }
-  }
-  $candidatePorts = @($candidatePorts | Sort-Object -Unique)
-  for ($i = 0; $i -lt 60; $i++) {
-    foreach ($probePort in $candidatePorts) {
-      try {
-        $status = Invoke-RestMethod -Uri ("http://127.0.0.1:{0}/api/status" -f $probePort) -Method Get -TimeoutSec 2
-        [void](Assert-DaemonStatusIdentity `
-          -Status $status `
-          -Port ([int]$probePort) `
-          -ExpectedProfile $Profile `
-          -ExpectedVersion $sourceDaemonVersion `
-          -ExpectedDaemonScript (Join-Path $AppDir 'scripts\daemon.js') `
-          -ExpectedBuildId $sourceBuildId)
-        if ($status.version) {
-          $ready = $true
-          $readyPort = [int]$probePort
-          Write-ApplyLog "新版 daemon 已就绪 version=$($status.version) port=$readyPort"
-          break
-        }
-      } catch {
-        $lastProbeError = $_.Exception.Message
-      }
-    }
-    if ($ready) { break }
-    Start-Sleep -Seconds 1
-  }
-  if (-not $ready) { throw "新版 daemon 在 60 秒内未就绪（最后错误：$lastProbeError）" }
+  Set-ApplyStage 'verify'
+  $verifyDeadline = [DateTimeOffset]::Parse($script:Attempt.stageDeadlineAt)
+  $status = Wait-ApplyDaemonReady -ExpectedVersion $sourceDaemonVersion -ExpectedBuildId $sourceBuildId -Deadline $verifyDeadline
   $runningVersion = [string]$status.version
   Write-ApplyLog "running daemon version=$runningVersion expected=$sourceDaemonVersion"
   if ($runningVersion -ne $sourceDaemonVersion) {
@@ -332,25 +533,41 @@ try {
       Write-ApplyLog "备份改名失败（保留 $oldDir）: $($_.Exception.Message)"
     }
   }
-  Write-ApplyLog "done attempt=$AttemptId"
+  Set-ApplyStage 'done'
   Stop-ApplyTranscript
   exit 0
 } catch {
-  Write-ApplyLog "FAILED attempt=$AttemptId error=$($_.Exception.Message)"
+  $failureStage = if ($script:Attempt) { $script:Attempt.stage } else { 'precheck' }
+  $failureMessage = $_.Exception.Message
+  $errorCode = Get-ApplyErrorCode -Message $failureMessage
+  $recoverySucceeded = $false
   if ($backupMade) {
-    Rollback-App -OldDir $oldDir -TargetDir $AppDir
+    Set-ApplyStage 'rollback'
+    $recoverySucceeded = Rollback-App -OldDir $oldDir -TargetDir $AppDir
+  } elseif (-not $lifecycleValidated) {
+    # 失败发生在停止旧服务之前，旧服务仍在运行，无需重复启动。
+    $recoverySucceeded = $true
   } else {
-    # 没有备份也要尽力把客户端拉回来，不能停在「客户端被杀了、什么都没启动」。
+    Set-ApplyStage 'rollback'
     try {
       $fallbackLauncher = Join-Path $AppDir 'scripts\launcher.cmd'
       $fallbackVbs = Join-Path $AppDir 'scripts\launcher-hidden.vbs'
       if (Test-Path -LiteralPath $fallbackVbs) {
-        Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('//nologo "' + $fallbackVbs + '"') -ErrorAction SilentlyContinue | Out-Null
+        Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('//nologo "' + $fallbackVbs + '"') -WorkingDirectory (Split-Path $fallbackLauncher) -ErrorAction Stop | Out-Null
       } elseif (Test-Path -LiteralPath $fallbackLauncher) {
-        Start-Process -FilePath $fallbackLauncher -WorkingDirectory (Split-Path $fallbackLauncher) -ErrorAction SilentlyContinue | Out-Null
+        Start-Process -FilePath $fallbackLauncher -WorkingDirectory (Split-Path $fallbackLauncher) -ErrorAction Stop | Out-Null
+      } else {
+        throw '当前安装目录没有可恢复的 launcher'
       }
-    } catch {}
+      if ([string]::IsNullOrWhiteSpace($previousDaemonVersion)) { throw '无法确认旧版 daemon 版本，回滚未验证' }
+      $rollbackDeadline = [DateTimeOffset]::Parse($script:Attempt.stageDeadlineAt)
+      [void](Wait-ApplyDaemonReady -ExpectedVersion $previousDaemonVersion -ExpectedBuildId $previousBuildId -Deadline $rollbackDeadline -Label '旧版 daemon')
+      $recoverySucceeded = $true
+    } catch {
+      Write-ApplyLog "回滚后启动或验证失败: $($_.Exception.Message)"
+    }
   }
+  Write-ApplyFailure -Stage $failureStage -Message $failureMessage -ErrorCode $errorCode -RollbackSucceeded $recoverySucceeded
   Stop-ApplyTranscript
   exit 1
 } finally {

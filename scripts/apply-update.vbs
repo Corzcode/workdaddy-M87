@@ -16,10 +16,91 @@ Option Explicit
 '   因此这里固定写死 powershell.exe 裸名（System32 恒在 PATH），后续所有参数一律加双引号。
 '
 ' 用法（由 daemon.js applyUpdate() 调用）：
-'   wscript.exe //nologo apply-update.vbs <apply-update.ps1> <srcPackage> <appDir> <port> <applyLog> <attemptId>
+'   wscript.exe //nologo apply-update.vbs <apply-update.ps1> -SrcPackage <package> -AppDir <dir> -Port <port> -LogPath <log> -AttemptId <id> [-DeadlineAt <iso>]
 
 Dim shell, i, cmd
 Set shell = CreateObject("WScript.Shell")
+
+Function FindArgument(name)
+  Dim index, found
+  found = ""
+  For index = 0 To WScript.Arguments.Count - 2
+    If LCase(WScript.Arguments(index)) = LCase(name) Then
+      found = WScript.Arguments(index + 1)
+      Exit For
+    End If
+  Next
+  FindArgument = found
+End Function
+
+Function JsonEscape(value)
+  Dim text
+  text = CStr(value)
+  text = Replace(text, "\", "\\")
+  text = Replace(text, Chr(34), "\""")
+  text = Replace(text, Chr(10), "\n")
+  text = Replace(text, Chr(13), "\r")
+  JsonEscape = text
+End Function
+
+Function IsoLocal(value)
+  IsoLocal = Year(value) & "-" & Right("0" & Month(value), 2) & "-" & Right("0" & Day(value), 2) & _
+    "T" & Right("0" & Hour(value), 2) & ":" & Right("0" & Minute(value), 2) & ":" & Right("0" & Second(value), 2)
+End Function
+
+Sub AppendUtf8(path, text)
+  Dim fso, stream, exists
+  Set fso = CreateObject("Scripting.FileSystemObject")
+  exists = fso.FileExists(path)
+  Set stream = CreateObject("ADODB.Stream")
+  stream.Type = 2
+  stream.Charset = "utf-8"
+  If exists Then
+    stream.Open
+    stream.LoadFromFile path
+    stream.Position = stream.Size
+  Else
+    stream.Open
+  End If
+  stream.WriteText text, 1
+  stream.SaveToFile path, 2
+  stream.Close
+End Sub
+
+Sub WriteUtf8(path, text)
+  Dim stream
+  Set stream = CreateObject("ADODB.Stream")
+  stream.Type = 2
+  stream.Charset = "utf-8"
+  stream.Open
+  stream.WriteText text, 1
+  stream.SaveToFile path, 2
+  stream.Close
+End Sub
+
+Sub WriteSpawnFailureReceipt(errNumber, description)
+  Dim fso, logPath, receiptPath, attemptId, deadlineAt, startedAt, json, line
+  Set fso = CreateObject("Scripting.FileSystemObject")
+  logPath = FindArgument("-LogPath")
+  If logPath = "" Then logPath = fso.BuildPath(shell.ExpandEnvironmentStrings("%TEMP%"), "workdaddy-apply-spawn-error.log")
+  attemptId = FindArgument("-AttemptId")
+  If attemptId = "" Then attemptId = "unknown"
+  deadlineAt = FindArgument("-DeadlineAt")
+  If deadlineAt = "" Then deadlineAt = IsoLocal(DateAdd("n", 30, Now))
+  startedAt = IsoLocal(Now)
+  json = "{""attemptId"":""" & JsonEscape(attemptId) & """,""status"":""error"",""stage"":""precheck""," & _
+    """stageStartedAt"":""" & startedAt & """,""stageDeadlineAt"":""" & deadlineAt & """," & _
+    """deadlineAt"":""" & deadlineAt & """,""pid"":0,""error"":""" & JsonEscape(description) & """," & _
+    """errorCode"":""spawn-error"",""retryable"":true,""manualRequired"":false," & _
+    """progressKnown"":false,""progress"":null,""rollbackSucceeded"":true,""finishedAt"":""" & startedAt & """}"
+  line = "[apply] " & startedAt & " FAILED attempt=" & attemptId & " stage=precheck error=" & description & vbCrLf & _
+    "[apply] " & startedAt & " ATTEMPT " & json & vbCrLf
+  On Error Resume Next
+  AppendUtf8 logPath, line
+  receiptPath = fso.BuildPath(fso.GetParentFolderName(logPath), "apply-attempt.json")
+  WriteUtf8 receiptPath, json & vbCrLf
+  On Error GoTo 0
+End Sub
 
 cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File "
 For i = 0 To WScript.Arguments.Count - 1
@@ -40,12 +121,8 @@ rc = shell.Run(cmd, 0, False)
 errNum = Err.Number
 errDesc = Err.Description
 On Error GoTo 0
-If errNum <> 0 Then
-  ' 启动失败必须留下痕迹：daemon 只认 apply.log 回执，沉默失败会让面板干等到超时。
-  Dim fso, logFile, logPath
-  Set fso = CreateObject("Scripting.FileSystemObject")
-  logPath = fso.BuildPath(shell.ExpandEnvironmentStrings("%TEMP%"), "workdaddy-apply-spawn-error.log")
-  Set logFile = fso.OpenTextFile(logPath, 8, True)
-  logFile.WriteLine Now & " spawn-error err=" & errNum & " " & errDesc & " cmd=" & cmd
-  logFile.Close
+If errNum <> 0 Or rc = 0 Then
+  If errNum = 0 Then errDesc = "ShellExecute 未返回有效的 PowerShell 进程 ID"
+  WriteSpawnFailureReceipt errNum, errDesc
+  WScript.Quit 1
 End If

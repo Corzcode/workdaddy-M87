@@ -71,29 +71,51 @@ test('客户端退出自停：从未见过客户端不启动计时，见过后�
   // 客户端从没出现过（探测不可信）：一直不自停
   state = exitIntent.nextClientAbsence(state, { clientAlive: false }, t0);
   assert.deepEqual(state, { sawClient: false, absentSince: 0 });
-  assert.equal(exitIntent.shouldStopForClientExit(state, t0 + 10 * 60 * 1000, 120000), false);
+  assert.equal(exitIntent.shouldStopForClientExit(state, t0 + 10 * 60 * 1000, 5000), false);
 
   // 见过客户端运行后关闭：开始计时
   state = exitIntent.nextClientAbsence(state, { clientAlive: true }, t0);
   assert.deepEqual(state, { sawClient: true, absentSince: 0 });
-  state = exitIntent.nextClientAbsence(state, { clientAlive: false }, t0 + 15000);
-  assert.equal(state.absentSince, t0 + 15000);
-  assert.equal(exitIntent.shouldStopForClientExit(state, t0 + 15000 + 119000, 120000), false);
-  assert.equal(exitIntent.shouldStopForClientExit(state, t0 + 15000 + 121000, 120000), true);
+  state = exitIntent.nextClientAbsence(state, { clientAlive: false }, t0 + 2000);
+  assert.equal(state.absentSince, t0 + 2000);
+  assert.equal(exitIntent.shouldStopForClientExit(state, t0 + 2000 + 4000, 5000), false);
+  assert.equal(exitIntent.shouldStopForClientExit(state, t0 + 2000 + 6000, 5000), true);
 
   // 宽限期内客户端又起来了：计时清零
-  state = exitIntent.nextClientAbsence(state, { clientAlive: true }, t0 + 60000);
+  state = exitIntent.nextClientAbsence(state, { clientAlive: true }, t0 + 4000);
   assert.deepEqual(state, { sawClient: true, absentSince: 0 });
 
   // 宽限期设为 0 表示关闭该功能
   assert.equal(exitIntent.shouldStopForClientExit({ sawClient: true, absentSince: 1 }, t0 + 999999, 0), false);
 });
 
-test('daemon 用 CDP 与「见过客户端」双重保护，不会在客户端运行时误停', () => {
+test('daemon 只在 CDP 断开且真实进程探测确认后才自动收尾', () => {
   const daemon = readSource('daemon.js');
-  assert.match(daemon, /cdp\.connected \|\| cdp\.endpointReachable/);
-  assert.match(daemon, /clientDebugState\.needsDebugRelaunch/);
-  assert.match(daemon, /nextClientAbsence\(state, \{ clientAlive: clientAlive \|\| daemonHasActiveWork\(\) \}/);
+  // CDP 仍连着时不做任何进程探测
+  assert.match(daemon, /if \(cdp\.connected \|\| cdp\.endpointReachable\)/);
+  // 默认 5 秒确认，而不是原来的 2 分钟
+  assert.match(daemon, /return 5000;\n\}\)\(\);/);
+  assert.ok(!/return 120000;/.test(daemon));
+  // 断线后必须走原始探测结果，不能读最长 60 秒的缓存值
+  assert.match(daemon, /function probeClientRunningNow\(\)/);
+  assert.match(daemon, /probeClientRunningNow\(\)\.then\(\(value\) =>/);
+  assert.match(daemon, /settle\(value !== false \|\| needsRelaunch, false\)/);
+  assert.match(daemon, /const held = alive \|\| daemonHasActiveWork\(\{ clientGone: true \}\) \|\| now < clientExitSuppressedUntil;/);
+  assert.match(daemon, /nextClientAbsence\(state, \{ clientAlive: held \}, now\)/);
+  // 客户端已关闭时，界面自动化/批量任务不再拖住退出；更新与账号切换仍必须做完。
+  assert.match(daemon, /if \(clientGone\) return false;/);
+  assert.match(daemon, /if \(accountSwitchInProgress\) return true;/);
+  // CDP 关闭事件立刻踢一次探测
+  assert.match(daemon, /if \(kickClientExitWatch\) kickClientExitWatch\(\)/);
+  // 主动重启客户端期间豁免自动收尾
+  assert.match(daemon, /clientExitSuppressedUntil = Date\.now\(\) \+ 120000/);
+  // 但豁免不能无条件保留：退出失败时客户端可能已经关了，
+  // 继续压 120 秒会让 daemon 在用户关掉客户端后再赖两分钟。
+  assert.match(
+    daemon,
+    /catch \(error\) \{\n\s*clientExitSuppressedUntil = Math\.min\(previousSuppressedUntil, Date\.now\(\)\);/,
+    '退出客户端失败必须撤销重启豁免'
+  );
   const profiles = readSource('profiles.js');
   // Electron 实体进程名必须被探测到，否则 client.running 永远是 false
   assert.match(profiles, /binaryNames: \['WorkBuddy\.exe', 'WorkBuddy-app\.exe'\]/);
@@ -120,19 +142,22 @@ test('daemon 在客户端退出、显式停止、热重载时写入对应意图'
   assert.match(daemon, /writeIntent\(DATA_DIR, 'reload'\)/);
   assert.match(daemon, /writeIntent\(DATA_DIR, 'stop', \{ signal: 'SIGTERM' \}\)/);
   assert.match(daemon, /writeIntentIfAbsent\(DATA_DIR, 'duplicate-lock'\)/);
-  // 客户端退出自动收尾必须避开正在跑的批量/更新/自动化任务
-  assert.match(daemon, /function daemonHasActiveWork\(\)/);
+  // 客户端退出自动收尾仍要避开更新、账号切换与复制写库
+  assert.match(daemon, /function daemonHasActiveWork\(options\)/);
   assert.match(daemon, /WORKDADDY_CLIENT_EXIT_STOP_MS/);
 });
 
-test('后台服务停止入口受 token 保护，且更新中拒绝停止', () => {
+test('停止后台服务不再出现在关于页，接口本身仍受 token 保护', () => {
   const daemon = readSource('daemon.js');
   const publicPaths = daemon.slice(daemon.indexOf('const PUBLIC_API_PATHS'), daemon.indexOf('function isAllowedApiOrigin'));
   assert.ok(!publicPaths.includes('/api/shutdown'), 'shutdown 不能放进公开路径');
   assert.match(daemon, /更新正在进行中，请等待完成后再停止后台服务/);
   const inject = readSource('inject.js');
-  assert.match(inject, /wbs-service-stop-btn/);
-  assert.match(inject, /api\('\/api\/shutdown', \{ method: 'POST' \}\)/);
+  // 后台服务改为客户端退出即自动收尾，关于页不再提供手动停止入口。
+  assert.ok(!inject.includes('wbs-service-stop-btn'));
+  assert.ok(!inject.includes('wbs-service-card'));
+  assert.ok(!inject.includes("api('/api/shutdown'"));
+  assert.ok(!inject.includes('客户端完全退出 2 分钟后自动停止'));
 });
 
 test('下载与安装都有进度：总大小未知时用不确定动画，安装阶段用 STAGE 百分比', () => {

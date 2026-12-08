@@ -892,7 +892,15 @@ func terminateExactNode(pid int, expectedNode string) (bool, int, error) {
 }
 
 func stopInstalledLauncher(profile, appDir string, elevated bool) int {
-	expectedLauncher := filepath.Join(appDir, "WorkDaddyLauncher.exe")
+	// 启动器文件名跟随产品（WorkDaddyLauncher.exe / CodeDaddyCNLauncher.exe …），
+	// 用自身可执行文件推断，避免写死旧名后 CodeDaddy 的 --stop-lifecycle 永远
+	// 找不到正在运行的启动器。
+	expectedLauncher, selfErr := os.Executable()
+	if selfErr != nil {
+		fmt.Fprintln(os.Stderr, selfErr)
+		return exitFailure
+	}
+	launcherName := filepath.Base(expectedLauncher)
 	records, err := enumerateProcesses()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -900,18 +908,18 @@ func stopInstalledLauncher(profile, appDir string, elevated bool) int {
 	}
 	matches := make([]processRecord, 0, 1)
 	for _, record := range records {
-		// The --stop-lifecycle helper is itself WorkDaddyLauncher.exe from the
+		// The --stop-lifecycle helper is itself the launcher binary from the
 		// target directory. Exclude only this helper; every other match remains
 		// subject to the single-process fail-closed boundary below.
 		if record.PID == uint32(os.Getpid()) {
 			continue
 		}
-		if strings.EqualFold(record.Name, "WorkDaddyLauncher.exe") && samePath(record.Path, expectedLauncher) {
+		if strings.EqualFold(record.Name, launcherName) && samePath(record.Path, expectedLauncher) {
 			matches = append(matches, record)
 		}
 	}
 	if len(matches) > 1 {
-		fmt.Fprintln(os.Stderr, "发现多个当前安装目录的 WorkDaddyLauncher 进程，已拒绝批量结束")
+		fmt.Fprintf(os.Stderr, "发现多个当前安装目录的 %s 进程，已拒绝批量结束\n", launcherName)
 		return exitIdentityMismatch
 	}
 	if len(matches) == 0 {

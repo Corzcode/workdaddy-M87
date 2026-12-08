@@ -14,6 +14,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { getProfile, profileDataDir } = require('./profiles.js');
 const exitIntent = require('./daemon-exit.js');
+const { failUpdateAttempt, isUpdateAttemptActive } = require('./update-service.js');
 
 const PROFILE_ID = process.env.WBSWITCH_PROFILE || 'workbuddy-cn';
 const PROFILE = getProfile(PROFILE_ID);
@@ -21,7 +22,15 @@ const DATA_DIR = process.env.WBSWITCH_DATA_DIR || profileDataDir(PROFILE);
 const PID_FILE = path.join(DATA_DIR, 'watchdog.pid');
 const LOG_FILE = path.join(DATA_DIR, 'watchdog.log');
 const DAEMON_FILE = path.join(__dirname, 'daemon.js');
-const LOCK_PORT = ({'workbuddy-cn':47932,'workbuddy-ai':47933,'codebuddy-cn':47934,'codebuddy-intl':47935})[PROFILE.id];
+const UPDATE_ATTEMPT_FILE = path.join(DATA_DIR, 'update', 'apply-attempt.json');
+// 端口表只有 ui-port.js 一处来源：写死第二份会在新增 profile 时漏配，
+// listen 拿到随机端口后就不再是单实例锁，同 profile 可能同时跑两个 watchdog。
+const { profileLockPort } = require('./ui-port.js');
+const LOCK_PORT = Number(process.env.WBSWITCH_LOCK_PORT) || profileLockPort(PROFILE.id);
+if (!LOCK_PORT) {
+  console.error(`[watchdog] profile ${PROFILE.id} 没有分配锁端口，拒绝启动以避免多实例。`);
+  process.exit(2);
+}
 
 let child = null;
 let stopping = false;
@@ -51,6 +60,48 @@ function removePidFile() {
   } catch (_) {}
 }
 
+function updateAttemptProcessAlive(attempt) {
+  const pid = Number(attempt && attempt.pid);
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return !!error && error.code === 'EPERM';
+  }
+}
+
+function writeUpdateAttemptReceipt(attempt) {
+  try {
+    fs.mkdirSync(path.dirname(UPDATE_ATTEMPT_FILE), { recursive: true });
+    const temporary = UPDATE_ATTEMPT_FILE + '.tmp.' + process.pid;
+    fs.writeFileSync(temporary, JSON.stringify(attempt) + '\n', 'utf8');
+    fs.renameSync(temporary, UPDATE_ATTEMPT_FILE);
+  } catch (error) {
+    log('更新回执写入失败: ' + error.message);
+  }
+}
+
+// 更新脚本脱离 daemon 运行后，watchdog 不得抢先用旧文件拉起 daemon。
+// 若回执进程已消失或超过统一截止时间，则落成可诊断的手动处理终态。
+function reconcileUpdateAttempt() {
+  let attempt;
+  try {
+    attempt = JSON.parse(fs.readFileSync(UPDATE_ATTEMPT_FILE, 'utf8'));
+  } catch (_) {
+    return false;
+  }
+  if (!attempt || attempt.status !== 'installing') return false;
+  if (isUpdateAttemptActive(attempt, Date.now()) && updateAttemptProcessAlive(attempt)) return true;
+  const reason = isUpdateAttemptActive(attempt, Date.now())
+    ? '更新脚本进程已消失且没有终态回执'
+    : '更新脚本超过统一截止时间且没有终态回执';
+  const failed = failUpdateAttempt(attempt, reason, { errorCode: 'no-receipt' });
+  writeUpdateAttemptReceipt(failed);
+  log('更新尝试需手动处理 attempt=' + failed.attemptId + ' stage=' + failed.stage + ': ' + reason);
+  return false;
+}
+
 function startDaemon() {
   if (stopping) return;
   const args = ['--experimental-sqlite', DAEMON_FILE];
@@ -62,6 +113,13 @@ function startDaemon() {
     child = null;
     if (stopping) {
       log('daemon 已退出（watchdog 停止中）');
+      return;
+    }
+    if (reconcileUpdateAttempt()) {
+      log('更新尝试正在运行，watchdog 退出以避免旧版 daemon 抢跑');
+      removePidFile();
+      try { lockServer.close(); } catch (_) {}
+      process.exit(0);
       return;
     }
     // 正常退出（客户端已关闭 / 用户点「停止后台服务」/ 已有实例在跑）与崩溃
@@ -109,6 +167,13 @@ lockServer.once('error', (error) => {
 lockServer.listen({ host: '127.0.0.1', port: LOCK_PORT, exclusive: true }, () => {
   writePidFile();
   log('watchdog 已获取回环单实例锁 port=' + LOCK_PORT + ' pid=' + process.pid);
+  if (reconcileUpdateAttempt()) {
+    log('检测到活动更新尝试，watchdog 退出，等待更新脚本启动新版');
+    removePidFile();
+    try { lockServer.close(); } catch (_) {}
+    process.exit(0);
+    return;
+  }
   startDaemon();
 });
 

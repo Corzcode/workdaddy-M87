@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 'use strict';
 
-// 一次完整 Release 应包含：4 个产品 × Setup/Portable 共 8 个包，加 SHA256SUMS.txt。
-const EXPECTED_ASSETS = 9;
+// 一次完整 Release 应包含：4 个产品 × Setup/Portable 共 8 个包，
+// 加 AI/CN 的 4 个旧名兼容别名包，再加 SHA256SUMS.txt。
+const EXPECTED_ASSETS = 13;
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:\.\d+)?$/;
 
 // 发布判定：

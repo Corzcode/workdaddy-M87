@@ -28,18 +28,17 @@ DMG_BACKGROUND_SVG="$DIR/scripts/assets/macos-dmg-background.svg"
 SKIP_FINDER="${WORKDADDY_SKIP_FINDER:-}"
 PROFILE="${WORKDADDY_BUILD_PROFILE:-}"
 if [ -z "$PROFILE" ]; then
-  for profile in workbuddy-cn workbuddy-ai codebuddy-cn codebuddy-intl; do
+  PROFILE_IDS="$(node -p "Object.keys(require('./scripts/profiles.js').BUILD_PRODUCTS).join(' ')")"
+  for profile in $PROFILE_IDS; do
     WORKDADDY_BUILD_PROFILE="$profile" bash "$0" || exit $?
   done
   exit 0
 fi
-case "$PROFILE" in
-  workbuddy-ai) PACKAGE_APP_NAME="WorkDaddy AI"; OUT="release/macos/WorkDaddy-AI-${VERSION}.dmg" ;;
-  codebuddy-cn) PACKAGE_APP_NAME="CodeDaddy CN"; OUT="release/macos/CodeDaddy-CN-${VERSION}.dmg" ;;
-  codebuddy-intl) PACKAGE_APP_NAME="CodeDaddy"; OUT="release/macos/CodeDaddy-${VERSION}.dmg" ;;
-  workbuddy-cn) PACKAGE_APP_NAME="WorkDaddy"; OUT="release/macos/WorkDaddy-${VERSION}.dmg" ;;
-  *) echo "未知 profile: $PROFILE" >&2; exit 2 ;;
-esac
+PRODUCT_FIELDS="$(node -e 'const { getBuildProduct } = require("./scripts/profiles.js"); const p = getBuildProduct(process.argv[1]); console.log([p.packageName, p.productName, p.macBundleId, p.dmgLayout].join("\t"));' "$PROFILE")"
+IFS=$'\t' read -r PACKAGE_NAME PACKAGE_APP_NAME MAC_BUNDLE_ID DMG_LAYOUT <<< "$PRODUCT_FIELDS"
+OUT="release/macos/${PACKAGE_NAME}-${VERSION}.dmg"
+DSSTORE_FALLBACK="scripts/assets/dmg-layout/${DMG_LAYOUT}"
+node -e "require('./scripts/profiles.js').validateBuildInputs(process.cwd(), 'macos')"
 
 echo "==> profile: ${PROFILE}"
 echo "==> 版本: ${VERSION}"
@@ -65,9 +64,11 @@ chmod 644 "$APP/Contents/Resources/AppIcon.icns"
 echo "==> 应用图标已同步（背景 #e1e1e1）"
 
 # 2) 覆盖运行时代码和主题配置，保留 launcher/Info.plist/壁纸/node_modules/theme-audit.js。
-for f in daemon.js api-host.js auto-copy-audit.js shared-session-pool.js search-request.js session-search.js account-identity.js session-copy-error.js persona.js markdown-preview.js renderer-api-bridge.js codebuddy-native.js codebuddy-native-recovery.js codebuddy-session-store.js codebuddy-files.js toast-runtime.js toast-options.js primary-account.js account-credit-cache.js completion-report.js automation-runtime.js automation-model.js automation-packages.js automation-compatibility.js automation-transfer.js automation-discovery.js automation-likes.js automation-zip.js automation.js automation-account-sync.js official-automation-sync.js automation-picker.js token-refresh.js session-db.js session-fork.js session-sync.js session-hash-worker.js session-pin-sync.js session-dirty.js third-party-models.js secure-transfer.js session-transfer.js windows-process-boundary.js windows-installer-launch.js workbuddy-compat.js inject.js theme-patches.js theme-text-shadow.js wallpaper-rotation.js wallpaper-video.js theme-vars.js credit-segments.js credit-resource-queries.js credit-request-usage.js credit-history-sync.js credit-usage-store.js credit-rotation.js token-stats.js growth-active.js growth-daily.js atomic-file-write.js client-launch-settings.js client-temp.js workbuddy-launch-env.js ui-port.js checkin-result.js lib.js platform.js profiles.js workbuddy-target.js cdp-targets.js sentry-report.js usage-report.js install.sh relaunch-with-cdp.sh uninstall.sh apply-update.sh; do
-  [ -f "scripts/$f" ] && cp "scripts/$f" "$APP/Contents/Resources/scripts/$f"
-done
+RUNTIME_FILES="$(node -p "require('./scripts/profiles.js').BUILD_RUNTIME_FILES.join('\n')")"
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  cp "scripts/$f" "$APP/Contents/Resources/scripts/$f"
+done <<< "$RUNTIME_FILES"
 # Theme tokens are source code too; the reusable shell may contain older colors.
 mkdir -p "$APP/Contents/Resources/scripts/builtin/nebula"
 cp scripts/builtin/nebula/theme.json "$APP/Contents/Resources/scripts/builtin/nebula/theme.json"
@@ -365,13 +366,7 @@ file.write_text(text)
 PYBRAND
 /usr/libexec/PlistBuddy -c "Set :CFBundleName $PACKAGE_APP_NAME" "$PACKAGE_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $PACKAGE_APP_NAME" "$PACKAGE_APP/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $PACKAGE_APP_NAME" "$PACKAGE_APP/Contents/Info.plist"
-case "$PROFILE" in
-  workbuddy-cn) BUNDLE_ID=com.workdaddy.launcher ;;
-  workbuddy-ai) BUNDLE_ID=com.workdaddy.ai.launcher ;;
-  codebuddy-cn) BUNDLE_ID=com.codedaddy.cn.launcher ;;
-  codebuddy-intl) BUNDLE_ID=com.codedaddy.launcher ;;
-esac
-/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$PACKAGE_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $MAC_BUNDLE_ID" "$PACKAGE_APP/Contents/Info.plist"
 # LaunchServices must own the target app identity, rather than inheriting the shell launcher.
 python3 - "$PACKAGE_APP/Contents/MacOS/launcher" <<'PY'
 import sys
@@ -424,11 +419,13 @@ PY
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$PACKAGE_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "$PACKAGE_APP/Contents/Info.plist"
 # 无论源码壳当前版本如何，每次产物都必须让 daemon 版本与安装包版本一致。
-perl -0pi -e "s/(const DAEMON_VERSION = ')[^']+(';)/\${1}${VERSION}\${2}/" \
-  "$PACKAGE_APP/Contents/Resources/scripts/daemon.js"
-# 壳内可能残留旧的 release-x.y.z；只替换 Build ID 的版本段，保留日期/功能后缀。
-perl -0pi -e "s/(const DAEMON_BUILD_ID = 'release-)[0-9]+\\.[0-9]+\\.[0-9]+(?:\\.[0-9]+)?/\${1}${VERSION}/" \
-  "$PACKAGE_APP/Contents/Resources/scripts/daemon.js"
+node - "$PACKAGE_APP/Contents/Resources/scripts/daemon.js" "$VERSION" <<'NODE'
+const fs = require('node:fs');
+const { applyBuildVersion } = require('./scripts/profiles.js');
+const [file, version] = process.argv.slice(2);
+fs.writeFileSync(file, applyBuildVersion(fs.readFileSync(file, 'utf8'), version), 'utf8');
+NODE
+# Build ID 的日期/功能后缀由 applyBuildVersion 保留，只替换 release- 后的版本段。
 if ! grep -q "const DAEMON_VERSION = '${VERSION}';" "$PACKAGE_APP/Contents/Resources/scripts/daemon.js" \
   || ! grep -q "const DAEMON_BUILD_ID = 'release-${VERSION}-" "$PACKAGE_APP/Contents/Resources/scripts/daemon.js"; then
   echo "错误：产物 daemon.js 的版本或 Build ID 与 ${VERSION} 不一致" >&2
@@ -439,6 +436,14 @@ if [ -f "$PACKAGE_APP/Contents/Resources/scripts/package.json" ]; then
   perl -0pi -e "s/(\"version\"\s*:\s*\")([^\"]+)(\")/\${1}${VERSION}\${3}/" \
     "$PACKAGE_APP/Contents/Resources/scripts/package.json"
 fi
+STAGE_ROOT="$PACKAGE_APP" BUILD_PROFILE="$PROFILE" BUILD_VERSION="$VERSION" node - <<'NODE'
+const { validateStagedBuild } = require('./scripts/profiles.js');
+validateStagedBuild(process.env.STAGE_ROOT, {
+  platform: 'macos',
+  profile: process.env.BUILD_PROFILE,
+  version: process.env.BUILD_VERSION,
+});
+NODE
 ln -s /Applications "$STAGE/Applications"
 
 # Finder 不直接显示 SVG 背景；保留 SVG 作为矢量母版，打包时用系统 sips
@@ -567,12 +572,7 @@ else
   # 产物保留与 Finder 布局版本一致的观感。默认取仓库内的布局源（scripts/assets/dmg-layout）。
   DSSTORE_SOURCE="${WORKDADDY_DSSTORE_SOURCE:-}"
   if [ -z "$DSSTORE_SOURCE" ]; then
-    case "$PROFILE" in
-      workbuddy-ai) DSSTORE_FALLBACK="scripts/assets/dmg-layout/workdaddy-ai.DS_Store" ;;
-      codebuddy-cn) DSSTORE_FALLBACK="scripts/assets/dmg-layout/codedaddy-cn.DS_Store" ;;
-      codebuddy-intl) DSSTORE_FALLBACK="scripts/assets/dmg-layout/codedaddy.DS_Store" ;;
-      *) DSSTORE_FALLBACK="scripts/assets/dmg-layout/workdaddy.DS_Store" ;;
-    esac
+    DSSTORE_FALLBACK="$DSSTORE_FALLBACK"
     if [ -f "$DIR/$DSSTORE_FALLBACK" ]; then
       DSSTORE_SOURCE="$DIR/$DSSTORE_FALLBACK"
     fi

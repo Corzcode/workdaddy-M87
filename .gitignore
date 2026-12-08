@@ -15,14 +15,31 @@ backup-*/
 *.log
 *.tmp
 *.part.*
-./*
+./*90=ikm-ol90
 # 本地运行数据（正常位于 %APPDATA%\WorkDaddy）
 accounts/
 .api-token
 telemetry/
 update/
 .*
-# 单元测试纳入版本控制，发布流水线必须运行
+# 测试文件：只有会被流水线真正执行的 *.test.js 才入库（见 项目须知.md 第 5 节）。
+# CI 的 verify job 与 .githooks/pre-push 都只按 scripts/test/*.test.js 收集测试，
+# 所以这个目录之外、以及子目录里的测试文件一律不入库。
+scripts/test/*
+!scripts/test/*.test.js
+!scripts/test/fixtures/
+!scripts/test/fixtures/**
+
+# 一次性临时脚本（诊断/测量/复现），用完即删，不进仓库
+/scratch/
+/tmp/
+scripts/tmp-*
+scripts/diag-*
+scripts/measure-*
+scratch-*.js
+diag-*.js
+measure-*.js
+*.scratch.js
 
 # 便携包产物（由 build-win-zip.sh 生成，仓库内用 scripts/ 下的同名入口）
 /Start-WorkDaddy.cmd

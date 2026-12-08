@@ -28,6 +28,25 @@ function resolvePython() {
 const PYTHON = resolvePython();
 const SKIP_NO_PYTHON = '未找到可用的 Python，跳过构建 staging 测试（CI 会执行）';
 
+function resolveBash() {
+  const candidates = [];
+  if (process.env.WORKDADDY_BASH) candidates.push(process.env.WORKDADDY_BASH);
+  if (process.platform === 'win32') {
+    for (const base of [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA]) {
+      if (base) candidates.push(path.join(base, 'Git', 'bin', 'bash.exe'));
+    }
+  }
+  candidates.push('bash');
+  for (const candidate of candidates) {
+    const probe = spawnSync(candidate, ['--version'], { encoding: 'utf8' });
+    if (probe.status === 0) return candidate;
+  }
+  return null;
+}
+
+const BASH = resolveBash();
+const SKIP_NO_BASH = '未找到可用的 Bash（已优先探测 Git Bash），跳过 Bash 契约测试（CI 会执行）';
+
 function source(name) {
   return fs.readFileSync(path.join(ROOT, name), 'utf8');
 }
@@ -110,11 +129,12 @@ test('staging rejects a missing placeholder instead of shipping a CN default', t
   assert.match(result.stderr, /必须且只能包含一个/);
 });
 
-test('Node version resolves one immutable URL/SHA pair and rejects mismatches', () => {
+test('Node version resolves one immutable URL/SHA pair and rejects mismatches', t => {
+  if (!BASH) { t.skip(SKIP_NO_BASH); return; }
   const build = source('scripts/build-win-zip.sh');
   const match = build.match(/(resolve_node_runtime\(\) \{[\s\S]*?\n\})/);
   assert.ok(match, 'Node URL/SHA 必须来自版本映射');
-  const run = (version, extra = {}) => spawnSync('bash', ['-c', `${match[1]}\nresolve_node_runtime "$WORKDADDY_NODE_VERSION"`], {
+  const run = (version, extra = {}) => spawnSync(BASH, ['-c', `${match[1]}\nresolve_node_runtime "$WORKDADDY_NODE_VERSION"`], {
     env: { ...process.env, WORKDADDY_NODE_VERSION: version, ...extra },
     encoding: 'utf8',
   });
@@ -174,7 +194,7 @@ test('workflow and ignore rules enforce non-empty tests and tracked JS syntax ch
   assert.match(workflow, /git ls-files -- '\*\.js'/);
   assert.match(workflow, /node --check \$file/);
   assert.match(workflow, /\$files\.Count -eq 0\) \{ throw '未找到 scripts\/test\/\*\.test\.js，拒绝零测试发布'/);
-  assert.match(workflow, /node --test @files/);
+  assert.match(workflow, /node --test --test-timeout=\d+ @files/);
   assert.match(workflow, /check-release-config\.js/);
   assert.match(workflow, /--tag/);
   assert.match(workflow, /Get-FileHash[\s\S]*?Algorithm SHA256/);
@@ -185,24 +205,24 @@ test('workflow and ignore rules enforce non-empty tests and tracked JS syntax ch
 });
 
 test('release plan builds on a version bump and skips an already published version', () => {
-  assert.equal(EXPECTED_ASSETS, 9);
+  assert.equal(EXPECTED_ASSETS, 13);
   assert.deepEqual(planRelease({ version: '5.2.0.5', tagExists: false, assetCount: -1 }), {
     release: true,
     reason: 'version-changed',
   });
-  assert.deepEqual(planRelease({ version: '5.2.0.5', tagExists: true, assetCount: 8 }), {
+  assert.deepEqual(planRelease({ version: '5.2.0.5', tagExists: true, assetCount: 12 }), {
     release: true,
     reason: 'incomplete-assets',
   });
-  assert.deepEqual(planRelease({ version: '5.2.0.5', tagExists: true, assetCount: 9 }), {
+  assert.deepEqual(planRelease({ version: '5.2.0.5', tagExists: true, assetCount: 13 }), {
     release: false,
     reason: 'already-released',
   });
-  assert.deepEqual(planRelease({ version: '5.2.0.5', tagExists: true, assetCount: 9, force: true }), {
+  assert.deepEqual(planRelease({ version: '5.2.0.5', tagExists: true, assetCount: 13, force: true }), {
     release: true,
     reason: 'forced',
   });
-  assert.throws(() => planRelease({ version: '', tagExists: true, assetCount: 9 }), /版本号无效/);
+  assert.throws(() => planRelease({ version: '', tagExists: true, assetCount: 13 }), /版本号无效/);
 });
 
 test('release plan CLI emits a machine-readable decision', () => {
@@ -234,7 +254,7 @@ test('pre-push hook blocks pushes when version or tests fail', () => {
   const hook = source('.githooks/pre-push');
   assert.match(hook, /node scripts\/check-release-config\.js/);
   assert.match(hook, /--test-reporter=dot/);
-  assert.match(hook, /node --test \$reporter/);
+  assert.match(hook, /node --test --test-timeout=\d+ \$reporter/);
   assert.match(hook, /exit 1/);
   const ignore = source('.gitignore');
   assert.match(ignore, /^!\.githooks\/$/m);

@@ -5,7 +5,11 @@
 const http = require('node:http');
 const crypto = require('node:crypto');
 const BINDING = '__wbsLocalApiRequest';
-const MAX_BYTES = 64 * 1024 * 1024;
+// 与 daemon 的 MAX_READ_BODY_BYTES（256MB）保持一致：桥接层不能比服务端更早
+// 拒绝合法请求，否则同一份 JSON 导入在 WorkDaddy 能成功、在 CodeDaddy 却报
+// 「本地 API 请求无效」。超大导入仍推荐 upload-start 分片路径（单条 CDP 报文
+// 还受传输层上限约束）。
+const MAX_BYTES = 256 * 1024 * 1024;
 // 需要以流式（Blob 分片）上传的路由：这些路径的请求体可能有几十 MB，
 // 一次性塞进 JSON 载荷会撞上 CDP 报文体积上限，也会把渲染进程内存顶爆。
 const CHUNKED_UPLOAD_PATHS = ['/api/sessions/import', '/api/theme-video/upload'];
@@ -14,6 +18,9 @@ const isChunkedUploadPath = path => CHUNKED_UPLOAD_PATHS.some(p => path === p ||
 function createRendererApiBridge({ token, port, send }) {
   let active = 0;
   const uploads = new Map();
+  // 普通请求的在途句柄：页面取消（AbortSignal）时 daemon 侧必须一起中止，
+  // 否则切页/取消导入后服务端还在读大文件。
+  const inflight = new Map();
   function openRequest(path, method, contentType, size) {
     let req;
     const result = new Promise((resolve, reject) => {
@@ -54,6 +61,14 @@ function createRendererApiBridge({ token, port, send }) {
       expression: 'window.__wbsApiBridgeReply && window.__wbsApiBridgeReply(' + JSON.stringify({id:request.id,...value}) + ')',
       returnByValue: false,
     }).catch(() => {}); // navigation destroys pending calls with their old context
+    // 页面侧 AbortSignal 触发的取消：只中止对应请求，不产生回复
+    //（页面已经 reject，回包也没人接收）。
+    if (request.kind === 'cancel') {
+      const key = String(request.targetId || '');
+      const req = inflight.get(key);
+      if (req) { inflight.delete(key); req.destroy(new Error('请求已取消')); }
+      return;
+    }
     if (['upload-chunk','upload-end','upload-cancel'].includes(request.kind)) {
       const upload=uploads.get(request.uploadId);
       if(!upload || upload.context!==params.executionContextId || upload.writing) {await reply({error:'上传任务不存在或正在处理'});return;}
@@ -103,12 +118,13 @@ function createRendererApiBridge({ token, port, send }) {
     }
     if(request.kind) {await reply({error:'请求类型无效'});return;}
     active++;
+    const opened=openRequest(path,method,contentType,body.length);
+    inflight.set(request.id, opened.req);
     try {
-      const opened=openRequest(path,method,contentType,body.length);
       opened.req.end(body);
       await reply(await opened.result);
     } catch (_) { await reply({error:'本地 API 请求失败'}); }
-    finally { active--; }
+    finally { inflight.delete(request.id); active--; }
   };
 }
 
@@ -130,11 +146,23 @@ function installRendererBridge(binding) {
       json:function () { return blob.text().then(JSON.parse); }, blob:function () { return Promise.resolve(blob); },
       headers:{get:function (key) { return key.toLowerCase() === 'x-workdaddy-count' ? String(reply.count || 0) : null; }}});
   };
-  function transmit(request, token) {
+  function transmit(request, token, signal) {
     return new Promise(function (resolve,reject) {
       var id=prefix+':'+(++serial);
       var timer=setTimeout(function(){pending.delete(id);reject(new Error('本地 API 请求超时'));},125000);
       pending.set(id,{resolve:resolve,reject:reject,timer:timer});
+      if (signal) {
+        var abort=function () {
+          if (!pending.has(id)) return;
+          pending.delete(id); clearTimeout(timer);
+          // 通知 daemon 中止上游请求；页面侧立即失败，不等回复。
+          try {window[binding](JSON.stringify({id:prefix+':cancel:'+(++serial),kind:'cancel',targetId:id,token:token}));}
+          catch (_) {}
+          reject(new Error('请求已取消'));
+        };
+        if (signal.aborted) { abort(); return; }
+        try {signal.addEventListener('abort', abort, {once:true});} catch (_) {}
+      }
       try {window[binding](JSON.stringify(Object.assign({},request,{id:id,token:token})));}
       catch (_) {pending.delete(id);clearTimeout(timer);reject(new Error('本地 API 尚未连接'));}
     });
@@ -149,21 +177,22 @@ function installRendererBridge(binding) {
   window.__wbsApiFetch = async function (path, options, token) {
     options=options || {};
     var body=options.body;
+    var signal=options.signal;
     var contentType=options.headers && (options.headers['content-type'] || options.headers['Content-Type']);
     var request={path:path,method:options.method || 'GET',contentType:contentType};
     if(bodyNeedsChunking(path, body)) {
       var uploadId=prefix+':upload:'+(++serial);
-      await transmit(Object.assign({},request,{kind:'upload-start',uploadId:uploadId,totalBytes:body.size}),token);
+      await transmit(Object.assign({},request,{kind:'upload-start',uploadId:uploadId,totalBytes:body.size}),token,signal);
       try {
         for(var offset=0;offset<body.size;offset+=262144) {
           var bytes=new Uint8Array(await body.slice(offset,offset+262144).arrayBuffer()),parts=[];
           for(var i=0;i<bytes.length;i+=16384)parts.push(String.fromCharCode.apply(null,bytes.subarray(i,i+16384)));
-          await transmit({kind:'upload-chunk',uploadId:uploadId,offset:offset,body:btoa(parts.join(''))},token);
+          await transmit({kind:'upload-chunk',uploadId:uploadId,offset:offset,body:btoa(parts.join(''))},token,signal);
         }
-        return await transmit({kind:'upload-end',uploadId:uploadId},token);
+        return await transmit({kind:'upload-end',uploadId:uploadId},token,signal);
       } catch(error) {transmit({kind:'upload-cancel',uploadId:uploadId},token).catch(function(){});throw error;}
     }
-    return transmit(Object.assign({},request,{body:body}),token);
+    return transmit(Object.assign({},request,{body:body}),token,signal);
   };
 }
 

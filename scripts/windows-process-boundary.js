@@ -35,12 +35,55 @@ function detectWindowsPrivilege(run = spawnSync) {
 
 // Native children inherit the real Windows token. Ask the installed helper to
 // verify it (including saved consent for elevated sessions), never an env flag.
+// 原生启动器文件名跟随产品（WorkDaddyLauncher.exe / CodeDaddyCNLauncher.exe …）；
+// 写死旧名会让 CodeDaddy 包启动时直接报「无法验证 Windows 启动权限」。
+function nativeLauncherFileName(profile) {
+  // 延迟 require：本模块被 daemon / 安装器脚本共用，保持加载期无额外依赖。
+  let base = '';
+  try {
+    base = require('./profiles.js').productFileBaseFor(profile) || '';
+  } catch (_) { /* 老安装包可能没有 profiles.js，退回旧名 */ }
+  return base ? `${base}Launcher.exe` : 'WorkDaddyLauncher.exe';
+}
+
+function readStagedProfileId(appDir) {
+  try {
+    return fs.readFileSync(path.join(appDir, 'scripts', 'profile-id.txt'), 'utf8').trim();
+  } catch (_) {
+    return '';
+  }
+}
+
+function resolveNativeLauncher(appDir, profile) {
+  const preferred = nativeLauncherFileName(profile);
+  // 旧包没有按产品改名的启动器，允许回退到 WorkDaddyLauncher.exe。
+  const candidates = [preferred];
+  if (preferred !== 'WorkDaddyLauncher.exe') candidates.push('WorkDaddyLauncher.exe');
+  // 便携版常被解压到同一个目录，那里可能同时存在另一个产品的启动器。
+  // 用 scripts/profile-id.txt 确认目录归属：不属于当前 profile 就不许回退，
+  // 否则 CodeDaddy 会执行 WorkDaddy 的启动器，--launch-context 回来的是别人的身份。
+  const stagedProfile = readStagedProfileId(appDir);
+  for (const name of candidates) {
+    const candidate = path.join(appDir, name);
+    try {
+      if (!fs.statSync(candidate).isFile()) continue;
+    } catch (_) { continue; }
+    if (name !== preferred && stagedProfile && stagedProfile !== profile) continue;
+    return candidate;
+  }
+  // 都不存在时返回首选名，让 spawn 的错误信息指向正确的产品文件。
+  return path.join(appDir, preferred);
+}
+
 function detectNativeWindowsPrivilege(appDir, profile, run = spawnSync) {
-  const result = run(path.join(appDir, 'WorkDaddyLauncher.exe'), [
+  const result = run(resolveNativeLauncher(appDir, profile), [
     '--launch-context', '--profile', profile, '--app-dir', appDir,
   ], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
   if (!result || result.error || result.status !== 0) {
-    throw new Error('无法验证 Windows 启动权限或兼容安装授权，请重新运行安装程序');
+    throw new Error(
+      `无法验证 Windows 启动权限或兼容安装授权（${path.basename(resolveNativeLauncher(appDir, profile))}）；` +
+      '请重新解压完整的安装包后重试'
+    );
   }
   let context;
   try { context = JSON.parse(result.stdout); } catch (_) {
@@ -552,6 +595,8 @@ module.exports = {
   describeProcessEnumerationState,
   detectWindowsPrivilege,
   detectNativeWindowsPrivilege,
+  nativeLauncherFileName,
+  resolveNativeLauncher,
   assertStandardWindowsPrivilege,
   assertVerifiedNodeProcess,
   buildNativeProcessQuery,

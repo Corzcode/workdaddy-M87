@@ -165,6 +165,14 @@ async function updateVideoInRenderer(options) {
     ready: false,
     play: function () {
       if (document.hidden) return;
+      // 低负载模式：视频壁纸只保留静帧，不启动解码循环。开关只改 html 属性，
+      // 所以这里读属性即可；关闭低负载后 applyLiteModeToWallpaper 会再调 play()。
+      if (document.documentElement.getAttribute('data-wbs-lite') === '1') {
+        try { video.pause(); } catch (_) {}
+        if (host) host.style.display = 'none';
+        return;
+      }
+      if (host) host.style.display = '';
       try { var p = video.play(); if (p && p.catch) p.catch(function () {}); } catch (_) {}
       if (video.readyState >= 2) host.classList.add('wbs-video-ready');
     },

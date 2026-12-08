@@ -20,7 +20,8 @@ permissions:
 
 concurrency:
   group: windows-release-${{ github.ref }}
-  cancel-in-progress: false
+  # PR / 普通分支的新推送直接取消旧运行；master 与 tag 保留排队，避免发布被中断。
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/heads/master') && !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   verify:
@@ -68,13 +69,36 @@ jobs:
           node @versionArgs
           if ($LASTEXITCODE -ne 0) { throw 'tag/daemon/README/build ID 版本一致性检查失败' }
 
+      - name: Validate release build matrix
+        shell: pwsh
+        run: |
+          node scripts/check-build-matrix.js
+          if ($LASTEXITCODE -ne 0) { throw '构建矩阵校验失败（四产品 / 12 个资产 / 运行时清单）' }
+
+      - name: Validate test inventory
+        shell: pwsh
+        run: |
+          # 下面的单测步骤只按 scripts/test/*.test.js 收集文件；放在子目录或其它
+          # 位置的测试永远不会被执行，等于假覆盖。一起拦住被误提交的临时脚本。
+          node scripts/check-test-inventory.js
+          if ($LASTEXITCODE -ne 0) { throw '测试清单校验失败（孤岛测试或临时脚本入库）' }
+
+      - name: Check PowerShell syntax
+        shell: pwsh
+        run: |
+          # 发布包里的 .ps1 会直接在用户机器上执行，必须用 Windows PowerShell 5.1 解析；
+          # node --check 不覆盖这类文件。
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-powershell.ps1
+          if ($LASTEXITCODE -ne 0) { throw "PowerShell 语法检查失败（退出码 $LASTEXITCODE）" }
+
       - name: Run unit tests
         shell: pwsh
         run: |
           $files = @(Get-ChildItem -LiteralPath scripts/test -Filter '*.test.js' -File |
             ForEach-Object { $_.FullName })
           if ($files.Count -eq 0) { throw '未找到 scripts/test/*.test.js，拒绝零测试发布' }
-          node --test @files
+          # 单测挂起（CDP/网络/文件锁）时用超时结束，不让整个 job 卡到 30 分钟上限。
+          node --test --test-timeout=120000 @files
           if ($LASTEXITCODE -ne 0) { throw "测试失败（退出码 $LASTEXITCODE）" }
 
       - name: Run launcher (Go) unit tests
@@ -90,6 +114,90 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Go 测试失败（退出码 $LASTEXITCODE）" }
           } finally {
             Pop-Location
+          }
+
+  smoke-build:
+    name: Package smoke test
+    needs: verify
+    # 只在 PR 上跑一次单产品打包：能在合并前发现 staging / 运行时文件 / 别名
+    # 相关的构建回归，又不占用 master 发布队列。
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache: false
+
+      - name: Cache portable build toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            release/.cache
+            scripts/node_modules
+          key: win-portable-${{ runner.os }}-${{ hashFiles('scripts/build-win-zip.sh') }}
+
+      - name: Build portable ZIP (workbuddy-cn)
+        shell: bash
+        env:
+          WORKDADDY_BUILD_PROFILE: workbuddy-cn
+        run: bash scripts/build-win-zip.sh
+
+      - name: Verify portable ZIP contents
+        shell: pwsh
+        run: |
+          # build-win-zip.sh 直接产出 <包名>-<版本>-win64.zip；Setup/Portable 命名
+          # 由 build-win-installer.ps1 在打包阶段完成，这里不能按 Portable 匹配。
+          $zip = @(Get-ChildItem -LiteralPath 'release\windows' -File -Filter 'workdaddy-*-win64.zip' |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1)
+          if ($zip.Count -ne 1) { throw '未找到 workdaddy 便携包（workdaddy-*-win64.zip）' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip[0].FullName)
+          try {
+            $names = @($archive.Entries | ForEach-Object { $_.FullName })
+            $required = @(
+              'Start-WorkDaddy.cmd',
+              'Stop-WorkDaddy.cmd',
+              'WorkDaddy.portable',
+              'WorkDaddyLauncher.exe',
+              'scripts/daemon.js',
+              'scripts/inject.js',
+              'scripts/profiles.js',
+              'scripts/update-service.js',
+              'scripts/renderer-api-bridge.js',
+              'scripts/rotation-plan.js',
+              'scripts/profile-id.txt',
+              'scripts/runtime/node/node.exe',
+              'scripts/node_modules/ws/package.json',
+              'scripts/builtin/nebula/theme.json'
+            )
+            $missing = @($required | Where-Object { $names -notcontains $_ })
+            if ($missing.Count -gt 0) { throw "便携包缺少必需文件: $($missing -join ', ')" }
+            if ($names -contains 'scripts/profile-id.txt') {
+              $entry = $archive.GetEntry('scripts/profile-id.txt')
+              $reader = New-Object System.IO.StreamReader($entry.Open())
+              try { $profileId = $reader.ReadToEnd().Trim() } finally { $reader.Dispose() }
+              if ($profileId -ne 'workbuddy-cn') { throw "profile-id.txt 内容错误: $profileId" }
+            }
+            Write-Host "便携包校验通过: $($zip[0].Name)（$($names.Count) 个条目）"
+          } finally {
+            $archive.Dispose()
           }
 
   release:
@@ -128,6 +236,14 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: Cache portable build toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            release/.cache
+            scripts/node_modules
+          key: win-portable-${{ runner.os }}-${{ hashFiles('scripts/build-win-zip.sh') }}
 
       - name: Decide whether this push publishes a release
         id: plan
@@ -224,6 +340,94 @@ jobs:
             -IsccPath $iscc
           if ($LASTEXITCODE -ne 0) { throw "构建失败（退出码 $LASTEXITCODE）" }
 
+      - name: Verify built packages and legacy aliases
+        if: steps.plan.outputs.release == 'true'
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:GITHUB_WORKSPACE 'release\windows'
+          $version = '${{ steps.plan.outputs.version }}'
+          $matrixJson = (node scripts/check-build-matrix.js --version $version --json) | Out-String
+          if ($LASTEXITCODE -ne 0) { throw '构建矩阵校验失败' }
+          $matrix = $matrixJson | ConvertFrom-Json
+          $expected = @($matrix.assets)
+          if ($expected.Count -ne 12) { throw "期望 12 个发布资产，矩阵给出 $($expected.Count) 个" }
+
+          $allNames = @(Get-ChildItem -LiteralPath $dir -File | ForEach-Object { $_.Name })
+          $missing = @($expected | Where-Object { $allNames -notcontains $_ })
+          if ($missing.Count -gt 0) { throw "构建产物缺少: $($missing -join ', ')" }
+          $escaped = [regex]::Escape($version)
+          $extra = @($allNames | Where-Object { $_ -match "-(Setup|Portable)-$escaped\.(exe|zip)$" -and $expected -notcontains $_ })
+          if ($extra.Count -gt 0) { throw "构建产物出现未登记的文件: $($extra -join ', ')" }
+
+          # 旧名别名必须是主包的字节级副本：哈希不一致说明别名指向了别的内容。
+          foreach ($property in $matrix.aliases.PSObject.Properties) {
+            $primary = $property.Name
+            $alias = $property.Value
+            foreach ($kind in @('Setup', 'Portable')) {
+              $ext = 'exe'
+              if ($kind -eq 'Portable') { $ext = 'zip' }
+              $primaryPath = Join-Path $dir "$primary-$kind-$version.$ext"
+              $aliasPath = Join-Path $dir "$alias-$kind-$version.$ext"
+              if (-not (Test-Path -LiteralPath $primaryPath)) { throw "缺少主包 $primary-$kind-$version.$ext" }
+              if (-not (Test-Path -LiteralPath $aliasPath)) { throw "缺少旧名别名 $alias-$kind-$version.$ext" }
+              $primaryHash = (Get-FileHash -LiteralPath $primaryPath -Algorithm SHA256).Hash
+              $aliasHash = (Get-FileHash -LiteralPath $aliasPath -Algorithm SHA256).Hash
+              if ($primaryHash -ne $aliasHash) { throw "旧名别名与主包哈希不一致: $alias-$kind-$version.$ext" }
+            }
+          }
+
+          # 便携包必须自带运行时与全部脚本，缺一个都会让用户打开即报错。
+          # 根入口文件名跟随产品（Start-CodeDaddyCN.cmd 等），必需清单必须按包名前缀
+          # 推导；写死 Start-WorkDaddy.cmd 会让另外三个产品的发布校验必然失败。
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $profileMapJson = & node -e "const { BUILD_PRODUCTS } = require(process.argv[1]); console.log(JSON.stringify(Object.fromEntries(Object.entries(BUILD_PRODUCTS).map(([id, p]) => [p.fileBase, id]))))" (Join-Path $env:GITHUB_WORKSPACE 'scripts\profiles.js')
+          if ($LASTEXITCODE -ne 0) { throw '无法从 profiles.js 读取产品清单' }
+          $profileByBase = $profileMapJson | ConvertFrom-Json
+          $requiredScripts = @(
+            'scripts/daemon.js',
+            'scripts/inject.js',
+            'scripts/profiles.js',
+            'scripts/update-service.js',
+            'scripts/renderer-api-bridge.js',
+            'scripts/rotation-plan.js',
+            'scripts/runtime/node/node.exe',
+            'scripts/node_modules/ws/package.json',
+            'scripts/builtin/nebula/theme.json',
+            'scripts/profile-id.txt'
+          )
+          $zips = @(Get-ChildItem -LiteralPath $dir -File -Filter "*-Portable-$version.zip")
+          if ($zips.Count -ne 6) { throw "期望 6 个便携包（4 主包 + 2 旧名别名），实际 $($zips.Count) 个" }
+          foreach ($zip in $zips) {
+            # CodeDaddy-CN-Portable-<ver>.zip → CodeDaddyCN；WorkDaddy-AI → WorkDaddyAI
+            $prefix = $zip.Name -replace "-Portable-$([regex]::Escape($version))\.zip$", ''
+            $base = $prefix -replace '-CN$', 'CN' -replace '-AI$', 'AI'
+            # 主包用小写 packageName（workdaddy / codedaddycn），别名用标题式（CodeDaddy-CN），
+            # 统一用 -ieq 匹配，避免大小写差异把主包判成「无法推断产品」。
+            $profileEntry = @($profileByBase.PSObject.Properties | Where-Object { $_.Name -ieq $base })[0]
+            if (-not $profileEntry) { throw "无法从包名推断产品: $($zip.Name)（前缀 $prefix）" }
+            $expectedProfile = $profileEntry.Value
+            # 用 profiles.js 的规范大小写构造必需文件名，和包内实际文件逐字一致。
+            $base = $profileEntry.Name
+            $required = @("Start-$base.cmd", "Stop-$base.cmd", "$base.portable", "scripts/$base.ico") + $requiredScripts
+            $archive = [System.IO.Compression.ZipFile]::OpenRead($zip.FullName)
+            try {
+              $names = @($archive.Entries | ForEach-Object { $_.FullName })
+              $absent = @($required | Where-Object { $names -notcontains $_ })
+              if ($absent.Count -gt 0) { throw "$($zip.Name) 缺少: $($absent -join ', ')" }
+              # 名字对、内容却是别的产品，用户装完会连错客户端；用包内 profile-id 兜住。
+              $entry = $archive.GetEntry('scripts/profile-id.txt')
+              if (-not $entry) { throw "$($zip.Name) 缺少 scripts/profile-id.txt" }
+              $reader = New-Object System.IO.StreamReader($entry.Open())
+              try { $profileText = $reader.ReadToEnd().Trim() } finally { $reader.Close() }
+              if ($profileText -ne $expectedProfile) {
+                throw "$($zip.Name) 的 profile-id 是 '$profileText'，期望 '$expectedProfile'"
+              }
+            } finally {
+              $archive.Dispose()
+            }
+          }
+          Write-Host "产物校验通过：12 个安装包，别名哈希一致，$($zips.Count) 个便携包内容完整且 profile-id 与包名一致"
+
       - name: Generate SHA256SUMS.txt
         if: steps.plan.outputs.release == 'true'
         shell: pwsh
@@ -234,12 +438,18 @@ jobs:
             Get-ChildItem -LiteralPath $dir -File -Filter "*-Setup-$version.exe"
             Get-ChildItem -LiteralPath $dir -File -Filter "*-Portable-$version.zip"
           )
-          if ($packages.Count -ne 8) {
-            throw "期望生成 8 个 Setup/Portable 文件，实际 $($packages.Count) 个"
+          if ($packages.Count -ne 12) {
+            throw "期望生成 12 个 Setup/Portable 文件（含 AI/CN 旧名别名），实际 $($packages.Count) 个"
           }
           $lines = foreach ($file in ($packages | Sort-Object Name)) {
             $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($file.Name)"
+          }
+          if (@($lines).Count -ne 12) { throw 'SHA256SUMS.txt 必须覆盖 12 个安装包' }
+          foreach ($file in $packages) {
+            if (-not (@($lines) -match [regex]::Escape($file.Name))) {
+              throw "SHA256SUMS.txt 缺少 $($file.Name)"
+            }
           }
           $out = Join-Path $dir 'SHA256SUMS.txt'
           $lines | Set-Content -LiteralPath $out -Encoding ASCII
@@ -271,3 +481,34 @@ jobs:
             release/windows/*-Setup-*.exe
             release/windows/*-Portable-*.zip
             release/windows/SHA256SUMS.txt
+
+      - name: Verify published release assets
+        if: steps.plan.outputs.release == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ steps.plan.outputs.tag }}'
+          $version = '${{ steps.plan.outputs.version }}'
+          $matrixJson = (node scripts/check-build-matrix.js --version $version --json) | Out-String
+          if ($LASTEXITCODE -ne 0) { throw '构建矩阵校验失败' }
+          $expected = @(($matrixJson | ConvertFrom-Json).assets) + 'SHA256SUMS.txt'
+
+          $json = gh release view $tag --json assets
+          if ($LASTEXITCODE -ne 0) { throw "读取 Release $tag 失败" }
+          $assets = @(($json | Out-String | ConvertFrom-Json).assets)
+          if ($assets.Count -ne 13) { throw "Release $tag 应有 13 个资产（12 包 + SHA256SUMS），实际 $($assets.Count) 个" }
+          $names = @($assets | ForEach-Object { $_.name })
+          $missing = @($expected | Where-Object { $names -notcontains $_ })
+          if ($missing.Count -gt 0) { throw "Release $tag 缺少资产: $($missing -join ', ')" }
+          $extra = @($names | Where-Object { $expected -notcontains $_ })
+          if ($extra.Count -gt 0) { throw "Release $tag 出现未登记资产: $($extra -join ', ')" }
+          Write-Host "Release $tag 资产校验通过：$($names.Count) 个"
+
+          if ($env:GITHUB_STEP_SUMMARY) {
+            $lines = @('### Windows Release ' + $version, '', '| 资产 | 大小 |', '| --- | --- |')
+            foreach ($asset in ($assets | Sort-Object name)) {
+              $lines += "| $($asset.name) | $([math]::Round($asset.size / 1MB, 1)) MB |"
+            }
+            $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }

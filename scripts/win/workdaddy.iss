@@ -22,6 +22,17 @@
 #ifndef StartDescription
   #error StartDescription must be supplied by build-win-installer.ps1
 #endif
+; 原生启动器文件名跟随产品（WorkDaddyLauncher.exe / CodeDaddyLauncher.exe …）。
+; build-win-installer.ps1 会从暂存 ZIP 里探测实际名字并传进来；缺省保持旧名，
+; 兼容只跑旧参数的历史构建。
+#ifndef LauncherFile
+  #define LauncherFile "WorkDaddyLauncher.exe"
+#endif
+; 图标同样跟随产品：暂存目录里是 <fileBase>.ico（WorkDaddy.ico / CodeDaddyCN.ico …），
+; build-win-installer.ps1 从 ZIP 里探测实际文件名并传入。缺省保持旧名兼容历史构建。
+#ifndef IconFile
+  #define IconFile "WorkDaddy.ico"
+#endif
 
 #define AppUrl "https://github.com/M87shaonv/workdaddy-M87"
 
@@ -57,30 +68,30 @@ UninstallDisplayName={#ProductName} {#AppVersion}
 Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 
 [Files]
-Source: "{#StageRoot}\WorkDaddyLauncher.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageRoot}\WorkDaddyLauncher.exe"; Flags: dontcopy
-Source: "{#StageRoot}\scripts\WorkDaddy.ico"; DestDir: "{app}\scripts"; DestName: "{#PackageName}-{#AppVersion}.ico"; Flags: ignoreversion
-Source: "{#StageRoot}\scripts\*"; DestDir: "{app}\scripts"; Excludes: "runtime\node\*,WorkDaddy.ico"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageRoot}\{#LauncherFile}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageRoot}\{#LauncherFile}"; Flags: dontcopy
+Source: "{#StageRoot}\scripts\{#IconFile}"; DestDir: "{app}\scripts"; DestName: "{#PackageName}-{#AppVersion}.ico"; Flags: ignoreversion
+Source: "{#StageRoot}\scripts\*"; DestDir: "{app}\scripts"; Excludes: "runtime\node\*,{#IconFile}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageRoot}\scripts\runtime\node\*"; DestDir: "{app}\scripts\runtime\node"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: ShouldReplaceRuntime
 
 [InstallDelete]
-Type: files; Name: "{app}\scripts\WorkDaddy.ico"
+Type: files; Name: "{app}\scripts\{#IconFile}"
 Type: files; Name: "{app}\scripts\WorkDaddy-*.ico"
 
 [Icons]
-Name: "{group}\{#ProductName}"; Filename: "{app}\WorkDaddyLauncher.exe"; WorkingDir: "{app}"; IconFilename: "{app}\scripts\{#PackageName}-{#AppVersion}.ico"
-Name: "{userdesktop}\{#ProductName}"; Filename: "{app}\WorkDaddyLauncher.exe"; WorkingDir: "{app}"; IconFilename: "{app}\scripts\{#PackageName}-{#AppVersion}.ico"
+Name: "{group}\{#ProductName}"; Filename: "{app}\{#LauncherFile}"; WorkingDir: "{app}"; IconFilename: "{app}\scripts\{#PackageName}-{#AppVersion}.ico"
+Name: "{userdesktop}\{#ProductName}"; Filename: "{app}\{#LauncherFile}"; WorkingDir: "{app}"; IconFilename: "{app}\scripts\{#PackageName}-{#AppVersion}.ico"
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "WorkDaddy"; Flags: deletevalue
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "WorkDaddy AI"; Flags: deletevalue
 
 [Run]
-Filename: "{app}\WorkDaddyLauncher.exe"; Description: "{#StartDescription}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: ShouldAutoLaunch
-Filename: "{app}\WorkDaddyLauncher.exe"; Description: "{#StartDescription}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runascurrentuser; Check: ShouldLaunchElevatedSession
+Filename: "{app}\{#LauncherFile}"; Description: "{#StartDescription}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: ShouldAutoLaunch
+Filename: "{app}\{#LauncherFile}"; Description: "{#StartDescription}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runascurrentuser; Check: ShouldLaunchElevatedSession
 
 [UninstallRun]
-Filename: "{app}\WorkDaddyLauncher.exe"; Parameters: "--stop-lifecycle --profile ""{#ProfileId}"" --app-dir ""{app}"""; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; RunOnceId: "StopWorkDaddyLifecycle"
+Filename: "{app}\{#LauncherFile}"; Parameters: "--stop-lifecycle --profile ""{#ProfileId}"" --app-dir ""{app}"""; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; RunOnceId: "StopWorkDaddyLifecycle"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"
@@ -123,8 +134,8 @@ end;
 // or Explorer redispatch: this also works when no original standard user exists.
 function RunDesktopSessionHelper(const Mode: String; var ResultCode: Integer): Boolean;
 begin
-  ExtractTemporaryFile('WorkDaddyLauncher.exe');
-  Result := Exec(ExpandConstant('{tmp}\WorkDaddyLauncher.exe'),
+  ExtractTemporaryFile('{#LauncherFile}');
+  Result := Exec(ExpandConstant('{tmp}\{#LauncherFile}'),
     Mode + ' --profile "{#ProfileId}"', ExpandConstant('{tmp}'),
     SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
@@ -133,16 +144,16 @@ function RunNativeHelper(const Mode: String; var ResultCode: Integer): Boolean;
 var
   Parameters: String;
 begin
-  ExtractTemporaryFile('WorkDaddyLauncher.exe');
+  ExtractTemporaryFile('{#LauncherFile}');
   Parameters := Mode + ' --profile "{#ProfileId}"';
   if ElevatedSessionConfirmed then
   begin
-    Result := Exec(ExpandConstant('{tmp}\WorkDaddyLauncher.exe'), Parameters,
+    Result := Exec(ExpandConstant('{tmp}\{#LauncherFile}'), Parameters,
       ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
     exit;
   end;
   Result := ExecAsOriginalUser(
-    ExpandConstant('{tmp}\WorkDaddyLauncher.exe'),
+    ExpandConstant('{tmp}\{#LauncherFile}'),
     Parameters,
     ExpandConstant('{tmp}'),
     SW_HIDE,

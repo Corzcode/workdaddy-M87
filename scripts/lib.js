@@ -769,8 +769,8 @@ function sanitizeModel(model, opts) {
 }
 
 function checkinDisplayValue(record, today) {
-  if (!record || record.date !== today || !record.ok) return null;
-  return { ok: !!record.ok, already: !!record.already, code: record.code, message: record.message };
+  if (!record || !today || record.date !== today || !record.ok || record.inactive) return null;
+  return { ok: true, already: !!record.already, code: record.code, message: record.message };
 }
 
 function readModelsFile(file = workbuddyModelsFile()) {
@@ -2109,6 +2109,14 @@ function backupAuthFile(dataDir, file, log = () => {}) {
   ensureAccountMigrations(dataDir);
   const info = readAuthFile(file);
   const dest = backupPath(dataDir, info.accountId);
+  // 内容与既有备份逐字节一致时不再重写：CodeBuddy 原生登录态每 15s 触发一次备份，
+  // 无条件 copy+rename 会持续刷盘并把日志冲成一片「已备份」（真实错误因此被淹没）。
+  try {
+    if (fs.existsSync(dest) && fs.readFileSync(dest).equals(fs.readFileSync(file))) {
+      updateMeta(dataDir, info, { preserveBinding: true });
+      return info;
+    }
+  } catch (_) {}
   const tmp = dest + '.tmp';
   // [wd-compat] 密文信封原样落盘；需要查询/刷新时才在内存中解密。
   // 这样不会在 WorkDaddy 目录制造明文 token 副本，也能保留旧版明文 auth 文件。

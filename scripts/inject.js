@@ -221,6 +221,9 @@ function createSidebarGroups(options) {
   var indexedList = null;
   var indexedHtml = null;
   var mapsRequest = 0;
+  // 30 秒轮询拿到的映射通常一字未变；用签名跳过整条侧边栏的重建，
+  // 避免宿主页面每半分钟就被重排一次。
+  var lastMapsSignature = '';
   var styleEl = null;
   var modalEl = null;
   var createEl = null;
@@ -311,7 +314,9 @@ function createSidebarGroups(options) {
     if (!el) return;
     if (hidden) {
       if (el.style.display !== 'none') el.style.display = 'none';
-      el.setAttribute('data-wbs-sg-hidden', '1');
+      // 已经标记过的行不再重复写属性：apply() 在宿主每次 DOM 变化后都会跑，
+      // 几百行各写一次属性会白白增加渲染进程的样式失效次数。
+      if (el.getAttribute('data-wbs-sg-hidden') !== '1') el.setAttribute('data-wbs-sg-hidden', '1');
     } else if (el.getAttribute('data-wbs-sg-hidden')) {
       el.style.display = '';
       el.removeAttribute('data-wbs-sg-hidden');
@@ -441,11 +446,13 @@ function createSidebarGroups(options) {
 
   function schedule() {
     if (disposed || applyTimer) return;
+    // 流式输出时宿主会持续改 DOM，合并窗口决定 apply() 的触发频率。
+    // 低负载模式放宽到 150ms：仍能跟上分组折叠，但把上千行列表的遍历降到 1/4。
     applyTimer = setTimeout(function () {
       applyTimer = null;
       ensureBar();
       apply();
-    }, 40);
+    }, wbsLiteModeActive() ? 150 : 40);
   }
 
   function observe() {
@@ -469,11 +476,46 @@ function createSidebarGroups(options) {
     schedule();
   }
 
+  function mapsSignature(data) {
+    // FNV-1a：只关心「有没有变化」，不复用 JSON.stringify，避免上万条会话时
+    // 每 30 秒拼一个巨大的字符串。
+    var hash = 2166136261;
+    function mix(value) {
+      var text = String(value == null ? '' : value);
+      for (var i = 0; i < text.length; i++) {
+        hash ^= text.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+      }
+      hash ^= 31;
+      hash = Math.imul(hash, 16777619);
+    }
+    mix(data.sessions.length);
+    mix(data.spaces.length);
+    // 面板语言变化时 t() 的输出跟着变，必须让指纹一起变，否则分组条会停在旧语言。
+    // 这里不能用 WBS_LANGUAGE：它声明在面板初始化函数内部，分组模块拿不到。
+    mix(t('未命名会话'));
+    data.sessions.forEach(function (item) { mix(item.id); mix(item.cwd); });
+    data.spaces.forEach(function (item) { mix(item.id); mix(item.path); });
+    mix(Array.isArray(data.sessionTitles) ? 'titles' : 'no-titles');
+    var titles = Array.isArray(data.sessionTitles) ? data.sessionTitles : [];
+    mix(titles.length);
+    titles.forEach(function (item) { mix(item.id); mix(item.title); mix(item.cwd); });
+    return (hash >>> 0).toString(36);
+  }
+
   function refreshMaps() {
     var request = ++mapsRequest;
     return api('/api/sidebar-groups/maps?titles=1').then(function (data) {
       if (disposed || request !== mapsRequest) return;
       if (!data || !Array.isArray(data.sessions) || !Array.isArray(data.spaces)) throw new Error('invalid maps');
+      var signature = mapsSignature(data);
+      if (signature === lastMapsSignature && barEl && barEl.isConnected) {
+        // 数据没变：保留现有 DOM 与状态，只确认可用性标记。
+        state.ready = true;
+        state.mapsFailed = false;
+        return;
+      }
+      lastMapsSignature = signature;
       var cwd = Object.create(null), spaces = Object.create(null), workspaces = [];
       data.sessions.forEach(function (item) {
         var path = normalize(item.cwd || '');
@@ -1299,7 +1341,16 @@ function createModelRateLimitObserver(options) {
     });
   }
   refresh();
-  var timer = options.setInterval(refresh, 5000);
+  var lastPollAt = 0;
+  var timer = options.setInterval(function () {
+    // 页面不可见时模型状态不会变，暂停轮询，避免后台窗口持续读取 store。
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    // 低负载模式把实际读取降到 1/3（心跳仍是 5 秒，切换开关后立即生效，不用重建定时器）。
+    var now = Date.now();
+    if (now - lastPollAt < wbsLitePollGap(5000)) return;
+    lastPollAt = now;
+    refresh();
+  }, 5000);
   return { refresh: refresh, destroy: function () {
     alive = false;
     options.clearInterval(timer);
@@ -1957,6 +2008,19 @@ function preserveNativePanelMount(doc, root, Observer) {
   return dispose;
 }
 
+// ===== 低负载模式（手动开关，默认关闭）=====
+// 多会话并行时，真正吃资源的是合成器（毛玻璃、动画、视频壁纸）和后台轮询，
+// 不是数据量本身。这里只做「少画一点、少查一点」：不改布局、不改数据、
+// 不缩短任何功能路径。状态放在模块级，页面里的轮询函数和面板都能读到。
+var WBS_LITE_MODE_KEY = 'wbs-lite-mode';
+var wbsLiteMode = false;
+function wbsLiteModeActive() { return wbsLiteMode; }
+function wbsLitePollGap(baseMs) {
+  var base = Number(baseMs);
+  if (!isFinite(base) || base <= 0) return baseMs;
+  return wbsLiteMode ? Math.round(base * 3) : base;
+}
+
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 (function () {
   var INJECTION_TARGET = __WBS_INJECTION_TARGET__;
@@ -2042,11 +2106,111 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   var AC_SUPPORTED = true;
   // 客户端身份只控制真实的 profile 差异；DOM 与队列能力由 WBS_COMPAT 独立判断。
   var WBS_PROFILE_IS_AI = PROFILE_ID === 'workbuddy-ai';
-  // 本仓库是 workdaddy-M87 修复更新分支：只改 UI 展示名，安装目录/更新包名仍沿用内部名称。
-  var WBS_BRAND = PROFILE_ID === 'workbuddy-cn'
-    ? 'workdaddy-M87'
-    : (CAPS.appName || (WBS_PROFILE_IS_AI ? 'WorkDaddy AI' : 'WorkDaddy'));
-  var WBS_PANEL_TITLE = CAPS.apiTransport === 'cdp' ? 'WorkDaddy' : WBS_BRAND;
+  // 面板品牌必须来自当前产品 profile，CodeDaddy 不能显示 WorkDaddy。
+  var WBS_BRAND = CAPS.appName || (WBS_PROFILE_IS_AI ? 'WorkDaddy AI' : 'WorkDaddy');
+  var WBS_PANEL_TITLE = WBS_BRAND;
+
+  // ===== 宿主外观镜像 =====
+  // CodeBuddy CN 1.12x 只在 .monaco-workbench 上标 vs-dark / vs-light，html 与 body 上
+  // 既没有 data-theme 也没有 data-vscode-theme-*，面板所有深色规则（html[data-theme="dark"]、
+  // body[data-vscode-theme-name] 前缀）因此永远不生效，看起来就是「不跟随深浅色」。
+  // 这里把真实外观镜像到 html/body：官方或 daemon 已经写过的值一律尊重，只有宿主外观
+  // 真的变化时才重新接管，避免覆盖用户在面板里的选择。
+  var wbsHostMirror = { theme: null, hostDark: null, external: false, observer: null };
+  function wbsHostWorkbench() {
+    try {
+      var wb = document.querySelector('.monaco-workbench');
+      if (!wb) return null;
+      var cls = String(wb.className || '');
+      var dark = /\bvs-dark\b|\bvscode-dark\b|\bvscode-high-contrast\b/.test(cls) || /vscode-theme-[^\s]*dark/i.test(cls);
+      var light = /\bvs-light\b|\bvscode-light\b/.test(cls) || /vscode-theme-[^\s]*light/i.test(cls);
+      if (!dark && !light) return null;
+      var named = cls.match(/vscode-theme-([^\s]+)/);
+      return {
+        dark: dark,
+        kind: dark ? 'vscode-dark' : 'vscode-light',
+        name: named ? named[1].replace(/-json$/, '') : (dark ? 'IDE Night' : 'IDE Light'),
+      };
+    } catch (_) { return null; }
+  }
+  function wbsDetectHostDark() {
+    try {
+      var html = document.documentElement;
+      var theme = html.getAttribute('data-theme');
+      if (theme === 'dark') return true;
+      if (theme === 'light') return false;
+      if (html.classList.contains('cb-dark')) return true;
+      var body = document.body;
+      var kind = (body && (body.getAttribute('data-vscode-theme-kind') || '')) || '';
+      if (/dark/i.test(kind)) return true;
+      if (/light/i.test(kind)) return false;
+      var wb = wbsHostWorkbench();
+      if (wb) return wb.dark;
+      return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    } catch (_) { return false; }
+  }
+  function wbsSyncHostAppearance() {
+    try {
+      var html = document.documentElement;
+      var current = html.getAttribute('data-theme');
+      // 外部写入（面板主题接口 / 官方设置）优先：只有当宿主外观真的翻转后才收回控制权。
+      if (wbsHostMirror.theme !== null && current !== wbsHostMirror.theme) {
+        wbsHostMirror.theme = null;
+        wbsHostMirror.external = true;
+      }
+      if (wbsHostMirror.external) {
+        if (current === null) wbsHostMirror.external = false;
+        else return;
+      }
+      var wb = wbsHostWorkbench();
+      var dark = wbsDetectHostDark();
+      var next = dark ? 'dark' : 'light';
+      if (current !== next) html.setAttribute('data-theme', next);
+      wbsHostMirror.theme = next;
+      wbsHostMirror.hostDark = dark;
+      html.classList.toggle('cb-dark', dark);
+      var body = document.body;
+      if (body) {
+        if (!body.hasAttribute('data-vscode-theme-kind')) body.setAttribute('data-vscode-theme-kind', wb ? wb.kind : (dark ? 'vscode-dark' : 'vscode-light'));
+        if (!body.hasAttribute('data-vscode-theme-name')) body.setAttribute('data-vscode-theme-name', (wb && wb.name) || (dark ? 'IDE Night' : 'IDE Light'));
+      }
+    } catch (_) {}
+  }
+  function wbsObserveHostAppearance() {
+    wbsSyncHostAppearance();
+    try {
+      var wb = document.querySelector('.monaco-workbench');
+      if (wb && !wbsHostMirror.observer && typeof MutationObserver === 'function') {
+        wbsHostMirror.observer = new MutationObserver(function () {
+          var info = wbsHostWorkbench();
+          if (!info) return;
+          // class 变化很多（maximized 等）；只有深浅色真的翻转才重新接管。
+          if (wbsHostMirror.hostDark !== info.dark) {
+            wbsHostMirror.external = false;
+            wbsHostMirror.theme = null;
+          }
+          wbsSyncHostAppearance();
+        });
+        wbsHostMirror.observer.observe(wb, { attributes: true, attributeFilter: ['class'] });
+      }
+    } catch (_) {}
+    try {
+      if (window.matchMedia) {
+        var mq = window.matchMedia('(prefers-color-scheme: dark)');
+        var onScheme = function () {
+          if (wbsHostMirror.external) return;
+          if (wbsHostWorkbench()) return; // 宿主自己声明了主题时以宿主为准
+          wbsHostMirror.theme = null;
+          wbsSyncHostAppearance();
+        };
+        if (mq.addEventListener) mq.addEventListener('change', onScheme);
+        else if (mq.addListener) mq.addListener(onScheme);
+      }
+    } catch (_) {}
+  }
+  wbsObserveHostAppearance();
+  // 客户端加载顺序不确定：workbench 还没出现时再补一次（幂等）。
+  if (!wbsHostWorkbench()) setTimeout(wbsObserveHostAppearance, 800);
 
   // IDE 与 Agents 共用下方的 WorkDaddy 面板；旧浮层不再调用。
   function injectCodeBuddyIdeMode() {
@@ -2486,7 +2650,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '导出进度': 'Export progress', '导出任务不存在': 'Export job not found', '导出尚未完成': 'Export is not finished',
     '无法打开导出目录': 'Could not open export folder',
     '接管主题': 'Manage theme',
-    '关闭后，加载和切换账号时保留 WorkBuddy 的主题': 'When off, keep the WorkBuddy theme on load and account switches',
+    '关闭后，加载和切换账号时保留客户端的主题': 'When off, keep the client theme on load and account switches',
     '无效的开关状态': 'Invalid switch state',
     '释放主题接管失败': 'Could not release theme control',
     '总大小': 'Total size',
@@ -2683,6 +2847,31 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '已保存，下次通过 WorkDaddy AI 启动时生效': 'Saved. Takes effect on the next launch through WorkDaddy AI',
     '设置读取失败，请重新打开面板': 'Could not read settings. Reopen the panel',
     '设置保存失败，请重试': 'Could not save settings. Try again',
+    '低负载模式': 'Low load mode',
+    '关闭毛玻璃，动画与视频壁纸，后台轮询降低频率': 'Turns off frosted glass, animations and video wallpaper, and lowers background polling frequency',
+    '低负载模式已开启': 'Low load mode enabled',
+    '低负载模式已关闭': 'Low load mode disabled',
+    '从其他产品导入账号': 'Import accounts from other products',
+    '其他产品还没有保存过账号': 'No accounts saved in other products yet',
+    '账号都已导入': 'All accounts are imported',
+    '需重新登录的账号请在这里登录一次': 'Sign in here once for accounts that need re-login',
+    '共 {n} 个可导入': '{n} ready to import',
+    '正在导入 {n} 个账号': 'Importing {n} accounts',
+    '已导入 {n} 个': '{n} imported',
+    '待重新登录 {n} 个': '{n} need re-login',
+    '失败 {n} 个': '{n} failed',
+    '没有可导入的账号': 'No accounts to import',
+    '全部导入': 'Import all',
+    '已导入': 'Imported',
+    '需重新登录': 'Needs re-login',
+    '导入中': 'Importing',
+    '尾号 {n}': 'ending {n}',
+    '登录已过期': 'Login expired',
+    '账号已导入': 'Account already imported',
+    '账号已导入，凭据已续期': 'Account imported, credential renewed',
+    '账号已导入，凭据续期失败，请重新登录': 'Account imported, credential renewal failed, sign in again',
+    '部分账号导入失败': 'Some accounts failed to import',
+    '账号已导入，部分需重新登录': 'Account imported, some need to sign in again',
     '语言': 'Language', '中文': 'Chinese', '英语': 'English', 'English': 'English', '跟随系统': 'Follow system', '设置语言': 'Language', '首次打开时自动跟随系统语言；未匹配时使用英语。': 'The first launch follows your system language. English is used when no match is found.', '语言设置已更新': 'Language updated',
     'CodeBuddy 暂不支持毛玻璃主题': 'Frosted glass theme is not yet supported in CodeBuddy', '默认': 'Default', 'WorkDaddy 主题': 'WorkDaddy theme', '毛玻璃': 'Frosted glass', '护眼绿': 'Eye-care green', '赛博紫': 'Cyber purple', '主题外观': 'Theme appearance', '壁纸': 'Wallpaper', '头像': 'Avatar', '自定义壁纸': 'Custom wallpaper', '背景蒙版': 'Background overlay', '背景毛玻璃': 'Background blur', '恢复默认': 'Restore default', '恢复官方头像': 'Restore official avatar',
     '加载中…': 'Loading…', '读取中…': 'Reading…', '正在读取设置…': 'Reading settings…', '查询中…': 'Checking…', '暂无快捷短语': 'No quick phrases', '暂无快捷短语，点击「+ 新增」添加': 'No quick phrases. Click “+ Add” to create one.', '当前还未添加模型': 'No models added yet', '还没有模型备份': 'No model backups yet', '当前筛选下没有会话': 'No sessions match the current filter', '暂无进行中的会话': 'No active sessions', '暂无官方壁纸': 'No built-in wallpapers', '还没有自定义壁纸，先上传一张': 'No custom wallpapers yet. Upload one to start.', '壁纸加载中…': 'Loading wallpapers…', '壁纸加载失败（daemon 不可达）': 'Wallpaper loading failed (daemon unavailable)',
@@ -2765,12 +2954,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '这会把该备份覆盖到官方 models.json 中，同 id 的旧配置将被移除。': 'This overwrites the official models.json with this backup; old configs with the same id are removed.', '输入框非空，已放弃自动发送，避免覆盖你的输入': 'Composer is not empty; automatic send was skipped to avoid overwriting your input', '输入框占用': 'Composer in use', '接口返回 HTTP': 'API returned HTTP', '发送经过脱敏的错误诊断': 'Send redacted error diagnostics',
     '登录请求不存在或已过期': 'Login request does not exist or has expired', '登录超时，请重新发起': 'Login timed out, please retry', '未找到该短语': 'Quick phrase not found', '缺少 uid': 'Missing uid', 'uid 格式无效': 'Invalid uid format', '缺少 key': 'Missing key', '非法 key:': 'Invalid key:', '备份中无 accessToken': 'No accessToken in the backup', '缺少企业 ID': 'Missing enterprise ID', '账号备份不存在': 'Account backup not found', '(已加密)': '(encrypted)', '取钥暂不可用': 'Decryption key temporarily unavailable', '未找到 WorkBuddy 可执行文件': 'WorkBuddy executable not found',
     'CDP 未连接': 'CDP not connected', 'CDP 未连接，无法注入组件': 'CDP not connected; injection skipped', 'CDP 未连接，无法自动刷新窗口': 'CDP not connected; window refresh skipped', 'CDP 未连接，无法发送': 'CDP not connected; cannot send',
+    '正在应用主题…': 'Applying theme…', '主题已保存，CDP 未连接；恢复后将自动应用': 'Theme saved. CDP is not connected; it will be applied automatically after reconnection.', '主题将在 CDP 恢复后自动应用': 'The theme will be applied automatically after CDP reconnects.', '主题已保存，但应用失败，请重试': 'Theme saved, but it could not be applied. Please try again.', '主题应用失败，请重试': 'Could not apply the theme. Please try again.',
+    '已应用主题「{name}」': 'Applied theme “{name}”', '已保存主题「{name}」，未应用（等待 CDP 恢复）': 'Theme “{name}” saved but not applied (waiting for CDP)', '已选择主题「{name}」，未应用（等待 CDP 恢复）': 'Theme “{name}” selected but not applied (waiting for CDP)', '已保存主题「{name}」，但应用失败，请重试': 'Theme “{name}” saved but could not be applied. Please try again.', '已跟随系统，当前使用「{name}」外观': 'Following the system; currently using the “{name}” appearance',
     '，显示器保持唤醒': ', display stays awake', '，显示器保持唤醒，防锁屏开启': ', display stays awake, screen lock blocked', '，显示器可单独休眠': ', display may sleep on its own', '，已防锁屏': ', screen lock blocked', '，更新完成': ', update complete', '，跳过': ', skipped',
     '（阶段：': ' (stage: ', '；安装日志：': '; install log: ', '；尝试 ID：': '; attempt ID: ', '；诊断日志：': '; diagnostics log: ',
     // —— 模板条目（{name}/{n} 占位，最长优先整句替换，杜绝中英混合）——
     '已切换为「{name}」，开始领取积分…': 'Switched to “{name}”, claiming credits…', '已切换为「{name}」，正在同步已标记会话…': 'Switched to “{name}”, syncing marked sessions…', '已登录「{name}」': 'Logged in as “{name}”', '已发送「{text}」': 'Sent “{text}”', '「{name}」的备份': 'Backup of “{name}”', '「{name}」的本地备份，不可恢复': 'Local backup of “{name}”, cannot be restored', '「{name}」，请刷新 WorkBuddy 窗口': '“{name}”, please refresh the WorkBuddy window', '「{name}」，重启后生效': '“{name}”, effective after restart', '定位到第{n}条用户消息': 'Jump to user message {n}', '已关闭：{reason}': 'Disabled: {reason}', '已开启：{reason}': 'Enabled: {reason}', '已删除 {n} 项': 'Deleted {n} item(s)', '已复制 {n} 项': 'Copied {n} item(s)', '检测到会话异常中断，即将自动发送「{text}」': 'An interrupted session was detected. Sending “{text}”', '输入框非空，已放弃会话 {id} 的自动继续': 'Composer is not empty; skipped auto-continue for session {id}',
     // —— 第二批补齐（inject 剩余 + daemon 端会进入 UI/API 的文案）——
-    '没有找到符合格式的账号，请先让 WorkBuddy 整理 JSON': 'No compatible accounts found. Ask WorkBuddy to format the JSON first.',
+    '没有找到符合格式的账号，请先让客户端整理 JSON': 'No compatible accounts found. Ask the client to format the JSON first.',
     '免打扰': 'Quiet mode', 'WorkBuddy 即将退出并重新打开到登录页': 'WorkBuddy will exit and reopen to the login page', 'WorkBuddy 队列尚未准备完成': 'WorkBuddy queue is not ready yet', 'WorkBuddy 队列排序接口不可用': 'WorkBuddy queue sort API unavailable', 'WorkBuddy 队列立即发送接口不可用': 'WorkBuddy queue send-now API unavailable', '未找到 WorkBuddy 队列接口': 'WorkBuddy queue API not found',
     '一个基于': 'A ', '个备选': 'standby', '备选': 'standby', '个失败': ' failed', '个已不存在': ' no longer exist', '项失败': ' failed', '已选': ' selected', '例如 deepseek-v4-flash': 'e.g. deepseek-v4-flash', '例如我的 DeepSeek': 'e.g. my DeepSeek', '加载失败': 'Load failed', '发起授权失败:': 'Authorization failed:', '开启': 'Enable', '关闭': 'Close', '失败': 'Failed', '用户消息': 'User message', '用户': 'User', '助手': 'Assistant', '复制整个会话': 'Copy entire conversation', '当前会话暂无可复制内容': 'No copyable content in the current conversation', '会话已复制到剪贴板': 'Conversation copied to clipboard', '剪贴板不可用': 'Clipboard unavailable',
     'OLED 纯黑': 'OLED Pure Black', '未发现 CDP 端口（WorkBuddy 需以 --remote-debugging-port 启动）': 'No CDP port found (start WorkBuddy with --remote-debugging-port)', '本地 API 未授权': 'Local API unauthorized', '仅支持 http(s) 链接': 'Only http(s) links are supported', '图片不能超过 10MB': 'Image must not exceed 10MB', '图片必须是 PNG/JPEG/WebP base64': 'Image must be PNG/JPEG/WebP base64', '遥测开关值必须是布尔值': 'Telemetry switch must be a boolean', 'blur 必须是数字': 'Blur must be a number', 'opacity 必须是数字': 'Opacity must be a number', '查询返回空结果': 'Query returned empty results',
@@ -3336,6 +3527,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
     '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>' +
     '<polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+  // 账号互通：两个方向的箭头，表示从其他产品取已保存的登录态
+  var BRIDGE_ICON =
+    '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M4 7h13l-3-3M20 17H7l3 3"/></svg>';
   var CREDIT_SUMMARY_ICON = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2c1.2 4.1 2.9 5.8 7 7-4.1 1.2-5.8 2.9-7 7-1.2-4.1-2.9-5.8-7-7 4.1-1.2 5.8-2.9 7-7Z"/><path d="M13 21h9M15 18v-3m3 3v-6m3 6V9"/></svg>';
   var MODEL_RATE_LIMIT_ICON = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2c1.2 4.1 2.9 5.8 7 7-4.1 1.2-5.8 2.9-7 7-1.2-4.1-2.9-5.8-7-7 4.1-1.2 5.8-2.9 7-7Z"/><path d="m19 13.4 3.6 6.2a1.1 1.1 0 0 1-1 1.6h-7.2a1.1 1.1 0 0 1-1-1.6l3.6-6.2a1.15 1.15 0 0 1 2 0ZM18 16v1.5"/><circle cx="18" cy="19.2" r=".45" fill="currentColor" stroke="none"/></svg>';
   var TOKEN_STATS_ICON =
@@ -3766,7 +3961,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var nativePanelMount = null;
     function mountPersistentOverlay(node) {
       node.setAttribute('data-wbs-panel-overlay', '');
-      if (CAPS.panelAppearance === 'light') node.setAttribute('data-wbs-appearance', 'light');
+      if (CAPS.panelAppearance === 'light' && !CAPS.theme) node.setAttribute('data-wbs-appearance', 'light');
       if (CAPS.nativeComposer) node.setAttribute('data-wbs-profile', PROFILE_ID);
       document.body.appendChild(node);
       if (nativePanelMount) nativePanelMount.keep(node);
@@ -4219,8 +4414,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         surface.content.appendChild(conversationUsage.spacer);
       }
       // fixed 元素必须挂在 body 下；消息网格祖先带 transform，会改变 fixed 的坐标系。
+      // 走统一挂载入口：低负载模式靠 data-wbs-panel-overlay 关毛玻璃，
+      // CodeDaddy 也靠它拿到面板的深色变量。
       if (conversationUsage.summary.parentNode !== document.body && document.body) {
-        document.body.appendChild(conversationUsage.summary);
+        mountPersistentOverlay(conversationUsage.summary);
       }
     }
     // 变更签名：流式期间 store 频繁触发，只有消息数/末条状态变化才重算（800ms tick 与 subscribe 共用）
@@ -4342,9 +4539,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var toastRuntime = window.__wbsToastRuntime;
     if (!toastRuntime) throw new Error('通知组件未加载');
     registerDisposer(function () { toastRuntime.destroy(); });
-    function toast(msg, isErr, targetRoot, level) {
+    function toast(msg, isErr, targetRoot, level, id) {
       if (!alive) return;
-      return toastRuntime.show({ message: wbsTranslateString(String(msg == null ? '' : msg), WBS_LANGUAGE), level: level || (isErr ? 'error' : 'info') });
+      var options = { message: wbsTranslateString(String(msg == null ? '' : msg), WBS_LANGUAGE), level: level || (isErr ? 'error' : 'info') };
+      if (id) options.id = id;
+      return toastRuntime.show(options);
+    }
+    function dismissToast(id) {
+      if (!alive || !id) return;
+      try { toastRuntime.dismiss(id); } catch (_) {}
     }
     function receiveToast(detail) {
       if (!alive) throw new Error('通知组件已关闭');
@@ -4678,7 +4881,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     var root = el('div', 'wbs-root');
     root.setAttribute('data-wbs-profile', PROFILE_ID);
-    if (CAPS.panelAppearance === 'light') root.classList.add('wbs-panel-light');
+    if (CAPS.panelAppearance === 'light' && !CAPS.theme) root.classList.add('wbs-panel-light');
     if (!CAPS.theme) root.classList.add('wbs-no-theme');
     if (!CAPS.stashPrompt) root.classList.add('wbs-no-stash');
     root.innerHTML = [
@@ -5791,7 +5994,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var mount = document.body;
         if (!mount || typeof mount.appendChild !== 'function') mount = surface && surface.viewportElement;
         if (!mount || typeof mount.appendChild !== 'function') mount = null;
-        mount.appendChild(root);
+        // 挂 body 时走统一入口：否则低负载模式不会关它的毛玻璃，
+        // CodeDaddy 也拿不到面板深色变量（tooltip 会一直是浅色）。
+        if (mount === document.body) mountPersistentOverlay(root);
+        else mount.appendChild(root);
         listen(root, 'pointerover', onPointerOver);
         listen(root, 'pointerout', onPointerOut);
         listen(root, 'focusin', onFocusIn);
@@ -6506,19 +6712,24 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 官方新版 teams 工具条会把背景直接写在 tooltip 触发器的元素样式上，
     // 主题 CSS 即使带 !important 也可能被 React 重渲染后的内联值盖回去。
     // 毛玻璃主题下按实际节点写入内联透明背景，并在节点重建时重新应用。
+    // 非 nebula 主题且从未写过内联补丁时，下面这 4 个选择器不需要每次 DOM 变化都扫一遍。
+    var glassComposerPatched = false;
     function syncGlassComposerTriggerBackgrounds() {
       var html = document.documentElement;
       var glass = html && html.getAttribute('data-wbs-theme-id') === 'nebula';
+      if (!glass && !glassComposerPatched) return;
       var selector = '.teams-container .cr-input-toolbar__right > span.cr-voice-trigger-tooltip,' +
         '.teams-container .cr-input-toolbar__right > span.cr-voice-trigger-wrap > span.cr-voice-trigger-tooltip,' +
         '.teams-container .cr-input-toolbar__right > span.cr-context-usage-tooltip-trigger,' +
         '.teams-container .cr-input-toolbar__right > span.cr-enhance-button-tooltip';
+      var patched = 0;
       document.querySelectorAll(selector).forEach(function (node) {
         if (glass) {
           node.style.setProperty('background', 'transparent', 'important');
           node.style.setProperty('background-color', 'transparent', 'important');
           node.style.setProperty('box-shadow', 'none', 'important');
           node.setAttribute('data-wbs-glass-trigger-patched', '1');
+          patched += 1;
         }
         else if (node.getAttribute('data-wbs-glass-trigger-patched') === '1') {
           node.style.removeProperty('background');
@@ -6527,6 +6738,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           node.removeAttribute('data-wbs-glass-trigger-patched');
         }
       });
+      glassComposerPatched = glass && patched > 0;
     }
     function onInputSync() { if (!alive) return; guardSessionChange(); scheduleFabPos(); syncStash(); syncQueueTags(); wrapQueueReorder(); }
     syncThemeAuditRoot();
@@ -7930,6 +8142,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<button class="wbs-acct-io wbs-acct-icon" type="button" data-act="token-stats" title="用量统计" aria-label="用量统计">' + TOKEN_STATS_ICON + '</button>' +
         '<button class="wbs-acct-io wbs-acct-icon" type="button" data-act="export" title="选择账号并输入密码后导出备份" aria-label="导出账号">' + EXPORT_ICON + '</button>' +
         '<button class="wbs-acct-io wbs-acct-icon" type="button" data-act="import" title="从加密导出文件导入账号备份" aria-label="导入账号">' + IMPORT_ICON + '</button>' +
+        '<button class="wbs-acct-io wbs-acct-icon" type="button" data-act="bridge" title="从其他产品导入已登录账号" aria-label="账号互通">' + BRIDGE_ICON + '</button>' +
         '<button class="wbs-acct-io wbs-acct-icon" type="button" data-act="account-more" title="账号设置" aria-label="账号设置"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.75a2 2 0 0 1 2 1.4l.4 1.1 1.15.47 1.06-.48a2 2 0 0 1 2.4.45l.8.8a2 2 0 0 1 .45 2.4l-.48 1.06.47 1.15 1.1.4a2 2 0 0 1 0 3.8l-1.1.4-.47 1.15.48 1.06a2 2 0 0 1-.45 2.4l-.8.8a2 2 0 0 1-2.4.45l-1.06-.48-1.15.47-.4 1.1a2 2 0 0 1-3.8 0l-.4-1.1-1.15-.47-1.06.48a2 2 0 0 1-2.4-.45l-.8-.8a2 2 0 0 1-.45-2.4l.48-1.06-.47-1.15-1.1-.4a2 2 0 0 1 0-3.8l1.1-.4.47-1.15-.48-1.06a2 2 0 0 1 .45-2.4l.8-.8a2 2 0 0 1 2.4-.45l1.06.48 1.15-.47.4-1.1A2 2 0 0 1 12 2.75Z"/><circle cx="12" cy="12.5" r="3"/></svg></button>' +
         '</div>' +
         '</div>' +
@@ -7963,6 +8176,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       root.querySelector('[data-act="import"]').addEventListener('click', function () {
         openAccountImportChoice();
       });
+      var bridgeButton = root.querySelector('[data-act="bridge"]');
+      if (bridgeButton) bridgeButton.addEventListener('click', function () { openAccountBridgeModal(); });
       root.querySelector('#wbs-import-file').addEventListener('change', onImportFile);
     }
 
@@ -8145,8 +8360,169 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       save.focus();
     }
 
-    function openAccountOrderModal() {
-      var existing = root.querySelector('#wbs-account-order-mask');
+    // 账号池互通：四个产品各自保存 accounts/<uid>.info，uid 是同一套官方标识。
+    // 这里只列出「其他产品已保存的账号」，导入是字节复制备份（不解析 token），
+    // 切换仍走原有的官方切换流程，登录态由各自产品刷新。
+    function openAccountBridgeModal() {
+      var existing = root.querySelector('#wbs-account-bridge-mask');
+      if (existing) { existing.remove(); return; }
+      var mask = el('div', 'wbs-modal-mask wbs-modal-mask-panel');
+      mask.id = 'wbs-account-bridge-mask';
+      mask.innerHTML = '<div class="wbs-modal wbs-account-bridge-modal" role="dialog" aria-modal="true" aria-labelledby="wbs-account-bridge-title">' +
+        '<div class="wbs-modal-title" id="wbs-account-bridge-title">从其他产品导入账号</div>' +
+        '<div class="wbs-modal-body"><div class="wbs-pcard-sub" data-bridge-status>正在读取</div>' +
+        '<div class="wbs-account-bridge-list"></div></div>' +
+        '<div class="wbs-modal-actions"><button class="wbs-modal-btn wbs-modal-ok" type="button" data-bridge-all hidden>全部导入</button>' +
+        '<button class="wbs-modal-btn" type="button" data-bridge-close>关闭</button></div></div>';
+      panel.appendChild(mask);
+      var status = mask.querySelector('[data-bridge-status]');
+      var list = mask.querySelector('.wbs-account-bridge-list');
+      var allButton = mask.querySelector('[data-bridge-all]');
+      var closeButton = mask.querySelector('[data-bridge-close]');
+      var accounts = [];
+      var busy = false;
+      function close() { if (!busy) mask.remove(); }
+      closeButton.addEventListener('click', close);
+      mask.addEventListener('click', function (event) { if (event.target === mask) close(); });
+      applyI18n(mask);
+
+      function draw() {
+        var pending = accounts.filter(function (item) { return !item.local; });
+        allButton.hidden = !pending.length;
+        allButton.disabled = busy;
+        allButton.textContent = busy ? '导入中' : '全部导入';
+        if (!accounts.length) {
+          status.textContent = '其他产品还没有保存过账号';
+          list.innerHTML = '';
+          applyI18n(mask);
+          return;
+        }
+        if (!pending.length) {
+          if (!status.dataset.summary) {
+            status.textContent = accounts.some(function (item) { return item.needLogin; })
+              ? '需重新登录的账号请在这里登录一次'
+              : '账号都已导入';
+          }
+        } else if (!busy && !status.dataset.summary) {
+          status.textContent = '共 ' + pending.length + ' 个可导入';
+        }
+        list.innerHTML = accounts.map(function (item) {
+          var tag = '';
+          if (item.local) tag = '<span class="wbs-account-bridge-tag">已导入</span>';
+          if (item.needLogin) tag = '<span class="wbs-account-bridge-tag is-warn">需重新登录</span>';
+          if (item.bridgeError) tag = '<span class="wbs-account-bridge-tag is-error" title="' + escAttr(item.bridgeError) + '">导入失败</span>';
+          return '<div class="wbs-account-bridge-row">' +
+            '<div class="wbs-account-bridge-copy"><strong>' + esc(item.nickname || '未命名账号') + '</strong>' +
+            '<span class="wbs-account-bridge-meta"><span>' + esc(item.sourceName || item.sourceProfile) + '</span>' +
+            '<span>尾号 ' + esc(item.uinTail || '----') + '</span>' + (item.expired ? '<span>登录已过期</span>' : '') + '</span></div>' +
+            (tag || '<button class="wbs-modal-btn wbs-modal-ok" type="button" data-bridge-uid="' + escAttr(item.uid) + '" data-bridge-source="' + escAttr(item.sourceProfile) + '">导入</button>') +
+            '</div>';
+        }).join('');
+        applyI18n(mask);
+        Array.prototype.forEach.call(list.querySelectorAll('[data-bridge-uid]'), function (button) {
+          button.addEventListener('click', function () {
+            if (busy) return;
+            var uid = button.getAttribute('data-bridge-uid');
+            var sourceProfile = button.getAttribute('data-bridge-source');
+            button.disabled = true;
+            button.textContent = '导入中';
+            applyI18n(button);
+            api('/api/accounts/bridge/import', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ uid: uid, sourceProfile: sourceProfile }),
+            }).then(function (result) {
+              if (!result || !result.ok) throw new Error((result && result.error) || '导入失败');
+              var item = accounts.filter(function (account) { return account.uid === uid; })[0];
+              if (item) {
+                item.local = !!result.imported || !!result.alreadyPresent;
+                item.needLogin = !!result.imported && !result.separated;
+              }
+              if (!result.imported) {
+                toast('账号已导入', false, root);
+                return;
+              }
+              if (result.separated) {
+                toast('账号已导入，凭据已续期', false, root);
+              } else {
+                toast('账号已导入，凭据续期失败，请重新登录', true, root);
+              }
+              if (typeof refresh === 'function') refresh();
+            }, function (error) {
+              button.disabled = false;
+              button.textContent = '导入';
+              applyI18n(button);
+              toast((error && error.message) || '导入失败', true, root);
+            }).then(function () { if (!busy) draw(); });
+          });
+        });
+      }
+
+      function load() {
+        return api('/api/accounts/bridge').then(function (result) {
+          if (!result || !result.ok) { status.textContent = (result && result.error) || '读取失败'; return; }
+          accounts = result.accounts || [];
+          draw();
+        }, function () { status.textContent = '读取失败，请稍后重试'; });
+      }
+
+      allButton.addEventListener('click', function () {
+        if (busy) return;
+        var pending = accounts.filter(function (item) { return !item.local; });
+        if (!pending.length) return;
+        busy = true;
+        status.dataset.summary = '1';
+        status.textContent = '正在导入 ' + pending.length + ' 个账号';
+        allButton.disabled = true;
+        closeButton.disabled = true;
+        draw();
+        api('/api/accounts/bridge/import-all', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        }).then(function (result) {
+          if (!result || !result.ok) throw new Error((result && result.error) || '导入失败');
+          var byUid = {};
+          (result.results || []).forEach(function (row) { byUid[row.uid] = row; });
+          accounts.forEach(function (item) {
+            var row = byUid[item.uid];
+            if (!row) return;
+            if (row.error) { item.bridgeError = row.error; return; }
+            if (row.imported) {
+              item.local = true;
+              item.needLogin = !row.separated;
+            }
+          });
+          var parts = [];
+          if (result.imported) parts.push('已导入 ' + result.imported + ' 个');
+          if (result.needLogin) parts.push('待重新登录 ' + result.needLogin + ' 个');
+          if (result.failed) parts.push('失败 ' + result.failed + ' 个');
+          status.innerHTML = parts.length
+            ? parts.map(function (part) { return '<span>' + esc(part) + '</span>'; }).join('')
+            : '没有可导入的账号';
+          applyI18n(status);
+          if (result.failed) {
+            toast('部分账号导入失败', true, root);
+          } else if (result.needLogin) {
+            toast('账号已导入，部分需重新登录', true, root);
+          } else {
+            toast('账号已导入，凭据已续期', false, root);
+          }
+          if (typeof refresh === 'function') refresh();
+        }, function (error) {
+          status.textContent = (error && error.message) || '导入失败';
+          toast((error && error.message) || '导入失败', true, root);
+        }).then(function () {
+          busy = false;
+          closeButton.disabled = false;
+          allButton.disabled = false;
+          draw();
+        });
+      });
+
+      load();
+    }
+    function openAccountOrderModal() {      var existing = root.querySelector('#wbs-account-order-mask');
       if (existing) return;
       var previousFocus = document.activeElement;
       var mask = el('div', 'wbs-modal-mask wbs-modal-mask-panel');
@@ -9174,9 +9550,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<div class="wbs-login-modal-title" id="wbs-account-import-choice-title">导入账号</div>' +
         '<div class="wbs-login-body" role="radiogroup" aria-label="导入方式">' +
         '<label class="wbs-login-option selected" data-import-way="encrypted"><input type="radio" name="wbs-import-way" value="encrypted" checked><span class="wbs-login-option-copy"><span class="wbs-login-option-title">导入 ' + esc(WBS_BRAND) + ' 加密文件</span><span class="wbs-login-option-desc">导入 ' + esc(WBS_BRAND) + ' 导出的账号备份，选择文件后输入导出密码。</span></span></label>' +
-        '<label class="wbs-login-option" data-import-way="plain-json"><input type="radio" name="wbs-import-way" value="plain-json"><span class="wbs-login-option-copy"><span class="wbs-login-option-title">导入 JSON 文件</span><span class="wbs-login-option-desc">可以导入其他工具导出的明文账号。请先让 WorkBuddy 按指定格式整理，再选择生成的 JSON 文件。</span></span></label>' +
+        '<label class="wbs-login-option" data-import-way="plain-json"><input type="radio" name="wbs-import-way" value="plain-json"><span class="wbs-login-option-copy"><span class="wbs-login-option-title">导入 JSON 文件</span><span class="wbs-login-option-desc">可以导入其他工具导出的明文账号。请先让 ' + esc(WBS_BRAND) + ' 按指定格式整理，再选择生成的 JSON 文件。</span></span></label>' +
         '</div>' +
-        '<div class="wbs-import-json-hint" hidden>把其他工具导出的账号文本发给 WorkBuddy，让它只输出符合 ' + esc(WBS_BRAND) + ' 格式的 JSON，然后复制保存为文件。</div>' +
+        '<div class="wbs-import-json-hint" hidden>把其他工具导出的账号文本发给 ' + esc(WBS_BRAND) + '，让它只输出符合 ' + esc(WBS_BRAND) + ' 格式的 JSON，然后复制保存为文件。</div>' +
         '<div class="wbs-modal-actions"><button class="wbs-modal-btn" type="button" data-import-copy>复制提示词</button><button class="wbs-modal-btn" type="button" data-import-cancel>取消</button><button class="wbs-modal-btn wbs-modal-ok" type="button" data-import-confirm>选择文件</button></div>' +
         '</div>';
       (panel || root).appendChild(mask);
@@ -10491,7 +10867,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (automationState.agentCreating) { toast('正在打开新任务…', false, root); return; }
         closePanelModal((panel || root).querySelector('#wbs-auto-examples-mask'));
         var mask = document.createElement('div'); mask.id = 'wbs-auto-examples-mask'; mask.className = 'wbs-modal-mask wbs-modal-mask-panel wbs-auto-dialog-mask';
-        mask.innerHTML = '<div class="wbs-modal wbs-auto-agent-modal" role="dialog" aria-modal="true" aria-labelledby="wbs-auto-examples-title"><div class="wbs-modal-title" id="wbs-auto-examples-title">让 WorkBuddy 帮我创建</div><p class="wbs-auto-agent-intro">描述触发时机和需要执行的操作，WorkBuddy 会生成任务并添加到自动化列表。</p><div class="wbs-auto-agent-input-head"><label for="wbs-auto-agent-prompt">自动化需求</label><div id="wbs-auto-examples"></div></div><textarea id="wbs-auto-agent-prompt" class="wbs-auto-agent-prompt" maxlength="6000" placeholder="例如：每次打开面板时，显示一条欢迎提示。"></textarea><div class="wbs-auto-agent-hint">将在新的 WorkBuddy 会话中创建</div><div class="wbs-modal-actions"><button class="wbs-modal-btn" data-auto-close type="button">取消</button><button class="wbs-modal-btn wbs-modal-ok" id="wbs-auto-agent-submit" type="button" disabled>交给 WorkBuddy 创建</button></div></div>';
+        mask.innerHTML = '<div class="wbs-modal wbs-auto-agent-modal" role="dialog" aria-modal="true" aria-labelledby="wbs-auto-examples-title"><div class="wbs-modal-title" id="wbs-auto-examples-title">让 ' + esc(WBS_BRAND) + ' 帮我创建</div><p class="wbs-auto-agent-intro">描述触发时机和需要执行的操作，' + esc(WBS_BRAND) + ' 会生成任务并添加到自动化列表。</p><div class="wbs-auto-agent-input-head"><label for="wbs-auto-agent-prompt">自动化需求</label><div id="wbs-auto-examples"></div></div><textarea id="wbs-auto-agent-prompt" class="wbs-auto-agent-prompt" maxlength="6000" placeholder="例如：每次打开面板时，显示一条欢迎提示。"></textarea><div class="wbs-auto-agent-hint">将在新的 ' + esc(WBS_BRAND) + ' 会话中创建</div><div class="wbs-modal-actions"><button class="wbs-modal-btn" data-auto-close type="button">取消</button><button class="wbs-modal-btn wbs-modal-ok" id="wbs-auto-agent-submit" type="button" disabled>交给 ' + esc(WBS_BRAND) + ' 创建</button></div></div>';
         mountAutomationModal(mask); renderExamples();
         var input = mask.querySelector('#wbs-auto-agent-prompt');
         var submit = mask.querySelector('#wbs-auto-agent-submit');
@@ -10521,7 +10897,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (typeof window.__wbsStartAutomationPicker === 'function') window.__wbsStartAutomationPicker();
         else toast('元素拾取器尚未加载', true, root);
       }
-      automationPane.innerHTML = '<div class="wbs-pcard wbs-auto-card"><div class="wbs-auto-toolbar"><div class="wbs-pcard-title">自动化<span class="wbs-pcard-sub" id="wbs-auto-count"></span></div><button type="button" class="wbs-auto-textbtn" id="wbs-auto-cap">自动化接口协议 V3</button><div class="wbs-auto-toolbar-actions"><div class="wbs-auto-normal-actions" id="wbs-auto-normal-actions"><button class="wbs-sess-bbtn wbs-auto-pick-btn is-loading" type="button" id="wbs-auto-discover" disabled>' + AUTO_DISCOVER_SVG + '<span>正在发现…</span></button><button class="wbs-sess-bbtn wbs-auto-pick-btn" type="button" id="wbs-auto-pick">' + AUTO_PICK_SVG + '<span>拾取元素</span></button><div class="wbs-auto-right-actions"><button class="wbs-sess-bbtn" type="button" id="wbs-auto-create">让 WorkBuddy 帮我创建</button><button class="wbs-sess-bbtn" type="button" id="wbs-auto-batch">批量操作</button></div></div><div class="wbs-auto-batch-actions" id="wbs-auto-batch-actions" style="display:none"><span class="wbs-auto-batch-count" id="wbs-auto-batch-count">已选 0</span><button class="wbs-sess-bbtn" type="button" id="wbs-auto-select-all">全选</button><button class="wbs-sess-bbtn" type="button" id="wbs-auto-export" disabled>' + EXPORT_ICON + '<span>导出</span></button><button class="wbs-sess-bbtn wbs-sess-delbtn" type="button" id="wbs-auto-batch-apply">' + TRASH_SVG + '<span>删除选中</span></button><button class="wbs-sess-bbtn" type="button" id="wbs-auto-batch-cancel">取消</button></div></div></div><div class="wbs-auto-list" id="wbs-auto-list"></div></div>';
+      automationPane.innerHTML = '<div class="wbs-pcard wbs-auto-card"><div class="wbs-auto-toolbar"><div class="wbs-pcard-title">自动化<span class="wbs-pcard-sub" id="wbs-auto-count"></span></div><button type="button" class="wbs-auto-textbtn" id="wbs-auto-cap">自动化接口协议 V3</button><div class="wbs-auto-toolbar-actions"><div class="wbs-auto-normal-actions" id="wbs-auto-normal-actions"><button class="wbs-sess-bbtn wbs-auto-pick-btn is-loading" type="button" id="wbs-auto-discover" disabled>' + AUTO_DISCOVER_SVG + '<span>正在发现…</span></button><button class="wbs-sess-bbtn wbs-auto-pick-btn" type="button" id="wbs-auto-pick">' + AUTO_PICK_SVG + '<span>拾取元素</span></button><div class="wbs-auto-right-actions"><button class="wbs-sess-bbtn" type="button" id="wbs-auto-create">让 ' + esc(WBS_BRAND) + ' 帮我创建</button><button class="wbs-sess-bbtn" type="button" id="wbs-auto-batch">批量操作</button></div></div><div class="wbs-auto-batch-actions" id="wbs-auto-batch-actions" style="display:none"><span class="wbs-auto-batch-count" id="wbs-auto-batch-count">已选 0</span><button class="wbs-sess-bbtn" type="button" id="wbs-auto-select-all">全选</button><button class="wbs-sess-bbtn" type="button" id="wbs-auto-export" disabled>' + EXPORT_ICON + '<span>导出</span></button><button class="wbs-sess-bbtn wbs-sess-delbtn" type="button" id="wbs-auto-batch-apply">' + TRASH_SVG + '<span>删除选中</span></button><button class="wbs-sess-bbtn" type="button" id="wbs-auto-batch-cancel">取消</button></div></div></div><div class="wbs-auto-list" id="wbs-auto-list"></div></div>';
       automationPane.querySelector('#wbs-auto-export').addEventListener('click', exportAutomationTasks);
       automationPane.querySelector('#wbs-auto-pick').addEventListener('click', startPicker);
       automationPane.querySelector('#wbs-auto-cap').addEventListener('click', showCapabilities);
@@ -10599,7 +10975,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var sessionsState = {
       uid: undefined, currentUid: '', range: 'all', minBytes: 0, totalBytes: null, list: [], selected: {}, wsExpanded: {}, accounts: [],
       batchMode: false, autoCopy: null, autoCopyAll: false, autoSyncAutomations: false, autoSyncAutomationsBusy: false, autoCopyJob: null, autoCopyPollTimer: null,
-      sharedPool: null, sharedPoolBusy: false, restoreBackupBusy: false,
+      sharedPool: null, sharedPoolBusy: false, restoreBackupBusy: false, ownership: null,
       searchQuery: '', searchResults: [], searchState: '', searchMode: '', searchIndexed: 0, searchSessions: 0, searchHitTotal: 0, searchTimer: null, searchSerial: 0, searching: false
     };
     function isTaskSessionRecordUI(s) {
@@ -10710,6 +11086,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<span class="wbs-sess-auto-all-label">共享会话池</span>' +
         '</button>' +
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-restore-backup" style="display:none" title="用最近一次共享池备份恢复会话数据">恢复备份</button>' +
+        '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-reclaim-owner" style="display:none" title="把归属其他账号的会话切回当前登录账号，不复制文件">切回当前账号</button>' +
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-batch">批量操作</button>' +
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-import" title="从加密文件导入会话">' + IMPORT_ICON + '<span>导入</span></button>' +
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-duplicates" title="检查重复同步副本">重复副本</button>' +
@@ -10750,7 +11127,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       wireSessionsPane();
       loadSessionAccounts();
       loadSessions();
-      setBuildInterval(refreshSessionsSilently, 5000);
+      // 低负载模式：心跳仍是 5 秒，实际刷新降到 15 秒（切开关立即生效）。
+      var sessionsSilentLastPoll = Date.now();
+      setBuildInterval(function () {
+        var now = Date.now();
+        if (now - sessionsSilentLastPoll < wbsLitePollGap(5000)) return;
+        sessionsSilentLastPoll = now;
+        refreshSessionsSilently();
+      }, 5000);
       loadAutomationSyncSetting();
       pollActiveSessionCopyJob();
       pollSessionExport();
@@ -10887,7 +11271,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!listEl) return;
       var silent = !!(options && options.silent);
       if (silent && (!canRefreshSessions() || sessionsState.loading)) return;
-      var snapshot = silent ? JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.autoCopyAll, sharedPoolUiStateKey(sessionsState.sharedPool)]) : null;
+      var snapshot = silent ? JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.autoCopyAll, sharedPoolUiStateKey(sessionsState.sharedPool), sessionsState.ownership]) : null;
       var serial = sessionsState.readSerial = (sessionsState.readSerial || 0) + 1;
       sessionsState.loading = true;
       if (!silent) listEl.innerHTML = '<div class="wbs-empty">加载中…</div>';
@@ -10897,10 +11281,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return api(url).then(function (d) {
         if (!alive || serial !== sessionsState.readSerial || (silent && !canRefreshSessions())) return;
         // A local rule toggle may finish before this older read returns.
-        if (silent && snapshot !== JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.autoCopyAll, sharedPoolUiStateKey(sessionsState.sharedPool)])) return;
+        if (silent && snapshot !== JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.autoCopyAll, sharedPoolUiStateKey(sessionsState.sharedPool), sessionsState.ownership])) return;
         var nextList = (d && d.sessions) || [];
         var nextAutoCopy = (d && d.autoCopy) || null;
-        if (silent && snapshot === JSON.stringify([nextList, d && d.totalBytes, nextAutoCopy, !!(d && d.autoCopyAll), sharedPoolUiStateKey(d && d.sharedPool)])) return;
+        if (silent && snapshot === JSON.stringify([nextList, d && d.totalBytes, nextAutoCopy, !!(d && d.autoCopyAll), sharedPoolUiStateKey(d && d.sharedPool), d && d.ownership])) return;
         // Capture at response time so scrolling during the request is retained.
         var listScroll = listEl.scrollTop, bodyScroll = body.scrollTop;
         // 任务会话（is_playground=1）保留在列表中，由渲染层归入「任务」分组展示与操作。
@@ -10909,6 +11293,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         sessionsState.autoCopy = nextAutoCopy;
         sessionsState.autoCopyAll = !!(d && d.autoCopyAll);
         sessionsState.sharedPool = (d && d.sharedPool) || { enabled: false };
+        sessionsState.ownership = (d && d.ownership) || null;
         if (!silent) {
           sessionsState.selected = {};
           sessionsState.wsExpanded = {};
@@ -10926,7 +11311,23 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         updateSessCount();
       }).catch(function (e) {
         if (!silent && alive && serial === sessionsState.readSerial) {
-          listEl.innerHTML = '<div class="wbs-empty">会话加载失败: ' + esc(e.message || e) + '</div>';
+          var needsReconnect = !!(e && e.payload && e.payload.needsClientReconnect);
+          listEl.innerHTML = '<div class="wbs-empty">会话加载失败: ' + esc(e.message || e) +
+            (needsReconnect ? '<br><button class="wbs-btn" id="wbs-sess-reconnect" type="button">重启客户端并恢复连接</button>' : '') +
+            '</div>';
+          var reconnectBtn = listEl.querySelector('#wbs-sess-reconnect');
+          if (reconnectBtn) reconnectBtn.addEventListener('click', function () {
+            if (!window.confirm('将重启客户端以恢复调试连接，未保存的编辑内容可能丢失。继续？')) return;
+            reconnectBtn.disabled = true;
+            reconnectBtn.textContent = '正在重启客户端…';
+            api('/api/client/relaunch', { method: 'POST' }).then(function () {
+              toast('已请求重启客户端，稍后会自动重新连接', false, root);
+            }).catch(function (error) {
+              reconnectBtn.disabled = false;
+              reconnectBtn.textContent = '重启客户端并恢复连接';
+              toast('重启客户端失败: ' + (error.message || error), true, root);
+            });
+          });
         }
       }).finally(function () {
         if (serial === sessionsState.readSerial) sessionsState.loading = false;
@@ -11103,6 +11504,71 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
     }
 
+    // 共享池开启后，如果会话仍挂在旧账号（例如在 WorkBuddy/CodeBuddy 原生界面
+    // 切过账号），当前账号会看到空列表。这里提供一次显式修复：把归属切回当前账号。
+    function reclaimSharedPoolOwnership() {
+      if (sessionsState.sharedPoolBusy) return;
+      sessionsState.sharedPoolBusy = true;
+      var listEl = sessionsPane && sessionsPane.querySelector('#wbs-sess-list');
+      if (listEl) listEl.innerHTML = '<div class="wbs-empty">正在把会话归属切回当前账号…</div>';
+      api('/api/sessions/shared-pool', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'reclaim' }),
+      }).then(function (result) {
+        if (!result || !result.ok) throw new Error((result && result.error) || '归属切换失败');
+        var migrated = result.migrated || {};
+        toast('已把 ' + (migrated.sessions || 0) + ' 个会话切回当前账号', false, root);
+        return loadSessions({});
+      }).catch(function (error) {
+        // 409 里的结构化字段就是用户下一步该做什么：needsClientReconnect 要先恢复
+        // 客户端连接，recoveryRequired 要先恢复备份。只显示一条通用失败会让用户
+        // 反复点「重试」，永远走不出迁移未完成的状态。
+        var payload = error && error.payload && typeof error.payload === 'object' ? error.payload : {};
+        var needsReconnect = payload.needsClientReconnect === true;
+        var recoveryRequired = payload.recoveryRequired === true;
+        var message = (error && error.message) || String(error);
+        var hint = needsReconnect
+          ? '客户端调试连接不可用，请先重启客户端，再点「切回当前账号」。'
+          : recoveryRequired
+            ? '上次迁移未完成，请先点工具栏的「恢复备份」完成恢复。'
+            : '';
+        toast('切回当前账号失败: ' + message, true, root);
+        if (listEl) {
+          listEl.innerHTML = '<div class="wbs-empty">切回当前账号失败: ' + esc(message) +
+            (hint ? '<br>' + esc(hint) : '') +
+            '<br><button class="wbs-btn" id="wbs-sess-reclaim" type="button">重试</button>' +
+            (needsReconnect ? '<button class="wbs-btn" id="wbs-sess-reclaim-relaunch" type="button">重启客户端</button>' : '') +
+            (recoveryRequired ? '<button class="wbs-btn" id="wbs-sess-reclaim-restore" type="button">恢复备份</button>' : '') +
+            '</div>';
+          var retry = listEl.querySelector('#wbs-sess-reclaim');
+          if (retry) retry.addEventListener('click', reclaimSharedPoolOwnership);
+          var relaunch = listEl.querySelector('#wbs-sess-reclaim-relaunch');
+          if (relaunch) relaunch.addEventListener('click', function () {
+            if (!window.confirm('将重启客户端以恢复调试连接，未保存的编辑内容可能丢失。继续？')) return;
+            relaunch.disabled = true;
+            relaunch.textContent = '正在重启客户端…';
+            api('/api/client/relaunch', { method: 'POST' }).then(function () {
+              toast('已请求重启客户端，稍后会自动重新连接', false, root);
+            }).catch(function (restartError) {
+              relaunch.disabled = false;
+              relaunch.textContent = '重启客户端';
+              toast('重启客户端失败: ' + (restartError.message || restartError), true, root);
+            });
+          });
+          var restore = listEl.querySelector('#wbs-sess-reclaim-restore');
+          if (restore) restore.addEventListener('click', function () {
+            var button = sessionsPane && sessionsPane.querySelector('#wbs-sess-restore-backup');
+            if (button) button.click();
+            else toast('请在共享会话池设置中使用「恢复备份」', true, root);
+          });
+        }
+      }).finally(function () {
+        sessionsState.sharedPoolBusy = false;
+        if (typeof updateSharedPoolButton === 'function') updateSharedPoolButton();
+      });
+    }
+
     // 按空间分组渲染：每个空间默认显示 INIT 条，可一次展开全部。
     function renderSessions() {
       var listEl = sessionsPane.querySelector('#wbs-sess-list');
@@ -11112,7 +11578,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (typeof updateAutomationSyncButton === 'function') updateAutomationSyncButton();
       if (typeof updateSharedPoolButton === 'function') updateSharedPoolButton();
       if (!filteredSessions().length) {
-        listEl.innerHTML = '<div class="wbs-empty">当前筛选下没有会话</div>';
+        var ownership = sessionsState.ownership;
+        var mismatch = !!(ownership && ownership.mismatch && isSharedPoolEnabledUI());
+        if (mismatch) {
+          listEl.innerHTML = '<div class="wbs-empty">当前账号没有会话，检测到 ' + esc(String(ownership.otherTotal || 0)) +
+            ' 个会话归属其他账号。共享会话池可以把它们切回当前账号。<br>' +
+            '<button class="wbs-btn" id="wbs-sess-reclaim" type="button">切回当前账号</button></div>';
+          var reclaimBtn = listEl.querySelector('#wbs-sess-reclaim');
+          if (reclaimBtn) reclaimBtn.addEventListener('click', reclaimSharedPoolOwnership);
+        } else {
+          listEl.innerHTML = '<div class="wbs-empty">当前筛选下没有会话</div>';
+        }
         updateSessionSummary(countEl);
         return;
       }
@@ -11265,6 +11741,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           ? '共享池已开启，自动同步已停用；点击关闭（不会改动会话数据）'
           : '所有账号共用同一套会话和工作区，切换账号时只转移归属，不复制文件'));
       updateRestoreBackupButton();
+      var reclaimBtn = sessionsPane.querySelector('#wbs-sess-reclaim-owner');
+      if (reclaimBtn) {
+        reclaimBtn.style.display = enabled ? '' : 'none';
+        reclaimBtn.disabled = !!sessionsState.batchMode || !!sessionsState.sharedPoolBusy || !!sessionsState.restoreBackupBusy;
+      }
     }
     function updateRestoreBackupButton() {
       if (!sessionsPane) return;
@@ -11446,12 +11927,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var okBtn = sessionsPane.querySelector('#wbs-sess-modal-ok');
       var cancelBtn = sessionsPane.querySelector('#wbs-sess-modal-cancel');
       if (!titleEl || !body || !okBtn || !cancelBtn) return;
+      // 备份的库名与流程随客户端不同：WorkDaddy 备份 workbuddy.db 并做历史副本
+      // 去重；CodeDaddy 备份 codebuddy.db，会话正文按账号目录存放，没有副本可去重。
+      var poolDbName = CAPS.poolDbName || 'workbuddy.db';
+      var clientName = CAPS.clientName || 'WorkBuddy';
+      var hasDedupe = CAPS.poolDedupe !== false;
       titleEl.textContent = '开启共享会话池';
       body.innerHTML =
         '<div>' + esc('开启后，所有账号共用同一套会话和工作区：切换账号只转移会话归属，不复制文件，磁盘只保留一份。') + '</div>' +
-        '<div>' + esc('开启前会备份 workbuddy.db 和 meta.json，并始终只保留最新一份备份（重复开启会覆盖旧备份）。随后合并历史同步产生的重复副本（每组保留一份），并删除其余副本的数据库记录和消息文件；如出现异常，可用「恢复备份」还原。') + '</div>' +
-        '<div>' + esc('同一项目路径下由多个账号产生的重复工作区也会自动合并，保留一条并重新关联会话。') + '</div>' +
-        '<div>' + esc('分支副本会保留为独立会话；WorkBuddy 云端可能看到会话在不同账号间转移，属预期行为。如果云端同步异常，可用备份恢复。') + '</div>' +
+        '<div>' + esc('开启前会备份 ' + poolDbName + ' 和 meta.json，并始终只保留最新一份备份（重复开启会覆盖旧备份）。' +
+          (hasDedupe
+            ? '随后合并历史同步产生的重复副本（每组保留一份），并删除其余副本的数据库记录和消息文件；如出现异常，可用「恢复备份」还原。'
+            : '随后把现有会话的归属迁到当前账号，会话正文随归属一起移动到该账号目录；如出现异常，可用「恢复备份」还原。')) + '</div>' +
+        (hasDedupe
+          ? '<div>' + esc('同一项目路径下由多个账号产生的重复工作区也会自动合并，保留一条并重新关联会话。') + '</div>'
+          : '') +
+        '<div>' + esc('分支副本会保留为独立会话；' + clientName + ' 云端可能看到会话在不同账号间转移，属预期行为。如果云端同步异常，可用备份恢复。') + '</div>' +
         '<div>' + esc('开启后，自动同步所有会话和会话复制操作将停用。') + '</div>';
       okBtn.textContent = '备份并开启';
       okBtn.disabled = false;
@@ -11476,8 +11967,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var size = Number(backup.bytes) > 0 ? sessionCopySizeText(Number(backup.bytes)) : '';
       titleEl.textContent = '恢复共享池备份';
       body.innerHTML =
-        '<div>' + esc('将用 ' + label + (size ? '（' + size + '）' : '') + ' 的备份覆盖当前 workbuddy.db 会话数据库。') + '</div>' +
-        '<div>' + esc('恢复前会自动关闭 WorkBuddy，恢复完成后自动重新打开；期间请勿手动启动客户端。') + '</div>' +
+        '<div>' + esc('将用 ' + label + (size ? '（' + size + '）' : '') + ' 的备份覆盖当前 ' + (CAPS.poolDbName || 'workbuddy.db') + ' 会话数据库。') + '</div>' +
+        '<div>' + esc('恢复前会自动关闭 ' + (CAPS.clientName || 'WorkBuddy') + '，恢复完成后自动重新打开；期间请勿手动启动客户端。') + '</div>' +
         '<div>' + esc('恢复会同时关闭共享会话池，并还原开启前的自动同步配置；账号列表和其他设置不受影响。') + '</div>' +
         '<div>' + esc('当前数据库会先做临时快照，恢复失败会自动回滚，不会丢失现有数据。') + '</div>';
       okBtn.textContent = '恢复并重启';
@@ -11820,6 +12311,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         restoreBackupBtn.addEventListener('click', function () {
           if (sessionsState.sharedPoolBusy || sessionsState.restoreBackupBusy) return;
           confirmRestoreBackup();
+        });
+      }
+      var reclaimOwnerBtn = sessionsPane.querySelector('#wbs-sess-reclaim-owner');
+      if (reclaimOwnerBtn) {
+        reclaimOwnerBtn.addEventListener('click', function () {
+          if (sessionsState.sharedPoolBusy || sessionsState.restoreBackupBusy) return;
+          if (!window.confirm('将把共享池里归属其他账号的会话切回当前登录账号（只改归属，不复制文件）。继续？')) return;
+          reclaimSharedPoolOwnership();
         });
       }
       // 时间 Segment 组件
@@ -12936,7 +13435,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!themePane) return;
       themePane.dataset.built = '1';
       var codeBuddyTheme = CAPS.nativeComposer;
-      themePane.innerHTML =
+      // 壁纸层的差异走能力开关（profiles.js 的 differences.videoWallpaper），不复用主题开关：
+      // CodeDaddy 跟宿主主题，没有壁纸/视频壁纸，所以壁纸卡与低负载说明都要少提这一项。
+      var hasVideoWallpaper = CAPS.videoWallpaper !== false;
+      // 分块拼接：头像/壁纸只属于 WorkBuddy；悬浮机器人、主题外观、低负载模式四个产品都要有。
+      // 注意不要把这些共用卡片继续塞进 `codeBuddyTheme ? ... : ...` 的 else 分支，
+      // 否则 CodeDaddy 会静默丢掉整块 UI（曾经把低负载模式吞掉过一次）。
+      var avatarCard =
         (codeBuddyTheme ? '' : '<div class="wbs-pcard wbs-avatar-card">' +
         '<div class="wbs-pcard-title">头像</div>' +
         '<div class="wbs-avatar-row">' +
@@ -12947,7 +13452,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<button class="wbs-avatar-add" id="wbs-avatar-upload" type="button" title="添加头像" aria-label="添加头像"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>' +
         '<input type="file" id="wbs-avatar-file" accept="image/png,image/jpeg,image/webp" style="display:none">' +
         '</div>' +
-        '</div>') +
+        '</div>');
+      var fabCard =
         '<div class="wbs-pcard wbs-fab-settings">' +
         '<div class="wbs-pcard-title">悬浮机器人</div>' +
         '<div class="wbs-theme-seg wbs-robot-seg" role="radiogroup" aria-label="机器人外观">' +
@@ -12959,14 +13465,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<div class="wbs-ask-row">' +
         '<label class="wbs-ask-label" for="wbs-fab-auto-dock">自动贴边<span class="wbs-ask-hint">闲置 5 秒后收起，鼠标靠近即展开</span></label>' +
         '<label class="wbs-switch"><input type="checkbox" id="wbs-fab-auto-dock"><span class="wbs-switch-slider"></span></label>' +
-        '</div></div>' +
+        '</div></div>';
+      var themeCard =
         (codeBuddyTheme ? '<div class="wbs-pcard" id="wbs-native-theme-card">' +
         '<div class="wbs-pcard-title">主题外观</div>' +
         '<div class="wbs-theme-seg" id="wbs-theme-seg" role="radiogroup" aria-label="主题外观">' +
         '<label class="wbs-theme-opt wbs-theme-option" title="跟随操作系统的深浅色模式自动切换"><input type="radio" name="wbs-theme" value="system"><span>跟随系统</span></label>' +
         '<label class="wbs-theme-opt wbs-theme-option"><input type="radio" name="wbs-theme" value="default"><span>浅色</span></label>' +
         '<label class="wbs-theme-opt wbs-theme-option"><input type="radio" name="wbs-theme" value="dark"><span>深色</span></label>' +
-        '</div></div>' : '<div class="wbs-pcard">' +
+        '</div><div class="wbs-theme-status" id="wbs-theme-status" role="status" aria-live="polite"></div></div>' : '<div class="wbs-pcard">' +
         '<div class="wbs-theme-takeover-row">' +
         '<div class="wbs-pcard-title">接管主题</div>' +
         '<label class="wbs-switch"><input type="checkbox" id="wbs-theme-takeover" checked aria-label="接管主题"><span class="wbs-switch-slider"></span></label></div>' +
@@ -12979,9 +13486,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<label class="wbs-theme-opt wbs-theme-option"><input type="radio" name="wbs-theme" value="eye-care"><span>护眼绿</span></label>' +
         '<label class="wbs-theme-opt wbs-theme-option"><input type="radio" name="wbs-theme" value="cyber-purple"><span>赛博紫</span></label>' +
         '<label class="wbs-theme-opt wbs-theme-option"><input type="radio" name="wbs-theme" value="nebula"><span>毛玻璃</span></label>' +
-        '</div></div>' +
-        '</div>') +
-        (codeBuddyTheme ? '' : '<div class="wbs-pcard wbs-wallpaper-card wbs-theme-managed" id="wbs-wallpaper-card" style="display:none">' +
+        '</div><div class="wbs-theme-status" id="wbs-theme-status" role="status" aria-live="polite"></div></div>' +
+        '</div>');
+      // 壁纸、文字阴影依赖 WorkBuddy 的主题接管；CodeDaddy 跟随宿主深浅色，不提供这一组。
+      var wallpaperCard =
+        (hasVideoWallpaper ? '<div class="wbs-pcard wbs-wallpaper-card wbs-theme-managed" id="wbs-wallpaper-card" style="display:none">' +
         '<div class="wbs-pcard-title">壁纸</div>' +
         '<div class="wbs-bg-source">' +
         '<button class="wbs-bg-src active" type="button" data-src="official">' + WBS_BRAND + ' 壁纸</button>' +
@@ -13033,7 +13542,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<div class="wbs-ask-row">' +
         '<label class="wbs-ask-label" for="wbs-text-shadow">消息文字阴影<span class="wbs-ask-hint">增强壁纸上的消息文字辨识度</span></label>' +
         '<label class="wbs-switch"><input type="checkbox" id="wbs-text-shadow" checked disabled><span class="wbs-switch-slider"></span></label>' +
-        '</div></div>');
+        '</div></div>' : '');
+      // 低负载模式：与主题接管无关，四个产品（含 CodeDaddy）都必须有，只能手动开关。
+      // 文案四个产品保持一致：行为完全一致，不按宿主再分叉。
+      var liteCard =
+        '<div class="wbs-pcard wbs-lite-card">' +
+        '<div class="wbs-ask-row">' +
+        '<label class="wbs-ask-label" for="wbs-lite-mode">低负载模式</label>' +
+        '<label class="wbs-switch"><input type="checkbox" id="wbs-lite-mode" aria-describedby="wbs-lite-help"><span class="wbs-switch-slider"></span></label>' +
+        '</div>' +
+        '<div class="wbs-pcard-sub" id="wbs-lite-help">关闭毛玻璃，动画与视频壁纸，后台轮询降低频率</div>' +
+        '</div>';
+      themePane.innerHTML = avatarCard + fabCard + themeCard + wallpaperCard + liteCard;
       wireThemePane();
       if (!codeBuddyTheme) applyAvatar();
     }
@@ -13233,17 +13753,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           '<div class="wbs-update-progress" id="wbs-update-progress" style="display:none" role="status" aria-live="polite"></div>' +
           '<div class="wbs-update-bar" id="wbs-update-bar" style="display:none;height:6px;border-radius:3px;background:color-mix(in srgb,var(--wb-button-primary-bg,#1f1f1f) 22%,transparent);overflow:hidden;margin-top:8px"><i id="wbs-update-bar-fill" style="display:block;height:100%;width:0;border-radius:3px;background:var(--wb-button-primary-bg,#1f1f1f);transition:width .6s ease"></i></div>' +
         '</div>' +
-        '<div class="wbs-pcard wbs-settings-card" id="wbs-service-card">' +
-          '<div class="wbs-settings-row">' +
-            '<span class="wbs-pcard-title">后台服务</span>' +
-            '<button type="button" class="wbs-modal-btn" id="wbs-service-stop-btn">停止后台服务</button>' +
-          '</div>' +
-          '<div class="wbs-pcard-sub" id="wbs-service-status">客户端完全退出 2 分钟后自动停止，也可在此立即停止；下次双击 ' + esc(WBS_BRAND) + ' 快捷方式会重新启动。</div>' +
-        '</div>' +
         '<div class="wbs-pcard wbs-about-hero">' +
           '<div class="wbs-about-name-row"><span class="wbs-about-brand"><img class="wbs-about-logo" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMDI0IiBoZWlnaHQ9IjEwMjQiIHZpZXdCb3g9IjAgMCAxMDI0IDEwMjQiIGZpbGw9Im5vbmUiPgogIDwhLS0gU3F1YXJlIG1hc3RlciwgYmFzZWQgb24gdGhlIHdlYnNpdGUncyBvcmlnaW5hbCBmbG9hdGluZyByb2JvdC4gLS0+CiAgPGRlZnM+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImJhY2tncm91bmQiIHgxPSIxNjAiIHkxPSIwIiB4Mj0iODkwIiB5Mj0iMTEwMCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjMzQzNjNkIi8+PHN0b3Agb2Zmc2V0PSIuNSIgc3RvcC1jb2xvcj0iIzE3MTgxZCIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzA1MDUwNiIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0ic2hlbGwtc2lkZSIgeDE9IjQ5MCIgeTE9IjMxNSIgeDI9Ijg4NSIgeTI9IjkxMCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjZTNlNmRhIi8+PHN0b3Agb2Zmc2V0PSIuNDgiIHN0b3AtY29sb3I9IiNiNWJkYWUiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiM4Yjk3ODUiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgICA8cmFkaWFsR3JhZGllbnQgaWQ9InNoZWxsIiBjeD0iMCIgY3k9IjAiIHI9IjEiIGdyYWRpZW50VHJhbnNmb3JtPSJ0cmFuc2xhdGUoMzAxIDM5MSkgcm90YXRlKDQ4KSBzY2FsZSg3NjIgOTA5KSIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjZmZmZWY3Ii8+PHN0b3Agb2Zmc2V0PSIuNDgiIHN0b3AtY29sb3I9IiNlZWVlZTkiLz48c3RvcCBvZmZzZXQ9Ii44MyIgc3RvcC1jb2xvcj0iI2RjZTBkNCIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iI2I3YzBhYyIvPgogICAgPC9yYWRpYWxHcmFkaWVudD4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iYW50ZW5uYSIgeDE9IjQ2MSIgeTE9IjE1NyIgeDI9IjUwNiIgeTI9IjMxMiIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjZmZmZWY3Ii8+PHN0b3Agb2Zmc2V0PSIuNiIgc3RvcC1jb2xvcj0iI2VlZWVlOSIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iI2JhYzNiMCIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iZXllcyIgeDE9IjI4MCIgeTE9IjQyMCIgeDI9IjU1OCIgeTI9IjYxMCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjNDY1NDQzIi8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjNjg3MjY3Ii8+CiAgICA8L2xpbmVhckdyYWRpZW50PgogICAgPGxpbmVhckdyYWRpZW50IGlkPSJyaW0iIHgxPSIzMTEiIHkxPSIyOTUiIHgyPSI3OTYiIHkyPSI4NzgiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj4KICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iI2ZmZiIgc3RvcC1vcGFjaXR5PSIuODUiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNmZmYiIHN0b3Atb3BhY2l0eT0iLjA0Ii8+CiAgICA8L2xpbmVhckdyYWRpZW50PgogICAgPGZpbHRlciBpZD0icm9ib3Qtc2hhZG93IiB4PSItMzAlIiB5PSItMzAlIiB3aWR0aD0iMTcwJSIgaGVpZ2h0PSIxODAlIj4KICAgICAgPGZlRHJvcFNoYWRvdyBkeD0iOCIgZHk9IjI3IiBzdGREZXZpYXRpb249IjIyIiBmbG9vZC1jb2xvcj0iIzI0MzMxZiIgZmxvb2Qtb3BhY2l0eT0iLjI1Ii8+CiAgICA8L2ZpbHRlcj4KICA8L2RlZnM+CiAgPGRlZnM+PGNsaXBQYXRoIGlkPSJhcHAtbWFzayI+PHBhdGggZD0iTTM2MCAwSDY2NEM3OTAgMCA4NTMgMCA5MDEgMjRDOTQ0IDQ2IDk3OCA4MCAxMDAwIDEyM0MxMDI0IDE3MSAxMDI0IDIzNCAxMDI0IDM2MFY2NjRDMTAyNCA3OTAgMTAyNCA4NTMgMTAwMCA5MDFDOTc4IDk0NCA5NDQgOTc4IDkwMSAxMDAwQzg1MyAxMDI0IDc5MCAxMDI0IDY2NCAxMDI0SDM2MEMyMzQgMTAyNCAxNzEgMTAyNCAxMjMgMTAwMEM4MCA5NzggNDYgOTQ0IDI0IDkwMUMwIDg1MyAwIDc5MCAwIDY2NFYzNjBDMCAyMzQgMCAxNzEgMjQgMTIzQzQ2IDgwIDgwIDQ2IDEyMyAyNEMxNzEgMCAyMzQgMCAzNjAgMFoiLz48L2NsaXBQYXRoPjwvZGVmcz4KICA8ZyBjbGlwLXBhdGg9InVybCgjYXBwLW1hc2spIj4KICA8cmVjdCB3aWR0aD0iMTAyNCIgaGVpZ2h0PSIxMDI0IiBmaWxsPSJ1cmwoI2JhY2tncm91bmQpIi8+CiAgPCEtLSBLZWVwIHRoZSBjb21wYWN0IHJvdW5kZWQtc3F1YXJlIHNoZWxsLCBzaW5nbGUgYW50ZW5uYSwgYW5kIHR3byB1cHJpZ2h0IGV5ZXMuIC0tPgogIDxnIHRyYW5zZm9ybT0icm90YXRlKDggNTEyIDU0MCkiIGZpbHRlcj0idXJsKCNyb2JvdC1zaGFkb3cpIj4KICAgIDxyZWN0IHg9IjQ0OCIgeT0iMjAxIiB3aWR0aD0iNDciIGhlaWdodD0iMTI0IiByeD0iMjMuNSIgZmlsbD0idXJsKCNhbnRlbm5hKSIvPgogICAgPGNpcmNsZSBjeD0iNDcxLjUiIGN5PSIxODgiIHI9IjQyIiBmaWxsPSJ1cmwoI2FudGVubmEpIi8+CiAgICA8cmVjdCB4PSIxNTUiIHk9IjMxNCIgd2lkdGg9IjcyNSIgaGVpZ2h0PSI2MDQiIHJ4PSIxNTUiIGZpbGw9InVybCgjc2hlbGwtc2lkZSkiLz4KICAgIDxyZWN0IHg9IjExNiIgeT0iMjkyIiB3aWR0aD0iNzIwIiBoZWlnaHQ9IjYwNCIgcng9IjE1NCIgZmlsbD0idXJsKCNzaGVsbCkiLz4KICAgIDxyZWN0IHg9IjEyMCIgeT0iMjk2IiB3aWR0aD0iNzEyIiBoZWlnaHQ9IjU5NiIgcng9IjE1MCIgc3Ryb2tlPSJ1cmwoI3JpbSkiIHN0cm9rZS13aWR0aD0iOCIvPgogICAgPCEtLSBTaGlmdCB0aGUgb3JpZ2luYWwgZXllcyB1cCBhbmQgbGVmdCBpbnN0ZWFkIG9mIGNoYW5naW5nIHRoZSBjaGFyYWN0ZXIuIC0tPgogICAgPHJlY3QgeD0iMjU5IiB5PSI0MzAiIHdpZHRoPSI5OSIgaGVpZ2h0PSIxNTgiIHJ4PSI0OS41IiBmaWxsPSIjZmZmIiBmaWxsLW9wYWNpdHk9Ii42Ii8+CiAgICA8cmVjdCB4PSIyNTkiIHk9IjQyNSIgd2lkdGg9Ijk5IiBoZWlnaHQ9IjE1OCIgcng9IjQ5LjUiIGZpbGw9InVybCgjZXllcykiLz4KICAgIDxyZWN0IHg9IjQ2OSIgeT0iNDMwIiB3aWR0aD0iMTA4IiBoZWlnaHQ9IjE2MiIgcng9IjU0IiBmaWxsPSIjZmZmIiBmaWxsLW9wYWNpdHk9Ii42Ii8+CiAgICA8cmVjdCB4PSI0NjkiIHk9IjQyNSIgd2lkdGg9IjEwOCIgaGVpZ2h0PSIxNjIiIHJ4PSI1NCIgZmlsbD0idXJsKCNleWVzKSIvPgogIDwvZz4KICA8L2c+Cjwvc3ZnPgo=" alt="" width="32" height="32"><span class="wbs-about-name" id="wbs-about-name">' + WBS_BRAND + '</span></span><span class="wbs-about-ver" id="wbs-about-ver">' + esc('') + '</span></div>' +
           '<span class="wbs-about-badge" id="wbs-about-badge">本机回环 CDP 注入 · 不改官方安装包</span>' +
-          '<div class="wbs-about-desc">WorkBuddy 桌面端增强助手 ' + esc(WBS_BRAND) + ' 修复更新分支：多账号独立备份、点切即用；免打扰模式让 AI 无人值守跑长任务；跨账号会话迁移、异常中断自动续接；暂存/快捷提示词；毛玻璃主题与更多实用功能，账号与配置全部留在本机。本机回环 CDP 注入</div>' +
+          '<div class="wbs-about-desc">' + esc(WBS_BRAND) + '：本机回环 CDP 注入的桌面端增强助手。多账号独立备份、点切即用；免打扰模式让 AI 无人值守跑长任务；跨账号会话迁移、异常中断自动续接；暂存/快捷提示词；主题外观与更多实用功能，账号与配置全部留在本机。</div>' +
           '<div class="wbs-about-support">' +
             '<span class="wbs-about-support-text" title="如果 ' + escAttr(WBS_BRAND) + ' 对你有帮助，欢迎在 GitHub 点个 Star。你的支持会让这个小项目持续更新。">如果 ' + esc(WBS_BRAND) + ' 对你有帮助，欢迎在 GitHub 点个 Star。你的支持会让这个小项目持续更新。</span>' +
             '<a class="wbs-about-feedback" id="wbs-about-issues" href="https://github.com/M87shaonv/workdaddy-M87/issues" target="_blank" rel="noopener" title="去 GitHub Issues 反馈问题">' +
@@ -13312,6 +13825,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var issues = aboutPane.querySelector('#wbs-about-issues');
         if (issues && d.repository) issues.href = d.repository.replace(/\/$/, '') + '/issues';
       }).catch(function () {});
+      // 上次更新在重启途中被打断（页面重载/客户端重启）：服务身份已变就补一次完成态。
+      resumePendingUpdateCheck();
       // 语言切换 Segmented 控件：随关于页构建，与主题/会话页分段外观一致
       var langSeg = aboutPane.querySelector('.wbs-lang-seg');
       if (langSeg) {
@@ -13339,33 +13854,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       acRenderMonitorLogModal();
       var updateCheckBtn = aboutPane.querySelector('#wbs-update-check-btn');
       if (updateCheckBtn) updateCheckBtn.addEventListener('click', function () { checkForUpdate(true); });
-      wireServiceStop();
       // 打开关于页时强制刷新一次，确保启动检查后构建的卡片能显示结果。
       checkForUpdate(true);
-    }
-
-    function wireServiceStop() {
-      var btn = aboutPane.querySelector('#wbs-service-stop-btn');
-      var status = aboutPane.querySelector('#wbs-service-status');
-      if (!btn) return;
-      btn.addEventListener('click', function () {
-        if (btn.disabled) return;
-        var ok = window.confirm('停止后台服务会结束 ' + WBS_BRAND + ' 的注入与账号切换，面板随客户端刷新后失效。\n\n之后双击 ' + WBS_BRAND + ' 快捷方式即可重新启动。确定停止？');
-        if (!ok) return;
-        btn.disabled = true;
-        btn.textContent = '正在停止…';
-        if (status) status.textContent = '正在结束后台服务…';
-        api('/api/shutdown', { method: 'POST' }).then(function (d) {
-          if (!d || !d.ok) throw new Error((d && d.error) || '停止失败');
-          btn.textContent = '已停止';
-          if (status) status.textContent = '后台服务已停止。客户端仍可继续使用，但本面板的账号切换/自动化会暂停；双击快捷方式可恢复。';
-        }).catch(function (e) {
-          btn.disabled = false;
-          btn.textContent = '停止后台服务';
-          if (status) status.textContent = '停止失败：' + ((e && e.message) || e);
-          try { toast('停止后台服务失败：' + ((e && e.message) || e), true, root); } catch (_) {}
-        });
-      });
     }
 
     function wireClientTempCleanup() {
@@ -13505,6 +13995,112 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 是否有更新流程正在跑（下载/安装期间重开面板不要再把卡片重置掉）。
     var updatePollTimer = null;
     var updateInProgress = false;
+    // 更新完成后端进程会变（pid / startedAt / buildId 任一变化），但版本号可能不变：
+    // 同版本重建包、重新发布同号补丁、或本地版本已经高于远端时，只比版本号会把
+    // 「已就绪」误判成「还在重启」，界面就一直停在「启动较慢，请稍候…」直到 120 秒超时。
+    // 这里把点击安装前的 daemon 身份写进 localStorage，重启后（页面重载也一样）用
+    // 新身份比对，能可靠收尾。
+    var UPDATE_PENDING_KEY = 'workdaddy.update.pending.' + PROFILE_ID;
+    function readUpdatePending() {
+      try {
+        var raw = localStorage.getItem(UPDATE_PENDING_KEY);
+        if (!raw) return null;
+        var value = JSON.parse(raw);
+        if (!value || typeof value !== 'object') return null;
+        // 超过 30 分钟的残留直接丢弃，避免几天前的失败记录影响下一次更新。
+        if (!value.at || Date.now() - value.at > 30 * 60 * 1000) { localStorage.removeItem(UPDATE_PENDING_KEY); return null; }
+        return value;
+      } catch (_) { return null; }
+    }
+    function writeUpdatePending(status) {
+      try {
+        var s = status || {};
+        localStorage.setItem(UPDATE_PENDING_KEY, JSON.stringify({
+          pid: Number(s.pid) || 0,
+          startedAt: Number(s.startedAt) || 0,
+          buildId: s.buildId || '',
+          version: s.version || '',
+          at: Date.now(),
+        }));
+      } catch (_) {}
+    }
+    function clearUpdatePending() {
+      try { localStorage.removeItem(UPDATE_PENDING_KEY); } catch (_) {}
+    }
+    // 只认「换了一个进程」这种硬证据：pid / 启动时刻 / 构建号。版本号变化作为兜底，
+    // 因为老 daemon 可能不返回 pid。
+    function updateServiceReplaced(status, before) {
+      if (!status || !before) return false;
+      if (before.pid && status.pid && Number(status.pid) !== Number(before.pid)) return true;
+      if (before.startedAt && status.startedAt && Number(status.startedAt) !== Number(before.startedAt)) return true;
+      if (before.buildId && status.buildId && status.buildId !== before.buildId) return true;
+      // 版本号仅作兜底（便携替换可能复用同一启动桩），构建号/进程证据优先。
+      if (before.version && status.version && before.version !== status.version) return true;
+      return false;
+    }
+    // 页面在更新途中被重载（客户端重启、面板刷新）时，轮询状态全丢，界面会退回
+    // 「检查更新」。这里用落盘的安装前身份对比当前服务：真换了进程就显示已完成，
+    // 别让用户以为更新没发生而重复安装同一个包。
+    function resumePendingUpdateCheck() {
+      var pending = readUpdatePending();
+      if (!pending || !aboutPane) return;
+      api('/api/update-status').then(function (s) {
+        if (!s || !s.ok) return;
+        var card = aboutPane.querySelector('#wbs-update-card');
+        var title = aboutPane.querySelector('#wbs-update-title');
+        var notes = aboutPane.querySelector('#wbs-update-notes');
+        var btn = aboutPane.querySelector('#wbs-update-btn');
+        var bar = aboutPane.querySelector('#wbs-update-bar');
+        var prog = aboutPane.querySelector('#wbs-update-progress');
+        function showInstalling(status) {
+          if (card) card.style.display = '';
+          if (bar) bar.style.display = 'none';
+          if (btn) { btn.style.display = ''; btn.disabled = true; btn.textContent = '安装中…'; }
+          if (title) title.textContent = '正在安装新版本…';
+          if (notes) notes.textContent = '更新脚本仍在运行（尝试 ID：' + (status.attemptId || pending.pid || '未知') + '），请勿重复安装';
+          if (prog) { prog.style.display = ''; prog.textContent = status.applyStage ? '当前阶段：' + status.applyStage : '正在等待安装回执…'; }
+        }
+        // 面板在安装途中被刷新/重开：后台尝试仍在进行，必须重新附着，绝不能
+        // 回到「检查更新」让用户再启动一次安装器。
+        if (s.status === 'installing' && s.attemptId) {
+          showInstalling(s);
+          var attachedAt = Date.now();
+          var timer = setInterval(function () {
+            api('/api/update-status').then(function (st) {
+              if (!st || !st.ok) return;
+              if (st.status === 'installing') {
+                if (prog) prog.textContent = (st.applyStage ? '当前阶段：' + st.applyStage : '正在等待安装回执…') + '（已等待 ' + Math.round((Date.now() - attachedAt) / 1000) + ' 秒）';
+                return;
+              }
+              clearInterval(timer);
+              if (st.status === 'error') {
+                clearUpdatePending();
+                if (title) title.textContent = '更新失败';
+                if (notes) notes.textContent = st.error || st.message || '安装失败，请查看更新日志';
+                if (btn) { btn.disabled = false; btn.textContent = '重新检查更新'; }
+                return;
+              }
+              if (st.status === 'done' || updateServiceReplaced(st, pending)) {
+                clearUpdatePending();
+                if (title) title.textContent = '更新完成';
+                if (notes) notes.textContent = '已升级到 v' + (st.version || '') + '，当前运行的是新版本';
+                if (btn) btn.style.display = 'none';
+                if (prog) prog.style.display = 'none';
+              }
+            }).catch(function () {});
+          }, 3000);
+          return;
+        }
+        if (s.status !== 'done' && !updateServiceReplaced(s, pending)) return;
+        clearUpdatePending();
+        if (card) card.style.display = '';
+        if (title) title.textContent = '更新完成';
+        if (notes) notes.textContent = '已升级到 v' + (s.version || '') + '，当前运行的是新版本';
+        if (btn) btn.style.display = 'none';
+        if (bar) bar.style.display = 'none';
+        if (prog) prog.style.display = 'none';
+      }).catch(function () {});
+    }
     function checkForUpdate(force) {
       var now = Date.now();
       // 启动检查和面板打开检查可能相邻触发；非强制请求 60 秒内复用结果。
@@ -13741,6 +14337,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var applyStarted = false;
         var applyRequestedAt = 0;
         var lastStatus = null;
+        // 点安装前记录的服务身份：轮询里一旦看到服务换了进程就收尾。
+        // 页面重载后从 localStorage 恢复，避免同版本包永远等不到「版本变化」。
+        var preApply = readUpdatePending();
         var timer = null;
         var bar = card ? card.querySelector('#wbs-update-bar') : null;
         var barFill = bar ? bar.querySelector('#wbs-update-bar-fill') : null;
@@ -13759,6 +14358,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         function settle(fn, value) {
           updateInProgress = false;
           stopPoll();
+          // 终态一律清掉「安装前身份」，避免下一次更新误用上一次的 pid 判定成功。
+          clearUpdatePending();
           fn(value);
         }
         function renderRebootUi() {
@@ -13767,13 +14368,26 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           for (var i = 0; i < REBOOT_STEPS.length; i++) {
             if (rebootElapsed >= REBOOT_STEPS[i].t) { text = REBOOT_STEPS[i].text; pct = REBOOT_STEPS[i].pct; }
           }
-          if (rebootElapsed > 45000) { text = '启动较慢，请稍候…'; pct = 99; }
+          var waited = Math.max(1, Math.round(rebootElapsed / 1000));
+          if (rebootElapsed > 45000) {
+            // 带上已等待时长：只写一句「启动较慢」看起来像卡死，用户无法判断到底在动还是停了。
+            text = '启动较慢，请稍候…（已等待 ' + waited + ' 秒）';
+            pct = 99;
+          } else if (rebootElapsed > 12000) {
+            text += '（' + waited + ' 秒）';
+          }
           appendUpdateLog(prog, text);
           renderUpdateBar(bar, barFill, pct, false);
         }
         function checkRebootTimeout() {
-          if (rebootElapsed <= 120000) return false;
-          var timeoutError = new Error('新版本服务在 120 秒内未恢复，请手动启动客户端或查看安装日志');
+          // 重启等待经常发生在安装脚本仍在替换文件的阶段；用统一截止时间而不是
+          // 固定 120 秒，避免大版本复制较慢时把「仍在安装」误判为「更新失败」。
+          var deadline = 0;
+          if (lastStatus && lastStatus.deadlineAt) deadline = Date.parse(lastStatus.deadlineAt) || 0;
+          if (!deadline && applyRequestedAt) deadline = applyRequestedAt + 30 * 60 * 1000;
+          if (!deadline) deadline = Date.now() + 120000;
+          if (Date.now() <= deadline) return false;
+          var timeoutError = new Error('新版本服务在统一截止时间前未恢复，请手动启动客户端或查看安装日志');
           timeoutError.payload = lastStatus || {};
           settle(reject, timeoutError);
           return true;
@@ -13786,6 +14400,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         function fireApply() {
           if (rebooting || applyStarted) return;
           applyStarted = true;
+          // 落盘「安装前的服务身份」。apply 成功后 daemon 会退出并替换文件，
+          // 新服务起来时 pid/startedAt 必然变化——同版本重建包也能靠这个收尾。
+          if (!preApply && lastStatus) {
+            preApply = {
+              pid: Number(lastStatus.pid) || 0,
+              startedAt: Number(lastStatus.startedAt) || 0,
+              buildId: lastStatus.buildId || '',
+              version: lastStatus.version || '',
+              at: Date.now(),
+            };
+            writeUpdatePending(preApply);
+          }
           api('/api/update-apply', { method: 'POST' }).then(function (r) {
             if (r && r.ok) { enterRebootWait(); }
             else { settle(reject, new Error(formatUpdateFailure(r, '安装失败'))); }
@@ -13833,11 +14459,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 settle(reject, installFailed);
                 return;
               }
-              // 重启等待阶段：新 daemon 已就绪且有版本 → 完成
+              // 重启等待阶段：判据优先级 = 服务换了进程（pid/startedAt/buildId）> 版本号变化。
+              // 只认版本号会在「同版本重建包」上永远等不到结果：新 daemon 报的版本和
+              // 页面注入的 WBS_VERSION 一模一样，轮询一路走到 120 秒超时。
               var newVer = s.version;
-              if (newVer && (!WBS_VERSION || WBS_VERSION.indexOf('__WBS_') === 0 || newVer !== WBS_VERSION)) {
+              var replaced = updateServiceReplaced(s, preApply);
+              var versionChanged = !!newVer && (!WBS_VERSION || WBS_VERSION.indexOf('__WBS_') === 0 || newVer !== WBS_VERSION);
+              if (replaced || versionChanged) {
+                clearUpdatePending();
                 renderUpdateBar(bar, barFill, 100, false);
-                appendUpdateLog(prog, '已升级到 v' + newVer + '，更新完成');
+                appendUpdateLog(prog, (replaced && !versionChanged ? '服务已重启，' : '已升级到 v' + newVer + '，') + '更新完成');
                 if (btn) btn.textContent = '已完成';
                 settle(resolve, true);
                 return;
@@ -13875,16 +14506,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               // Windows 安装由 apply-update.ps1 接管；继续轮询，daemon 被替换后
               // 连接失败会进入重启等待，新版本就绪后以实际版本收尾。
               if (WBS_PLATFORM === 'win32') {
-                // 安装脚本接管但长时间不退出：给出上限，避免面板一直「安装中…」。
-                if (applyRequestedAt && Date.now() - applyRequestedAt > 180000) {
-                  var installTimeout = new Error('安装超过 180 秒仍未完成，请查看安装日志或手动运行安装包');
+                // 截止时间以 daemon 的统一 attempt 为准；老 daemon 不返回 deadlineAt 时
+                // 才回退到 30 分钟本地上限。绝不再用 180 秒提前判失败——安装器可能
+                // 正在正常复制大文件，提前中止只会让用户看到「卡死」。
+                var installDeadline = s.deadlineAt ? Date.parse(s.deadlineAt) : 0;
+                if (!installDeadline && applyRequestedAt) installDeadline = applyRequestedAt + 30 * 60 * 1000;
+                if (installDeadline && Date.now() > installDeadline) {
+                  var installTimeout = new Error('安装超过统一截止时间仍未完成，请查看安装日志或手动运行安装包');
                   installTimeout.payload = s;
                   if (btn) { btn.disabled = true; btn.textContent = '安装超时'; }
                   settle(reject, installTimeout);
                   return;
                 }
                 var stage = s.applyStage || '';
-                var stagePct = APPLY_STAGE_PCT[stage];
+                var stagePct = typeof s.stageProgress === 'number' ? s.stageProgress : APPLY_STAGE_PCT[stage];
                 if (typeof stagePct === 'number') {
                   renderUpdateBar(bar, barFill, stagePct, false);
                   appendUpdateLog(prog, (APPLY_STAGE_TEXT[stage] || '正在安装新版本…') + ' ' + stagePct + '%');
@@ -14010,6 +14645,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (dockSwitch) {
         dockSwitch.checked = fabQuietMode.isEnabled();
         dockSwitch.addEventListener('change', function () { fabQuietMode.setEnabled(this.checked); });
+      }
+      var liteSwitch = themePane.querySelector('#wbs-lite-mode');
+      if (liteSwitch) {
+        liteSwitch.checked = wbsLiteModeActive();
+        liteSwitch.addEventListener('change', function () { setLiteMode(this.checked); });
       }
       wireWallpaperRotation();
       // 壁纸通过下方来源按钮管理，主题单选项使用 change 事件。
@@ -14819,11 +15459,55 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // ===== 主题系统：WorkDaddy 换肤 / CodeBuddy 官方外观切换 =====
     // 主题 = CSS 变量覆盖（--wb-* / --dc-*），daemon 通过 CDP 注入 <style>。
     // WorkDaddy 提供六种外观并共用主题接管；CodeBuddy 提供跟随系统与官方浅色/深色。
+    // __wbsThemeStateBlockStart
     var ALLOWED_THEMES = (typeof CAPS !== 'undefined' && CAPS.nativeComposer)
       ? ['system', 'default', 'dark']
       : ['system', 'default', 'dark', 'nebula', 'eye-care', 'cyber-purple'];
+    var THEME_PENDING_KEY = 'workdaddy.theme.pending.' + PROFILE_ID;
+    var THEME_RETRY_BASE_MS = 1000;
+    var THEME_RETRY_MAX_MS = 15000;
+    var THEME_SYNC_INTERVAL_MS = 5000;
+    var THEME_APPLY_FEEDBACK_MS = 8000;
     var currentThemeId = 'default';
     var themeSelectionSerial = 0;
+    var themeRefreshSerial = 0;
+    var themeLoadInFlight = null;
+    var themeApplyInFlight = null;
+    var themeQueuedThemeId = null;
+    var themeDesiredThemeId = null;
+    var themePendingThemeId = null;
+    var themePendingPersisted = false;
+    var themeSavedThemeId = null;
+    var themeAppliedThemeId = null;
+    var themeRetryTimer = null;
+    var themeRetryDelay = THEME_RETRY_BASE_MS;
+    var themeSyncTimer = null;
+    var themeStatus = 'unknown';
+    var themeToastPending = false;
+
+    function themeDisplayName(id) {
+      var names = { 'system': '跟随系统', 'default': '浅色', 'dark': '深色', 'eye-care': '护眼绿', 'cyber-purple': '赛博紫', 'nebula': '毛玻璃' };
+      return wbsTranslateString(names[id] || '自定义', WBS_LANGUAGE);
+    }
+    function themeText(template, id) {
+      return wbsTranslateString(template, WBS_LANGUAGE).replace('{name}', themeDisplayName(id));
+    }
+    function renderThemeStatus(state, id) {
+      var el = themePane && themePane.querySelector('#wbs-theme-status');
+      if (!el) return;
+      var text = '';
+      if (state === 'applying') text = wbsTranslateString('正在应用主题…', WBS_LANGUAGE);
+      else if (state === 'applied') text = themeText('已应用主题「{name}」', id || currentThemeId);
+      else if (state === 'saved') text = themeText(themePendingPersisted ? '已保存主题「{name}」，未应用（等待 CDP 恢复）' : '已选择主题「{name}」，未应用（等待 CDP 恢复）', id || currentThemeId);
+      else if (state === 'saved-error') text = themeText('已保存主题「{name}」，但应用失败，请重试', id || currentThemeId);
+      else if (state === 'error') text = wbsTranslateString('主题应用失败，请重试', WBS_LANGUAGE);
+      el.textContent = text;
+      el.setAttribute('data-state', state);
+    }
+    function setThemeStatus(state, id) {
+      themeStatus = state;
+      renderThemeStatus(state, id);
+    }
     function syncThemeSelection(id) {
       currentThemeId = ALLOWED_THEMES.indexOf(id) >= 0 ? id : 'default';
       if (typeof syncGlassComposerTriggerBackgrounds === 'function') syncGlassComposerTriggerBackgrounds();
@@ -14836,22 +15520,258 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function readNativeThemeId() {
       if (!(typeof CAPS !== 'undefined' && CAPS.nativeComposer)) return null;
       try {
-        var html = document.documentElement;
-        var body = document.body;
-        var dark = html && (html.getAttribute('data-theme') === 'dark' || html.classList.contains('cb-dark'));
-        dark = dark || body && (body.getAttribute('data-vscode-theme-kind') === 'vscode-dark' || body.getAttribute('data-vscode-theme-name') === 'IDE Night');
-        return dark ? 'dark' : 'default';
+        // 先确保 html/body 上的镜像是最新的，再按镜像判断（CodeBuddy CN 只标 workbench）。
+        wbsSyncHostAppearance();
+        return wbsDetectHostDark() ? 'dark' : 'default';
       } catch (_) { return null; }
     }
+    function readPendingThemeId() {
+      try {
+        var saved = JSON.parse(localStorage.getItem(THEME_PENDING_KEY) || 'null');
+        var id = saved && saved.id;
+        if (ALLOWED_THEMES.indexOf(id) >= 0) return id;
+      } catch (_) {}
+      return null;
+    }
+    function persistPendingTheme(id) {
+      themePendingThemeId = id;
+      try {
+        localStorage.setItem(THEME_PENDING_KEY, JSON.stringify({ id: id, at: Date.now() }));
+        themePendingPersisted = true;
+      } catch (_) { themePendingPersisted = false; }
+    }
+    function clearPendingTheme() {
+      themePendingThemeId = null;
+      themePendingPersisted = false;
+      try { localStorage.removeItem(THEME_PENDING_KEY); } catch (_) {}
+      if (themeRetryTimer) { clearTimeout(themeRetryTimer); themeRetryTimer = null; }
+      if (themeSyncTimer) { clearInterval(themeSyncTimer); themeSyncTimer = null; }
+      themeRetryDelay = THEME_RETRY_BASE_MS;
+    }
+    function ensureThemeSyncTimer() {
+      if (themeSyncTimer || !themePendingThemeId) return;
+      themeSyncTimer = setBuildInterval(refreshThemeStatus, THEME_SYNC_INTERVAL_MS);
+    }
+    function scheduleThemeRetry(delay) {
+      if (!themePendingThemeId || themeApplyInFlight || themeRetryTimer) return;
+      var wait = Math.max(0, Number(delay) || 0);
+      themeRetryTimer = setBuildTimeout(function () {
+        themeRetryTimer = null;
+        if (!themePendingThemeId || themeApplyInFlight) return;
+        themeDesiredThemeId = themePendingThemeId;
+        syncThemeSelection(themePendingThemeId);
+        drainThemeApplies();
+      }, wait);
+      if (wait > 0) themeRetryDelay = Math.min(THEME_RETRY_MAX_MS, Math.max(THEME_RETRY_BASE_MS, wait * 2));
+      ensureThemeSyncTimer();
+    }
+    function themeApplyWasApplied(info, id) {
+      if (!info || info.cancelled) return false;
+      if (info.state) return info.state === 'applied' && info.applied !== false;
+      if (info.applied === true) return true;
+      if (info.applied === false) {
+        if (info.reason || info.retryable || info.state === 'saved') return false;
+        // 旧 daemon 用 applied=false 表示“恢复官方浅色、没有自定义 CSS”，这仍是成功应用。
+        if (id === 'default' && typeof info.dark === 'boolean') return true;
+        if (info.unchanged === true && info.system === true) return true;
+      }
+      return false;
+    }
+    function themeErrorPayload(error) {
+      return error && error.payload && typeof error.payload === 'object' ? error.payload : null;
+    }
+    function themeWasSuperseded(error) {
+      var payload = themeErrorPayload(error);
+      if (payload && (payload.code === 'THEME_SUPERSEDED' || payload.reason === 'superseded')) return true;
+      return /已被后续操作取消/.test(String((payload && payload.error) || (error && error.message) || ''));
+    }
+    function isRecoverableThemeError(error) {
+      var payload = themeErrorPayload(error);
+      if (payload && payload.retryable === false) return false;
+      if (payload && (payload.retryable === true || payload.code === 'CDP_UNAVAILABLE' || payload.reason === 'cdp-unavailable' || payload.reason === 'navigation' || payload.reason === 'cdp-reconnecting')) return true;
+      var text = String((payload && (payload.error || payload.message || payload.reason)) || (error && error.message) || '');
+      return /CDP|WebSocket|socket|connection|connect|Execution context|context was destroyed|Cannot find context|Promise was collected|navigation|navigat|页面.*(?:加载|导航)|本地 API (?:尚未连接|请求超时)|Failed to fetch|NetworkError|ERR_CONNECTION/i.test(text);
+    }
+    function clearThemePendingToast() {
+      if (!themeToastPending) return;
+      themeToastPending = false;
+      dismissToast('wbs-theme-cdp-pending');
+    }
+    function showThemePendingToast() {
+      if (themeToastPending) return;
+      themeToastPending = true;
+      toast(themePendingPersisted ? '主题已保存，CDP 未连接；恢复后将自动应用' : '主题将在 CDP 恢复后自动应用', true, root, undefined, 'wbs-theme-cdp-pending');
+    }
+    function showThemeAppliedToast(id, info) {
+      if (id === 'system') {
+        toast(themeText('已跟随系统，当前使用「{name}」外观', info && info.resolved === 'dark' ? 'dark' : 'default'), false, root);
+      } else {
+        toast(themeText('已应用主题「{name}」', id), false, root);
+      }
+    }
+    function markThemeApplied(id, notify, info) {
+      var changed = themeAppliedThemeId !== id || themeStatus !== 'applied';
+      themeSavedThemeId = id;
+      themeAppliedThemeId = id;
+      themeDesiredThemeId = null;
+      clearPendingTheme();
+      clearThemePendingToast();
+      setThemeStatus('applied', id);
+      if (notify && changed) showThemeAppliedToast(id, info);
+    }
+    function completeThemeApply(request, info) {
+      var id = request.id;
+      themeSavedThemeId = id;
+      if (themeApplyWasApplied(info, id)) {
+        markThemeApplied(id, true, info);
+        return;
+      }
+      persistPendingTheme(id);
+      themeDesiredThemeId = id;
+      var retryable = !!info && info.retryable !== false && (info.retryable === true || info.pending === true || info.state === 'saved' || isRecoverableThemeError({ message: info && info.reason }));
+      if (retryable) {
+        setThemeStatus('saved', id);
+        showThemePendingToast();
+      } else {
+        setThemeStatus('saved-error', id);
+        clearThemePendingToast();
+        toast('主题已保存，但应用失败，请重试', true, root);
+      }
+    }
+    function failThemeApply(request, error) {
+      var payload = themeErrorPayload(error);
+      var saved = !!(payload && payload.saved === true);
+      var recoverable = isRecoverableThemeError(error);
+      if (saved || recoverable) {
+        if (saved) themeSavedThemeId = request.id;
+        persistPendingTheme(request.id);
+        themeDesiredThemeId = request.id;
+        if (recoverable) {
+          setThemeStatus('saved', request.id);
+          showThemePendingToast();
+        } else {
+          setThemeStatus('saved-error', request.id);
+          clearThemePendingToast();
+          toast('主题已保存，但应用失败，请重试', true, root);
+        }
+        return;
+      }
+      themeDesiredThemeId = null;
+      themeQueuedThemeId = null;
+      clearPendingTheme();
+      clearThemePendingToast();
+      syncThemeSelection(themeAppliedThemeId || themeSavedThemeId || 'default');
+      setThemeStatus('error', currentThemeId);
+      toast('主题应用失败，请重试', true, root);
+    }
+    function drainThemeApplies() {
+      if (themeApplyInFlight) return;
+      var id = themeQueuedThemeId || themeDesiredThemeId;
+      if (!id) return;
+      if (themeAppliedThemeId === id && !themePendingThemeId) {
+        themeDesiredThemeId = null;
+        setThemeStatus('applied', id);
+        return;
+      }
+      themeQueuedThemeId = null;
+      var request = { id: id, serial: themeSelectionSerial };
+      themeApplyInFlight = request;
+      setThemeStatus('applying', id);
+      request.feedbackTimer = setBuildTimeout(function () {
+        if (themeApplyInFlight !== request || request.serial !== themeSelectionSerial) return;
+        setThemeStatus('saved', id);
+        showThemePendingToast();
+      }, THEME_APPLY_FEEDBACK_MS);
+      applyTheme(id).then(function (info) {
+        if (themeApplyWasApplied(info, id)) {
+          themeSavedThemeId = id;
+          themeAppliedThemeId = id;
+        }
+        if (request.serial !== themeSelectionSerial) {
+          if (themeDesiredThemeId === id) completeThemeApply(request, info);
+          return;
+        }
+        completeThemeApply(request, info);
+      }).catch(function (error) {
+        if (request.serial !== themeSelectionSerial) {
+          if (themeDesiredThemeId === id) {
+            if (themeWasSuperseded(error)) {
+              themeDesiredThemeId = null;
+              clearPendingTheme();
+              loadThemes();
+            } else {
+              failThemeApply(request, error);
+            }
+          }
+          return;
+        }
+        if (themeWasSuperseded(error)) {
+          // 旧请求被后续操作取代属于正常竞态：立即回到已应用（或默认）主题，
+          // 再静默刷新服务端状态，不能停留在用户刚点选但已被取消的主题上。
+          themeDesiredThemeId = null;
+          themeQueuedThemeId = null;
+          clearPendingTheme();
+          clearThemePendingToast();
+          syncThemeSelection(themeAppliedThemeId || themeSavedThemeId || 'default');
+          setThemeStatus('unknown', currentThemeId);
+          loadThemes();
+          return;
+        }
+        failThemeApply(request, error);
+      }).finally(function () {
+        if (request.feedbackTimer) clearTimeout(request.feedbackTimer);
+        if (themeApplyInFlight === request) themeApplyInFlight = null;
+        if (themeQueuedThemeId || (themeDesiredThemeId && themeDesiredThemeId !== id)) drainThemeApplies();
+        else if (themePendingThemeId) scheduleThemeRetry(themeRetryDelay);
+      });
+    }
     function loadThemes() {
-      var serial = themeSelectionSerial;
+      if (themeLoadInFlight) return themeLoadInFlight;
+      var serial = ++themeRefreshSerial;
+      var selectionSerial = themeSelectionSerial;
       var nativeCurrent = readNativeThemeId();
-      if (nativeCurrent) syncThemeSelection(nativeCurrent);
-      return api('/api/themes')
-        .then(function (d) {
-          if (serial === themeSelectionSerial) syncThemeSelection(d.current === 'system' ? 'system' : nativeCurrent || d.current);
-        })
-        .catch(function () {});
+      if (!themeApplyInFlight && !themeQueuedThemeId && !themePendingThemeId && nativeCurrent) syncThemeSelection(nativeCurrent);
+      var request = api('/api/themes').then(function (d) {
+        if (serial !== themeRefreshSerial || selectionSerial !== themeSelectionSerial || themeApplyInFlight || themeQueuedThemeId) return;
+        var current = ALLOWED_THEMES.indexOf(d && d.current) >= 0 ? d.current : 'default';
+        if (themePendingThemeId) {
+          if (d && d.current === themePendingThemeId && themeApplyWasApplied(d, d.current)) {
+            markThemeApplied(d.current, false);
+          } else {
+            syncThemeSelection(themePendingThemeId);
+            themeSavedThemeId = d && d.current === themePendingThemeId ? themePendingThemeId : themeSavedThemeId;
+            setThemeStatus('saved', themePendingThemeId);
+            scheduleThemeRetry(themeRetryDelay);
+          }
+          return;
+        }
+        syncThemeSelection(current === 'system' ? 'system' : nativeCurrent || current);
+        themeSavedThemeId = current;
+        if (d && d.applied === true) {
+          themeAppliedThemeId = d.appliedThemeId || current;
+          setThemeStatus('applied', themeAppliedThemeId);
+        } else if (d && (d.state === 'saved' || d.applied === false)) {
+          if (d.retryable !== false && (d.state === 'saved' || isRecoverableThemeError({ message: d.reason }))) {
+            persistPendingTheme(current);
+            themeDesiredThemeId = current;
+            setThemeStatus('saved', current);
+            scheduleThemeRetry(themeRetryDelay);
+          } else {
+            setThemeStatus('saved-error', current);
+          }
+        } else {
+          // /api/themes 只返回 current；无 pending 时它已经是当前生效主题。
+          themeAppliedThemeId = current;
+          setThemeStatus('applied', current);
+        }
+      }).catch(function () {}).finally(function () {
+        if (themeLoadInFlight === request) themeLoadInFlight = null;
+      });
+      themeLoadInFlight = request;
+      return request;
+    }
+    function refreshThemeStatus() {
+      return loadThemes();
     }
     function selectTheme(id) {
       var nativeTheme = typeof CAPS !== 'undefined' && CAPS.nativeComposer;
@@ -14860,24 +15780,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (CAPS.themeTakeover === false) return;
       }
       if (ALLOWED_THEMES.indexOf(id) < 0) return;
-      var previous = currentThemeId;
-      var serial = ++themeSelectionSerial;
+      themeSelectionSerial++;
+      themeRetryDelay = THEME_RETRY_BASE_MS;
+      themeDesiredThemeId = id;
+      if (themeApplyInFlight && themeApplyInFlight.id !== id) themeQueuedThemeId = id;
+      else themeQueuedThemeId = null;
+      persistPendingTheme(id);
       syncThemeSelection(id);
-      return applyTheme(id).then(function (info) {
-        if (serial !== themeSelectionSerial) return;
-        var names = { 'system': '跟随系统', 'default': '浅色', 'dark': '深色', 'eye-care': '护眼绿', 'cyber-purple': '赛博紫', 'nebula': '毛玻璃' };
-        if (id === 'system') {
-          // daemon 返回按系统解析出的具体外观，让用户确认当前落在深色还是浅色
-          toast('已跟随系统，当前使用「' + (info && info.resolved === 'dark' ? '深色' : '浅色') + '」外观', false, root);
-        } else {
-          toast('已应用主题「' + names[id] + '」', false, root);
-        }
-      }).catch(function (error) {
-        if (serial !== themeSelectionSerial) return;
-        syncThemeSelection(previous);
-        toast('应用主题失败: ' + (error.message || error), true, root);
-        loadThemes();
-      });
+      setThemeStatus('applying', id);
+      drainThemeApplies();
     }
     function applyTheme(id) {
       return api('/api/theme-apply', {
@@ -14892,6 +15803,26 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     }
     // 页面主题由 daemon 在早期注入/加载时恢复；不要延迟 POST 旧主题，
     // 否则旧页面的异步请求可能覆盖用户刚选择的主题。
+
+    themePendingThemeId = readPendingThemeId();
+    themePendingPersisted = !!themePendingThemeId;
+    if (themePendingThemeId) {
+      syncThemeSelection(themePendingThemeId);
+      setThemeStatus('saved', themePendingThemeId);
+      scheduleThemeRetry(THEME_RETRY_BASE_MS);
+    }
+    function onThemeLifecycleRefresh() { refreshThemeStatus(); }
+    listen(window, 'focus', onThemeLifecycleRefresh);
+    listen(window, 'pageshow', onThemeLifecycleRefresh);
+    listen(window, 'online', onThemeLifecycleRefresh);
+    listen(document, 'visibilitychange', onThemeLifecycleRefresh);
+    listen(window, 'workdaddy:theme-status', onThemeLifecycleRefresh);
+    listen(window, 'workdaddy:cdp-status', onThemeLifecycleRefresh);
+    registerDisposer(function () {
+      if (themeRetryTimer) { clearTimeout(themeRetryTimer); themeRetryTimer = null; }
+      if (themeSyncTimer) { clearInterval(themeSyncTimer); themeSyncTimer = null; }
+    });
+    // __wbsThemeStateBlockEnd
 
     // ===== 元素检查（隐藏入口，实现抽离在 picker-internal.js，git 不跟踪）=====
     // 连续点击面板标题 5 次 → 在标题右侧显示「🔍 拾取」按钮；点击进入拾取模式。
@@ -15641,7 +16572,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     }
     bindSessionDirtyMonitor();
     pollSessionDirtySidebar();
-    var sessionDirtySidebarTimer = setInterval(pollSessionDirtySidebar, 5000);
+    var sessionDirtySidebarLastPoll = Date.now();
+    var sessionDirtySidebarTimer = setInterval(function () {
+      if (document.visibilityState !== 'visible') return;
+      // 低负载模式下降频：心跳不变，真正遍历会话列表的间隔拉到 15 秒。
+      var now = Date.now();
+      if (now - sessionDirtySidebarLastPoll < wbsLitePollGap(5000)) return;
+      sessionDirtySidebarLastPoll = now;
+      pollSessionDirtySidebar();
+    }, 5000);
     registerDisposer(function () {
       sessionDirtyDisposed = true;
       clearInterval(sessionDirtySidebarTimer);
@@ -18356,7 +19295,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           var hasReset = !!reset && isFinite(reset);
           var resetText = reset && isFinite(reset) ? fmtDateTimeSeconds(reset) : wbsTranslateString('时间未知', WBS_LANGUAGE);
           var remaining = reset && isFinite(reset) ? '（' + wbsTranslateString(fmtCreditExpiry(reset), WBS_LANGUAGE) + '）' : '';
-          return '<div class="wbs-model-rate-limit-summary-row"><b class="wbs-model-rate-limit-model">' + esc(name) + '</b><span>' + modelLimitKind(record) + '</span><span class="wbs-model-rate-limit-reset-label">' + modelLimitResetLabel(record, false) + '</span><b class="wbs-model-rate-limit-reset">' + esc(hasReset ? resetText + remaining : wbsTranslateString('时间未知', WBS_LANGUAGE)) + '</b></div>';
+          // 弹层只有 360px：模型名与解封时间必须分两行，否则长模型名会被右列
+          // 的完整时间挤成 0 宽并溢出到相邻单元格上（视觉重叠）。
+          return '<div class="wbs-model-rate-limit-summary-row">' +
+            '<div class="wbs-model-rate-limit-summary-head"><b class="wbs-model-rate-limit-model" title="' + escAttr(name) + '">' + esc(name) + '</b><span class="wbs-model-rate-limit-kind">' + modelLimitKind(record) + '</span></div>' +
+            '<div class="wbs-model-rate-limit-summary-meta"><span class="wbs-model-rate-limit-reset-label">' + modelLimitResetLabel(record, false) + '</span><b class="wbs-model-rate-limit-reset">' + esc(hasReset ? resetText + remaining : wbsTranslateString('时间未知', WBS_LANGUAGE)) + '</b></div>' +
+            '</div>';
         }).join('');
         groups.push('<section class="wbs-model-rate-limit-account-group"><div class="wbs-model-rate-limit-account-head"><strong>' + esc(accountName) + '</strong><span>' + records.length + wbsTranslateString(' 个模型', WBS_LANGUAGE) + '</span></div>' + rows + '</section>');
       });
@@ -18989,7 +19933,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<div class="wbs-session-copy-detail-list" role="tabpanel"></div>' +
         '<div class="wbs-modal-actions"><button class="wbs-modal-btn wbs-modal-ok" type="button" data-session-copy-details-close>关闭</button></div></div>';
       mask.querySelector('.wbs-session-copy-details-summary').textContent = sessionCopySummaryText(job);
-      document.body.appendChild(mask);
+      // 这个弹窗挂在 body（不在 .wbs-root 内），必须走统一挂载入口，
+      // 否则低负载模式不会关它的毛玻璃，CodeDaddy 也拿不到面板深色变量。
+      mountPersistentOverlay(mask);
       state.sessionCopyDetailsModal = mask;
       var list = mask.querySelector('.wbs-session-copy-detail-list');
       var renderTab = function (tabId) {
@@ -20591,10 +21537,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   }
 
   // 样式：参考 WorkBuddy 个人中心菜单（@image#1）——纯白卡片、圆润、简洁分区、灰色副文案
+  // CodeDaddy 是 VS Code 宿主：侧边栏与右侧面板的滚动条不是原生 ::-webkit-scrollbar，
+  // 而是 .monaco-scrollable-element 自绘的 .scrollbar > .slider。给 html 打标记，
+  // 让宿主滚动条样式只对这类产品生效，WorkDaddy 保持自己的 6px 原生滚动条。
+  if (CAPS.hostScrollbar === 'vscode') {
+    document.documentElement.setAttribute('data-wbs-host-scrollbar', 'vscode');
+  }
   var css = document.createElement('style');
   css.id = 'wbs-style';
   css.textContent = [
-    '.wbs-root{position:fixed;right:22px;bottom:22px;z-index:2147483647;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;font-size:13px;color:#1f1f1f;-webkit-font-smoothing:antialiased}',
+    '.wbs-root{position:fixed;right:22px;bottom:22px;z-index:2147483647;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;font-size:13px;color:var(--wb-color-text-primary,#1f1f1f);-webkit-font-smoothing:antialiased}',
     '.wbs-root,.wbs-status-popover,.wbs-credit-summary-popover,#wbs-token-stats-modal{--wbs-primary:#22c55e;--wbs-primary-rgb:34,197,94;--wbs-primary-ink:#22c55e;--wbs-primary-soft:rgba(34,197,94,.09);--wbs-primary-soft-hover:rgba(34,197,94,.14);--wbs-series-2:#2563eb;--wbs-series-3:#d2760f;--wbs-series-4:#c026d3;--wbs-series-5:#0d9488;--wbs-series-6:#dc2626;--wbs-series-7:#7c3aed;--wbs-series-8:#7a9c1e;--wbs-series-9:#0891b2;--wbs-series-10:#7c2d12;--wbs-series-11:#db2777;--wbs-series-12:#57534e}',
     'html[data-wbs-theme-id="dark"] .wbs-root,html[data-wbs-theme-id="dark"] .wbs-status-popover,html[data-wbs-theme-id="dark"] .wbs-credit-summary-popover,html[data-wbs-theme-id="dark"] #wbs-token-stats-modal,html[data-wbs-theme-id="cyber-purple"] .wbs-root,html[data-wbs-theme-id="cyber-purple"] .wbs-status-popover,html[data-wbs-theme-id="cyber-purple"] .wbs-credit-summary-popover,html[data-wbs-theme-id="cyber-purple"] #wbs-token-stats-modal,html[data-wbs-theme-id="nebula"] .wbs-root,html[data-wbs-theme-id="nebula"] .wbs-status-popover,html[data-wbs-theme-id="nebula"] .wbs-credit-summary-popover,html[data-wbs-theme-id="nebula"] #wbs-token-stats-modal,:is(html[data-theme="dark"],html.cb-dark,body[data-vscode-theme-name*="dark" i]) .wbs-root,:is(html[data-theme="dark"],html.cb-dark,body[data-vscode-theme-name*="dark" i]) .wbs-status-popover,:is(html[data-theme="dark"],html.cb-dark,body[data-vscode-theme-name*="dark" i]) .wbs-credit-summary-popover,:is(html[data-theme="dark"],html.cb-dark,body[data-vscode-theme-name*="dark" i]) #wbs-token-stats-modal{--wbs-primary:#7f77dd;--wbs-primary-rgb:127,119,221;--wbs-primary-ink:#7f77dd;--wbs-primary-soft:rgba(127,119,221,.12);--wbs-primary-soft-hover:rgba(127,119,221,.18);--wbs-series-2:#62a8ff;--wbs-series-3:#f0a347;--wbs-series-4:#d959e8;--wbs-series-5:#3ff3e3;--wbs-series-6:#e64c4c;--wbs-series-7:#9a63f7;--wbs-series-8:#b6de5a;--wbs-series-9:#38d4fa;--wbs-series-10:#c9805c;--wbs-series-11:#f071a8;--wbs-series-12:#9f9a93}',
     '.wbs-session-usage-summary{position:fixed;z-index:20;display:flex;align-items:center;justify-content:flex-start;gap:10px;box-sizing:border-box;min-height:37px;padding:3px 0 2px;border:0;border-radius:0;background:transparent;color:var(--wb-color-text-primary,#1f1f1f);font-size:14px;font-weight:400;line-height:18px;outline:none;cursor:pointer}',
@@ -20757,7 +21709,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-panel-light .wbs-panel{background:var(--wb-bg-popover);color:var(--wb-color-text-primary)}',
     // CodeBuddy 的面板跟随官方浅色/深色；原生深色下必须在根节点同层覆盖
     // 组件变量，否则宿主的深色文字规则会落在浅色面板上，形成白底浅字。
-    ':is(html.cb-dark,html[data-theme="dark"],body[data-vscode-theme-name*="dark" i],body[data-vscode-theme-name*="night" i]) :is(.wbs-root[data-wbs-profile="codebuddy-cn"],.wbs-root[data-wbs-profile="codebuddy-intl"]){color-scheme:dark;--wb-bg-primary:#0a0a0c;--wb-bg-secondary:#131316;--wb-bg-tertiary:#1b1b20;--wb-bg-popover:#131316;--wb-bg-input:#131316;--wb-bg-hover:color-mix(in srgb,#ffffff 7%,transparent);--wb-bg-active:color-mix(in srgb,#ffffff 10%,transparent);--wb-border-subtle:#202025;--wb-border-default:color-mix(in srgb,#ffffff 13%,transparent);--wb-border-hover:color-mix(in srgb,#ffffff 22%,transparent);--wb-border-strong:#2c2c33;--wb-color-text-primary:#e6e6e9;--wb-color-text-secondary:rgba(230,230,233,.72);--wb-color-text-tertiary:rgba(230,230,233,.55);--wb-icon-secondary:rgba(230,230,233,.72);--wb-icon-tertiary:rgba(230,230,233,.55);--wb-button-primary-bg:rgba(255,255,255,.92);--wb-button-primary-fg:#0a0a0c;--wb-button-primary-bg-hover:rgba(255,255,255,.8);--wb-button-primary-bg-disabled:rgba(230,230,233,.18);--wb-button-primary-fg-disabled:rgba(230,230,233,.42)}',
+    ':is(html.cb-dark,html.dark,html.vscode-dark,html[data-theme="dark"],body.cb-dark,body.dark,body.vscode-dark,body[data-theme="dark"],body[data-vscode-theme-name*="dark" i],body[data-vscode-theme-name*="night" i]) :is(.wbs-root[data-wbs-profile="codebuddy-cn"],.wbs-root[data-wbs-profile="codebuddy-intl"],[data-wbs-panel-overlay][data-wbs-profile="codebuddy-cn"],[data-wbs-panel-overlay][data-wbs-profile="codebuddy-intl"]){color-scheme:dark;--wb-bg-primary:#0a0a0c;--wb-bg-secondary:#131316;--wb-bg-tertiary:#1b1b20;--wb-bg-popover:#131316;--wb-bg-input:#131316;--wb-bg-hover:color-mix(in srgb,#ffffff 7%,transparent);--wb-bg-active:color-mix(in srgb,#ffffff 10%,transparent);--wb-border-subtle:#202025;--wb-border-default:color-mix(in srgb,#ffffff 13%,transparent);--wb-border-hover:color-mix(in srgb,#ffffff 22%,transparent);--wb-border-strong:#2c2c33;--wb-color-text-primary:#e6e6e9;--wb-color-text-secondary:rgba(230,230,233,.72);--wb-color-text-tertiary:rgba(230,230,233,.55);--wb-icon-secondary:rgba(230,230,233,.72);--wb-icon-tertiary:rgba(230,230,233,.55);--wb-button-primary-bg:rgba(255,255,255,.92);--wb-button-primary-fg:#0a0a0c;--wb-button-primary-bg-hover:rgba(255,255,255,.8);--wb-button-primary-bg-disabled:rgba(230,230,233,.18);--wb-button-primary-fg-disabled:rgba(230,230,233,.42)}',
     // 英文文案更长：英文面板额外加宽，配合 label 自适应避免挤压
     'html[data-wbs-language="en"] .wbs-panel{width:880px}',
     // EN 下固定宽度 label 容易溢出：phone/credit/token 列的 label 释放为自适应宽度
@@ -20883,7 +21835,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-root .wbs-daily-rings:focus-visible{outline:2px solid var(--wb-icon-secondary,#666);outline-offset:2px}',
     '.wbs-checkin-tag.fail{background:rgba(239,68,68,.1);color:#dc2626}',
     '.wbs-model-rate-limit-slot{display:inline-flex;align-items:center;min-width:0}.wbs-model-rate-limit{appearance:none;-webkit-appearance:none;font:inherit;cursor:pointer;transition:background-color .15s,box-shadow .15s,color .15s}.wbs-model-rate-limit:hover,.wbs-model-rate-limit[aria-expanded="true"]{background:color-mix(in srgb,var(--wbs-badge-bg) 84%,white);box-shadow:0 2px 8px rgba(0,0,0,.14)}.wbs-model-rate-limit:focus-visible{outline:2px solid color-mix(in srgb,var(--wbs-badge-bg) 45%,transparent);outline-offset:2px}',
-    '.wbs-status-popover.is-rate-limit{width:500px;max-width:calc(100vw - 16px);overflow-x:auto}.wbs-status-popover.is-rate-limit-summary{width:360px;max-width:calc(100vw - 16px);overflow-x:auto}.wbs-model-rate-limit-detail{grid-template-columns:8px auto minmax(0,1fr) auto auto;gap:7px}.wbs-model-rate-limit-detail b{white-space:nowrap;overflow-wrap:normal}.wbs-model-rate-limit-detail .wbs-model-rate-limit-model{text-align:left}.wbs-model-rate-limit-detail i.rate-limit{color:var(--wb-color-text-primary,#1f1f1f)}.wbs-model-rate-limit-account-group{padding:7px 0 2px;border-top:1px solid var(--wb-border-subtle,rgba(20,24,32,.1))}.wbs-model-rate-limit-account-group:first-of-type{padding-top:0;border-top:0}.wbs-model-rate-limit-account-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 2px 2px}.wbs-model-rate-limit-account-head strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}.wbs-model-rate-limit-account-head span{flex:0 0 auto;color:var(--wb-icon-tertiary,#7c818b);font-size:10px;white-space:nowrap}.wbs-model-rate-limit-summary-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto minmax(0,auto);align-items:center;gap:7px;min-height:28px;margin-top:4px;padding:0 8px;border:1px solid var(--wb-border-subtle,rgba(20,24,32,.1));border-radius:8px;background:color-mix(in srgb,var(--wb-bg-secondary,#f6f7f8) 72%,transparent)}.wbs-model-rate-limit-summary-row>span{color:var(--wb-color-text-secondary,#5f6368);white-space:nowrap}.wbs-model-rate-limit-summary-row>b{min-width:0;font-size:11px;font-weight:650;white-space:nowrap;overflow-wrap:normal}.wbs-model-rate-limit-summary-row .wbs-model-rate-limit-model{text-align:left}.wbs-model-rate-limit-summary-row .wbs-model-rate-limit-reset{text-align:right}',
+    '.wbs-status-popover.is-rate-limit{width:500px;max-width:calc(100vw - 16px);overflow-x:auto}.wbs-status-popover.is-rate-limit-summary{width:360px;max-width:calc(100vw - 16px);overflow-x:auto}.wbs-model-rate-limit-detail{grid-template-columns:8px auto minmax(0,1fr) auto auto;gap:7px}.wbs-model-rate-limit-detail b{white-space:nowrap;overflow-wrap:normal}.wbs-model-rate-limit-detail .wbs-model-rate-limit-model{text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.wbs-model-rate-limit-detail i.rate-limit{color:var(--wb-color-text-primary,#1f1f1f)}.wbs-model-rate-limit-account-group{padding:7px 0 2px;border-top:1px solid var(--wb-border-subtle,rgba(20,24,32,.1))}.wbs-model-rate-limit-account-group:first-of-type{padding-top:0;border-top:0}.wbs-model-rate-limit-account-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 2px 2px}.wbs-model-rate-limit-account-head strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}.wbs-model-rate-limit-account-head span{flex:0 0 auto;color:var(--wb-icon-tertiary,#7c818b);font-size:10px;white-space:nowrap}.wbs-model-rate-limit-summary-row{display:flex;flex-direction:column;gap:4px;min-height:28px;margin-top:5px;padding:6px 8px;border:1px solid var(--wb-border-subtle,rgba(20,24,32,.1));border-radius:8px;background:color-mix(in srgb,var(--wb-bg-secondary,#f6f7f8) 72%,transparent)}.wbs-model-rate-limit-summary-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}.wbs-model-rate-limit-summary-head .wbs-model-rate-limit-model{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;font-weight:650;text-align:left}.wbs-model-rate-limit-summary-head .wbs-model-rate-limit-kind{flex:0 0 auto;color:var(--wb-color-text-secondary,#5f6368);font-size:10px;white-space:nowrap}.wbs-model-rate-limit-summary-meta{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 6px;font-size:11px;line-height:1.4;color:var(--wb-color-text-secondary,#5f6368)}.wbs-model-rate-limit-summary-meta .wbs-model-rate-limit-reset-label{white-space:nowrap}.wbs-model-rate-limit-summary-meta .wbs-model-rate-limit-reset{margin-left:auto;min-width:0;font-weight:650;color:var(--wb-color-text-primary,#1f1f1f);font-variant-numeric:tabular-nums;white-space:nowrap}',
     ':is(html.cb-dark,html[data-theme="dark"],body[data-vscode-theme-name*="dark" i]) .wbs-model-rate-limit:hover,:is(html.cb-dark,html[data-theme="dark"],body[data-vscode-theme-name*="dark" i]) .wbs-model-rate-limit[aria-expanded="true"]{background:rgba(255,255,255,.14);box-shadow:inset 0 1px 0 rgba(255,255,255,.1),0 3px 10px rgba(0,0,0,.12)}',
     '.wbs-ck.pending{color:var(--wb-icon-tertiary,#999)}',
     '.wbs-ck.fail{color:#f53f3f}',
@@ -21483,6 +22435,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-wp-custom .wbs-wp-badge{background:rgba(0,0,0,.35)}',
     /* 主题切换 segmented（默认 / WorkDaddy / 官方内置深色主题）：样式与下方壁纸来源切换按钮统一 */
     '.wbs-theme-seg{display:flex;background:var(--wb-bg-tertiary,#f0f0f0);border-radius:10px;padding:3px;gap:3px;margin-bottom:8px}',
+    '.wbs-theme-status{min-height:16px;margin:-2px 0 8px;color:var(--wb-color-text-secondary,#68686d);font-size:11px;line-height:16px}.wbs-theme-status[data-state="saved"],.wbs-theme-status[data-state="saved-error"]{color:var(--wb-status-warning,#9a5b00)}.wbs-theme-status[data-state="error"]{color:var(--wb-status-error,#a52828)}',
     '.wbs-theme-option{position:relative;text-align:center;line-height:normal}.wbs-theme-option input{position:absolute;opacity:0;width:1px;height:1px}.wbs-theme-option:has(input:focus-visible){outline:2px solid var(--wb-icon-secondary);outline-offset:1px}',
     '.wbs-theme-opt{flex:1;min-width:0;padding:6px 4px;border:none;border-radius:8px;background:transparent;color:var(--wb-icon-secondary,#666);font-size:12px;font-weight:600;cursor:pointer;transition:all .15s;font-family:inherit;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
     '#wbs-theme-seg .wbs-theme-option:has(input[value="system"]){flex:1.5}',
@@ -21558,6 +22511,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-acct-io:hover{background:var(--wb-bg-hover,#f0f0f0);border-color:var(--wb-border-default,#d5d5d5)}',
     '.wbs-acct-io svg{flex-shrink:0}',
     '.wbs-acct-io span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    // 账号池互通弹窗：列出其他产品已保存的登录态，导入按钮靠右
+    '.wbs-modal.wbs-account-bridge-modal{box-sizing:border-box;width:380px;max-width:calc(100% - 28px)}',
+    '.wbs-account-bridge-modal .wbs-modal-body{max-height:min(420px,60vh)}',
+    '.wbs-account-bridge-list{display:flex;flex-direction:column;gap:6px;max-height:min(360px,52vh);overflow-y:auto;margin-top:8px}',
+    '.wbs-account-bridge-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--wb-border-default,#e5e5e5);border-radius:9px;background:var(--wb-bg-secondary,#fff)}',
+    '.wbs-account-bridge-copy{display:flex;min-width:0;flex-direction:column;gap:2px}',
+    '.wbs-account-bridge-copy strong{overflow:hidden;color:var(--wb-color-text-primary,#1f1f1f);font-size:12.5px;font-weight:650;text-overflow:ellipsis;white-space:nowrap}',
+    '.wbs-account-bridge-copy span{color:var(--wb-icon-tertiary,#888);font-size:12px;line-height:1.4}',
+    '.wbs-account-bridge-meta{display:flex;flex-wrap:wrap;gap:2px 8px}',
+    '.wbs-account-bridge-modal [data-bridge-status]{display:flex;flex-wrap:wrap;gap:2px 10px;font-size:12px}',
+    '.wbs-account-bridge-tag{flex:0 0 auto;padding:3px 7px;border-radius:6px;background:var(--wb-bg-tertiary,#f5f5f5);color:var(--wb-icon-tertiary,#888);font-size:12px;font-weight:600}',
+    '.wbs-account-bridge-tag.is-warn{background:color-mix(in srgb,#c77a17 14%,transparent);color:#a96208}',
+    '.wbs-account-bridge-tag.is-error{background:color-mix(in srgb,#dc2626 12%,transparent);color:#b91c1c}',
     '.wbs-acct-icon{width:28px;height:28px;padding:0;border-radius:8px}',
     '.wbs-acct-list{flex:1;min-height:0;overflow-y:auto;padding-right:2px}',
     '.wbs-logout-btn{display:flex;align-items:center;justify-content:center;gap:6px;width:100%;margin-top:10px;padding:10px 0;border:1px solid var(--wb-border-default,#e5e5e5);border-radius:12px;background:transparent;color:var(--wb-icon-secondary,#666);font-size:13px;font-weight:600;cursor:pointer;transition:all .15s;font-family:inherit;flex-shrink:0}',
@@ -21722,8 +22688,108 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-sess-dup-section{display:flex;flex-direction:column;gap:4px;padding-top:2px}',
     '.wbs-sess-dup-section-title{font-size:11.5px;font-weight:700;line-height:1.5;color:#d48a19}',
     '.wbs-sess-dup-warn{font-size:11px;line-height:1.5;color:var(--wb-color-text-secondary,#666);overflow-wrap:anywhere}',
+    // ===== 滚动条：四个产品统一成 6px 圆角、悬停才显色 =====
+    // WorkDaddy 宿主自身是 6px；CodeDaddy 面板里的原生滚动条却是系统默认的粗灰条，
+    // 同一块界面两个产品观感不一致。这里只改外观，不改滚动行为。
+    ':is(.wbs-root,.wbs-status-popover,.wbs-credit-summary-popover,.wbs-session-usage-popover,.wbs-message-nav-tooltip,#wbs-token-stats-modal,[data-wbs-panel-overlay]) ::-webkit-scrollbar{width:6px;height:6px}',
+    ':is(.wbs-root,.wbs-status-popover,.wbs-credit-summary-popover,.wbs-session-usage-popover,.wbs-message-nav-tooltip,#wbs-token-stats-modal,[data-wbs-panel-overlay]) ::-webkit-scrollbar-track,:is(.wbs-root,.wbs-status-popover,.wbs-credit-summary-popover,.wbs-session-usage-popover,.wbs-message-nav-tooltip,#wbs-token-stats-modal,[data-wbs-panel-overlay]) ::-webkit-scrollbar-corner{background:transparent}',
+    ':is(.wbs-root,.wbs-status-popover,.wbs-credit-summary-popover,.wbs-session-usage-popover,.wbs-message-nav-tooltip,#wbs-token-stats-modal,[data-wbs-panel-overlay]) ::-webkit-scrollbar-thumb{background-color:transparent;border-radius:3px}',
+    // 悬停时的颜色必须和宿主一致：WorkDaddy 侧边栏用 --wb-scrollbar-thumb（深色主题是
+    // 半透明白 20%，悬停 30%）。写死 rgba(128,128,128,.45) 会变成一条发灰的细线，
+    // 看起来像系统默认滚动条。CodeDaddy 没有 --wb-* 变量时退回 daemon 注入的
+    // --vscode-scrollbarSlider-background（同样跟随深浅色主题）。
+    ':is(.wbs-root,.wbs-status-popover,.wbs-credit-summary-popover,.wbs-session-usage-popover,.wbs-message-nav-tooltip,#wbs-token-stats-modal,[data-wbs-panel-overlay]):hover::-webkit-scrollbar-thumb,:is(.wbs-root,.wbs-status-popover,.wbs-credit-summary-popover,.wbs-session-usage-popover,.wbs-message-nav-tooltip,#wbs-token-stats-modal,[data-wbs-panel-overlay]) :hover::-webkit-scrollbar-thumb{background-color:var(--wb-scrollbar-thumb,var(--vscode-scrollbarSlider-background,rgba(128,128,128,.45)))}',
+    ':is(.wbs-root,.wbs-status-popover,.wbs-credit-summary-popover,.wbs-session-usage-popover,.wbs-message-nav-tooltip,#wbs-token-stats-modal,[data-wbs-panel-overlay]) ::-webkit-scrollbar-thumb:hover{background-color:var(--wb-scrollbar-thumb-hover,var(--vscode-scrollbarSlider-hoverBackground,rgba(128,128,128,.62)))}',
+    // VS Code 宿主的滚动条是自绘 DOM：车道宽度由内联样式写死（默认 10px），
+    // 滑块是方角、常显。用 !important 覆盖内联宽度，并让它悬停/拖动时才显色。
+    'html[data-wbs-host-scrollbar="vscode"] ::-webkit-scrollbar{width:6px;height:6px}',
+    'html[data-wbs-host-scrollbar="vscode"] ::-webkit-scrollbar-track,html[data-wbs-host-scrollbar="vscode"] ::-webkit-scrollbar-corner{background:transparent}',
+    'html[data-wbs-host-scrollbar="vscode"] ::-webkit-scrollbar-thumb{background-color:transparent;border-radius:3px}',
+    'html[data-wbs-host-scrollbar="vscode"] :hover::-webkit-scrollbar-thumb,html[data-wbs-host-scrollbar="vscode"] ::-webkit-scrollbar-thumb:hover{background-color:var(--vscode-scrollbarSlider-background,rgba(121,121,121,.4))}',
+    'html[data-wbs-host-scrollbar="vscode"] .monaco-scrollable-element > .scrollbar.vertical{width:6px!important}',
+    'html[data-wbs-host-scrollbar="vscode"] .monaco-scrollable-element > .scrollbar.horizontal{height:6px!important}',
+    'html[data-wbs-host-scrollbar="vscode"] .monaco-scrollable-element > .scrollbar > .slider{border-radius:3px!important;background:transparent!important}',
+    'html[data-wbs-host-scrollbar="vscode"] .monaco-scrollable-element > .scrollbar.vertical > .slider{width:100%!important}',
+    'html[data-wbs-host-scrollbar="vscode"] .monaco-scrollable-element > .scrollbar.horizontal > .slider{height:100%!important}',
+    'html[data-wbs-host-scrollbar="vscode"] .monaco-scrollable-element:hover > .scrollbar > .slider,html[data-wbs-host-scrollbar="vscode"] .monaco-scrollable-element > .scrollbar > .slider:hover,html[data-wbs-host-scrollbar="vscode"] .monaco-scrollable-element > .scrollbar > .slider.active{background:var(--vscode-scrollbarSlider-background,rgba(121,121,121,.4))!important}',
+    // 根网格的 split-view 自带一条高度等于窗口的滚动条，鼠标在窗口任意位置都算 hover，
+    // 会一直显在窗口最右侧（截图里那条粗灰条）。它只是网格的 1px 溢出产物，
+    // 没有实际滚动内容，直接隐藏；编辑器/侧边栏自己的滚动条不受影响。
+    'html[data-wbs-host-scrollbar="vscode"] .monaco-grid-view > .monaco-grid-branch-node > .monaco-split-view2 > .monaco-scrollable-element > .scrollbar{display:none!important}',
+    // ===== 低负载模式：只降绘制成本，不改布局、不改颜色 =====
+    // 1) 毛玻璃（backdrop-filter）是合成器最重的一项：宿主内容区与注入层一并停掉，
+    //    视觉上从「半透明模糊」变成「半透明」，层级和可读性不变。
+    //    选择器必须同时覆盖容器自身和后代——弹层（.wbs-status-popover 等）的
+    //    backdrop-filter 写在容器自己身上，只写 `*` 会漏掉它们。
+    'html[data-wbs-lite="1"] :is(#root,#root *,.wbs-root,.wbs-root *,#wbs-ide-statusbar-root,#wbs-ide-statusbar-root *,.wbs-status-popover,.wbs-status-popover *,.wbs-credit-summary-popover,.wbs-credit-summary-popover *,.wbs-session-usage-popover,.wbs-session-usage-popover *,.wbs-message-nav-tooltip,.wbs-message-nav-tooltip *,#wbs-token-stats-modal,#wbs-token-stats-modal *,[data-wbs-panel-overlay],[data-wbs-panel-overlay] *){backdrop-filter:none!important;-webkit-backdrop-filter:none!important}',
+    // 2) 视频壁纸：JS 侧同时 pause，这里负责立刻停止绘制，避免切换瞬间的黑帧。
+    'html[data-wbs-lite="1"] #wbs-video-wallpaper{display:none!important}',
+    // 3) 注入层的过渡与装饰动画瞬间完成；宿主自己的动画保持原样，
+    //    否则流式输出的光标、加载态会静止，看起来像卡死。
+    'html[data-wbs-lite="1"] :is(.wbs-root,.wbs-root *,#wbs-ide-statusbar-root,#wbs-ide-statusbar-root *,.wbs-status-popover,.wbs-status-popover *,.wbs-credit-summary-popover,.wbs-credit-summary-popover *,.wbs-session-usage-popover,.wbs-session-usage-popover *,.wbs-message-nav-tooltip,.wbs-message-nav-tooltip *,#wbs-token-stats-modal,#wbs-token-stats-modal *,[data-wbs-panel-overlay],[data-wbs-panel-overlay] *){transition-duration:0s!important;animation-duration:0s!important;animation-delay:0s!important}',
   ].join('');
   (document.head || document.documentElement).appendChild(css);
+
+  // ===== 低负载模式：偏好读取 + DOM 标记同步 =====
+  // 必须在 start() 之前把 html[data-wbs-lite] 设好，否则面板注入后会有
+  // 一帧「毛玻璃先出现、再被关掉」的闪烁。
+  function readLiteModePreference() {
+    try { return localStorage.getItem(WBS_LITE_MODE_KEY) === '1'; } catch (_) { return false; }
+  }
+  function syncLiteModeAttribute() {
+    try {
+      if (wbsLiteMode) document.documentElement.setAttribute('data-wbs-lite', '1');
+      else document.documentElement.removeAttribute('data-wbs-lite');
+    } catch (_) {}
+  }
+  function applyLiteModeToWallpaper() {
+    try {
+      var rt = window.__wbsVideoRuntime;
+      if (!rt || !rt.video) return;
+      if (wbsLiteMode) {
+        // 暂停解码并摘掉图层：blob 仍保留在内存里，关掉开关能立刻恢复，不用重新上传。
+        try { rt.video.pause(); } catch (_) {}
+        if (rt.host) rt.host.style.display = 'none';
+      } else {
+        if (rt.host) rt.host.style.display = '';
+        if (typeof rt.play === 'function') rt.play();
+      }
+    } catch (_) {}
+  }
+  function setLiteMode(enabled, options) {
+    wbsLiteMode = !!enabled;
+    try { localStorage.setItem(WBS_LITE_MODE_KEY, wbsLiteMode ? '1' : '0'); } catch (_) {}
+    syncLiteModeAttribute();
+    applyLiteModeToWallpaper();
+    // themePane / toast 都是 build() 内部变量，在顶层作用域直接访问会抛
+    // ReferenceError：拨开关时 localStorage 与 html[data-wbs-lite] 已生效、
+    // 复选框又由 change 事件天然同步，看起来正常，但异常会中断后续逻辑，
+    // 跨窗口 storage 回调也会在这里断掉。改为从 DOM 直接定位。
+    var liteInput = document.querySelector('.wbs-root [data-pane="theme"] #wbs-lite-mode');
+    if (liteInput) liteInput.checked = wbsLiteMode;
+    return wbsLiteMode;
+  }
+  wbsLiteMode = readLiteModePreference();
+  syncLiteModeAttribute();
+  // 多窗口共享同一份 localStorage：在另一个窗口拨开关时，这里要跟着变，
+  // 否则同一台机器上会出现「一个窗口模糊、一个窗口不模糊」。
+  // 同一文档重复注入时先摘掉上一次的监听：匿名函数无法移除，会叠加 N 份回调。
+  try {
+    if (typeof window.__wbsLiteStorageHandler === 'function') {
+      window.removeEventListener('storage', window.__wbsLiteStorageHandler);
+    }
+    window.__wbsLiteStorageHandler = function (event) {
+      if (!event || event.key !== WBS_LITE_MODE_KEY) return;
+      var next = event.newValue === '1';
+      if (next === wbsLiteMode) return;
+      wbsLiteMode = next;
+      syncLiteModeAttribute();
+      applyLiteModeToWallpaper();
+      var liteInput = document.querySelector('.wbs-root [data-pane="theme"] #wbs-lite-mode');
+      if (liteInput) liteInput.checked = wbsLiteMode;
+    };
+    window.addEventListener('storage', window.__wbsLiteStorageHandler);
+  } catch (_) {}
 
   // [CodeBuddy IDE 状态栏] CodeBuddy 官方帐户菜单的账号行按"认证会话"累积渲染：genie 扩展
   // 替换会话时只发 added 不发 removed（官方 logout 才清理），而菜单把每行都显示成当前

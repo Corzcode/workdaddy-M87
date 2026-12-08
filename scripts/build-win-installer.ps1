@@ -22,8 +22,16 @@ if (-not $nodeCommand) { throw 'Node.js is required for release version validati
 & $nodeCommand.Source (Join-Path $scriptsRoot 'check-release-config.js') '--version' $version
 if ($LASTEXITCODE -ne 0) { throw 'Release version validation failed.' }
 
-$productName = (@{'workbuddy-cn'='WorkDaddy'; 'workbuddy-ai'='WorkDaddy AI'; 'codebuddy-cn'='CodeDaddy CN'; 'codebuddy-intl'='CodeDaddy'})[$Profile]
-$packageName = (@{'workbuddy-cn'='WorkDaddy'; 'workbuddy-ai'='WorkDaddy-AI'; 'codebuddy-cn'='CodeDaddy-CN'; 'codebuddy-intl'='CodeDaddy'})[$Profile]
+# 产品名与包名统一从 profiles.js 的构建矩阵读取：安装器不再维护第二份映射，
+# 否则四产品改名时总会漏掉某一份，产物前缀和 productName 就会对不上。
+$profilesPath = (Join-Path $scriptsRoot 'profiles.js').Replace('\', '/')
+$buildProductJson = & $nodeCommand.Source -e "process.stdout.write(JSON.stringify(require('$profilesPath').BUILD_PRODUCTS))"
+if ($LASTEXITCODE -ne 0) { throw 'Failed to read BUILD_PRODUCTS from profiles.js.' }
+$buildProducts = ConvertFrom-Json ($buildProductJson -join "`n")
+$buildProduct = $buildProducts.PSObject.Properties[$Profile].Value
+if (-not $buildProduct) { throw "Unknown build profile: $Profile" }
+$productName = $buildProduct.productName
+$packageName = $buildProduct.packageName
 $startDescription = ('立即打开 ' + $productName)
 $appGuid = if ($Profile -eq 'codebuddy-cn') {
   '{{563ABF72-E1F4-4C60-8C6A-B485CC4C5561}'
@@ -62,12 +70,21 @@ New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
 try {
   Expand-Archive -LiteralPath $zipPath -DestinationPath $stageRoot -Force
   $scriptsPayload = Join-Path $stageRoot 'scripts'
-  if (-not (Test-Path -LiteralPath (Join-Path $stageRoot 'WorkDaddy.portable') -PathType Leaf) -or
-      -not (Test-Path -LiteralPath (Join-Path $stageRoot 'Start-WorkDaddy.cmd') -PathType Leaf) -or
-      -not (Test-Path -LiteralPath (Join-Path $stageRoot 'Stop-WorkDaddy.cmd') -PathType Leaf) -or
-      -not (Test-Path -LiteralPath (Join-Path $stageRoot 'WorkDaddyLauncher.exe') -PathType Leaf)) {
-    throw 'Portable ZIP is missing its marker or native launcher.'
+  # 包内入口文件名跟随产品（WorkDaddyLauncher.exe / CodeDaddyLauncher.exe …），
+  # 这里按结构校验而不是硬编码产品名，避免新增产品时漏改；产品身份由 profile-id.txt 保证。
+  $launcherFile = @(Get-ChildItem -LiteralPath $stageRoot -Filter '*Launcher.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+  $markerFile = @(Get-ChildItem -LiteralPath $stageRoot -Filter '*.portable' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+  $startCmd = @(Get-ChildItem -LiteralPath $stageRoot -Filter 'Start-*.cmd' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+  $stopCmd = @(Get-ChildItem -LiteralPath $stageRoot -Filter 'Stop-*.cmd' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+  if (-not $launcherFile -or -not $markerFile -or -not $startCmd -or -not $stopCmd) {
+    throw 'Portable ZIP is missing its marker, start/stop entry or native launcher.'
   }
+  $launcherFileName = $launcherFile.Name
+  # 图标文件名也跟随产品：暂存包里是 <fileBase>.ico（WorkDaddy.ico / CodeDaddyCN.ico …）。
+  # 写死 WorkDaddy.ico 会让其余三个产品的 ISCC 直接报 Source file does not exist。
+  $iconFile = @(Get-ChildItem -LiteralPath $scriptsPayload -Filter '*.ico' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+  if (-not $iconFile) { throw 'Portable ZIP 的 scripts 目录缺少产品图标 (.ico)。' }
+  $iconFileName = $iconFile.Name
   $stagedProfile = (Get-Content -LiteralPath (Join-Path $scriptsPayload 'profile-id.txt') -Raw -Encoding UTF8).Trim()
   if ($stagedProfile -ne $Profile) { throw "Portable ZIP profile mismatch: $stagedProfile != $Profile" }
   if (-not (Test-Path -LiteralPath (Join-Path $scriptsPayload 'runtime\node\node.exe') -PathType Leaf)) {
@@ -99,6 +116,8 @@ try {
     "/DAppGuid=$appGuid",
     "/DStageRoot=$stageRoot",
     "/DOutputDir=$OutputDirectory",
+    "/DLauncherFile=$launcherFileName",
+    "/DIconFile=$iconFileName",
     $iss
   )
   & $IsccPath @args
@@ -115,6 +134,16 @@ try {
     throw "Portable artifact is missing or empty: $portable"
   }
   Write-Host "Created $portable"
+  # 5.2.0.7 起资产名改为小写包名；已安装的旧版 AI/CN 只认带连字符的旧名。
+  # 同时发布旧名别名，保证旧客户端也能自动升级到新版本。
+  $legacyPrefix = @{ 'workdaddyai' = 'WorkDaddy-AI'; 'codedaddycn' = 'CodeDaddy-CN' }[$packageName]
+  if ($legacyPrefix) {
+    $legacySetup = Join-Path $OutputDirectory ("$legacyPrefix-Setup-$version.exe")
+    $legacyPortable = Join-Path $OutputDirectory ("$legacyPrefix-Portable-$version.zip")
+    Copy-Item -LiteralPath $setup -Destination $legacySetup -Force
+    Copy-Item -LiteralPath $portable -Destination $legacyPortable -Force
+    Write-Host "Created legacy aliases $legacySetup / $legacyPortable"
+  }
 } finally {
   if (Test-Path -LiteralPath $stageRoot) {
     Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue

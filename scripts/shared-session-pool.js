@@ -209,10 +209,19 @@ function isPathInside(parent, target) {
   return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
-function isBackupDirectory(dir) {
+// 备份里的主库文件名跟着客户端走：WorkDaddy 备份 workbuddy.db，CodeDaddy
+// 备份 codebuddy.db（它的会话在 ~/.codebuddy/codebuddy.db 的 catalog）。
+// 目录与 manifest 结构完全一致，面板不需要区分两种客户端。
+function dbFileNameOf(value) {
+  const name = text(value);
+  return name && /^[A-Za-z0-9._-]+\.db$/.test(name) ? name : 'workbuddy.db';
+}
+
+function isBackupDirectory(dir, dbFileName) {
+  const dbName = dbFileNameOf(dbFileName);
   try {
     return fs.statSync(dir).isDirectory() &&
-      fs.statSync(path.join(dir, 'workbuddy.db')).isFile() &&
+      fs.statSync(path.join(dir, dbName)).isFile() &&
       fs.statSync(path.join(dir, 'meta.json')).isFile();
   } catch (_) {
     return false;
@@ -224,14 +233,14 @@ function sharedPoolBackupDir(appDataDir) {
 }
 
 // 固定目录优先；升级前留下的时间戳目录仍可被识别，保证老用户开启着共享池时也能直接恢复。
-function resolveSharedPoolBackupDir(appDataDir, preferredDir) {
+function resolveSharedPoolBackupDir(appDataDir, preferredDir, dbFileName) {
   const root = text(appDataDir);
   if (!root) return '';
   const fixed = sharedPoolBackupDir(root);
-  if (isBackupDirectory(fixed)) return fixed;
+  if (isBackupDirectory(fixed, dbFileName)) return fixed;
   const preferred = text(preferredDir);
   if (preferred && path.basename(preferred).startsWith('shared-pool-backup-') &&
-      isPathInside(root, preferred) && isBackupDirectory(preferred)) {
+      isPathInside(root, preferred) && isBackupDirectory(preferred, dbFileName)) {
     return preferred;
   }
   let newest = '';
@@ -240,7 +249,7 @@ function resolveSharedPoolBackupDir(appDataDir, preferredDir) {
     for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
       if (!entry.isDirectory() || !LEGACY_BACKUP_RE.test(entry.name)) continue;
       const dir = path.join(root, entry.name);
-      if (!isBackupDirectory(dir)) continue;
+      if (!isBackupDirectory(dir, dbFileName)) continue;
       let mtime = 0;
       try { mtime = fs.statSync(dir).mtimeMs; } catch (_) {}
       if (mtime > newestMtime) { newest = dir; newestMtime = mtime; }
@@ -249,8 +258,8 @@ function resolveSharedPoolBackupDir(appDataDir, preferredDir) {
   return newest;
 }
 
-function readSharedPoolBackupInfo(appDataDir, preferredDir) {
-  const dir = resolveSharedPoolBackupDir(appDataDir, preferredDir);
+function readSharedPoolBackupInfo(appDataDir, preferredDir, dbFileName) {
+  const dir = resolveSharedPoolBackupDir(appDataDir, preferredDir, dbFileName);
   if (!dir) return { exists: false, dir: '', createdAt: null, files: [], bytes: 0 };
   let manifest = null;
   try { manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')); } catch (_) {}
@@ -450,6 +459,7 @@ function backupSharedPoolState(options = {}) {
   const sessionDbPath = text(options.sessionDbPath);
   const metaPath = text(options.metaPath);
   if (!appDataDir || !sessionDbPath || !metaPath) throw new Error('缺少共享池备份参数');
+  const dbFileName = dbFileNameOf(options.dbFileName);
   const now = options.now instanceof Date ? options.now : new Date();
   const backupDir = sharedPoolBackupDir(appDataDir);
   fs.mkdirSync(appDataDir, { recursive: true, mode: 0o700 });
@@ -474,17 +484,17 @@ function backupSharedPoolState(options = {}) {
     const walBefore = statSignature(walPath);
     let dbSnapshot = 'file-copy';
     let walCopied = false;
-    if (vacuumInto(sessionDbPath, path.join(tempDir, 'workbuddy.db'))) {
+    if (vacuumInto(sessionDbPath, path.join(tempDir, dbFileName))) {
       dbSnapshot = 'vacuum-into';
-      copied.push('workbuddy.db');
+      copied.push(dbFileName);
     } else {
       if (!fs.existsSync(sessionDbPath)) throw new Error('备份文件不存在: ' + path.basename(sessionDbPath));
       // 主库先落地；-wal 只在探测前后 stat 完全未变时才复制，否则可能把探测
       // 之后才 checkpoint 进主库的帧再叠加一次。-shm 一律不进备份：它是可重建
       // 缓存，与 -wal 不同步的 shm 是最大的损坏来源。
-      copyOne(sessionDbPath, 'workbuddy.db');
+      copyOne(sessionDbPath, dbFileName);
       if (walBefore && statSignature(walPath) === walBefore) {
-        copyOne(walPath, 'workbuddy.db-wal');
+        copyOne(walPath, dbFileName + '-wal');
         walCopied = true;
       }
     }
@@ -567,11 +577,12 @@ function restoreSharedPoolState(options = {}) {
   const appDataDir = text(options.appDataDir);
   const sessionDbPath = text(options.sessionDbPath);
   if (!appDataDir || !sessionDbPath) throw new Error('缺少共享池恢复参数');
-  const dir = text(options.backupDir) || resolveSharedPoolBackupDir(appDataDir, '');
-  if (!dir || !isBackupDirectory(dir)) throw new Error('没有可用的共享池备份');
+  const dbFileName = dbFileNameOf(options.dbFileName);
+  const dir = text(options.backupDir) || resolveSharedPoolBackupDir(appDataDir, '', dbFileName);
+  if (!dir || !isBackupDirectory(dir, dbFileName)) throw new Error('没有可用的共享池备份');
   // 恢复前先确认备份本身可用：一份损坏/半写的备份覆盖上去，比不恢复更糟。
   // 只对带 SQLite 文件头的备份做 quick_check（非 SQLite 或老格式备份跳过）。
-  assertBackupDbUsable(path.join(dir, 'workbuddy.db'));
+  assertBackupDbUsable(path.join(dir, dbFileName));
   const now = options.now instanceof Date ? options.now : new Date();
   const ops = options.fsOps && typeof options.fsOps === 'object' ? options.fsOps : {};
   const copyFileSync = typeof ops.copyFileSync === 'function' ? ops.copyFileSync : fs.copyFileSync;
@@ -592,12 +603,12 @@ function restoreSharedPoolState(options = {}) {
   // 绝不能执行「删除当前 sidecar」，否则会顺手删掉唯一一份活 WAL。
   let phase = 'snapshot';
   try {
-    snapshot(sessionDbPath, 'workbuddy.db');
-    for (const suffix of sidecars) snapshot(sessionDbPath + suffix, 'workbuddy.db' + suffix);
+    snapshot(sessionDbPath, dbFileName);
+    for (const suffix of sidecars) snapshot(sessionDbPath + suffix, dbFileName + suffix);
     phase = 'overwrite';
-    copyFileSync(path.join(dir, 'workbuddy.db'), sessionDbPath);
+    copyFileSync(path.join(dir, dbFileName), sessionDbPath);
     for (const suffix of sidecars) {
-      const source = path.join(dir, 'workbuddy.db' + suffix);
+      const source = path.join(dir, dbFileName + suffix);
       const target = sessionDbPath + suffix;
       // 备份里没有 WAL/SHM 时必须移除当前库的 sidecar，否则旧 WAL 会套用到恢复后的主库。
       if (suffix !== '-journal' && fs.existsSync(source)) copyFileSync(source, target);
@@ -607,9 +618,9 @@ function restoreSharedPoolState(options = {}) {
     let rollbackError = null;
     if (phase === 'overwrite') {
       try {
-        if (undo.includes('workbuddy.db')) copyFileSync(path.join(undoDir, 'workbuddy.db'), sessionDbPath);
+        if (undo.includes(dbFileName)) copyFileSync(path.join(undoDir, dbFileName), sessionDbPath);
         for (const suffix of sidecars) {
-          const name = 'workbuddy.db' + suffix;
+          const name = dbFileName + suffix;
           if (undo.includes(name)) copyFileSync(path.join(undoDir, name), sessionDbPath + suffix);
           else removeFileWithRetry(sessionDbPath + suffix);
         }
@@ -643,7 +654,7 @@ function restoreSharedPoolState(options = {}) {
     // 从 manifest 回读实际文件列表：真空快照备份里没有 sidecar，写死的列表会骗人。
     files: manifest && Array.isArray(manifest.files) && manifest.files.length
       ? manifest.files.slice()
-      : ['workbuddy.db', ...sidecars.filter((suffix) => suffix !== '-journal').map((suffix) => 'workbuddy.db' + suffix)],
+      : [dbFileName, ...sidecars.filter((suffix) => suffix !== '-journal').map((suffix) => dbFileName + suffix)],
     dbSnapshot: manifest && typeof manifest.dbSnapshot === 'string' ? manifest.dbSnapshot : '',
   };
 }

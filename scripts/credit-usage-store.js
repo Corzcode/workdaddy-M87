@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { createSessionDb } = require('./session-db.js');
+const { classifyCheckinResult } = require('./checkin-result.js');
 
 const INSERT_USAGE_SQL = `
   INSERT INTO credit_usage_records
@@ -322,7 +323,7 @@ function createCreditUsageStore(options = {}) {
     return result;
   }
 
-  async function saveDailyCheckin({ uid, date, checkedAt, code, message }) {
+  async function saveDailyCheckin({ uid, date, checkedAt, code, message, httpOk, result } = {}) {
     await initialize();
     const accountUid = validIdentity(uid, 'uid');
     const checkinDate = validDate(date);
@@ -330,6 +331,15 @@ function createCreditUsageStore(options = {}) {
     if (!Number.isSafeInteger(timestamp) || timestamp < 0) throw new Error('签到时间无效');
     const responseCode = code === null || code === undefined ? null : Number(code);
     if (responseCode !== null && !Number.isSafeInteger(responseCode)) throw new Error('签到响应 code 无效');
+    if (result !== undefined && (!result || typeof result !== 'object' || typeof result.httpOk !== 'boolean')) {
+      throw new Error('签到请求结果无效');
+    }
+    const classified = classifyCheckinResult({
+      httpOk: result ? result.httpOk : httpOk,
+      code: result ? result.code : responseCode,
+      message: result ? result.message : message,
+    });
+    if (!classified.ok) throw new Error('签到响应未确认成功');
     await db.run(
       `INSERT INTO daily_checkin_records
          (profile_id, uid, checkin_date, checked_at, response_code, message)
@@ -338,7 +348,7 @@ function createCreditUsageStore(options = {}) {
          checked_at = excluded.checked_at,
          response_code = excluded.response_code,
          message = excluded.message`,
-      [profileId, accountUid, checkinDate, timestamp, responseCode, String(message || '')]
+      [profileId, accountUid, checkinDate, timestamp, classified.code, classified.message]
     );
     try { fs.chmodSync(dbPath, 0o600); } catch (_) {}
   }

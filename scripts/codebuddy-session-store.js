@@ -68,7 +68,13 @@ function createCodeBuddySessionStore({readItems, writeChanges}) {
           for (const id of before.keys()) if(!after.has(id)) changes.push({id,before:db.originals.get(id),after:null});
           if(changes.length) {
             const saved=await writeChanges(changes);
-            if(saved?.changed!==changes.length) throw new Error('CodeBuddy 未确认会话写入');
+            if(saved?.migrationError) throw new Error('CodeBuddy 会话归属迁移未确认');
+            if(saved?.outcomes && saved.outcomes.some(item=>item.status!=='committed')) throw new Error('CodeBuddy 会话归属迁移未完全确认');
+            // changed 只统计真正提交的写入，skipped 是服务端比对后确认无需写入的
+            // 幂等变更，moved 交由 outcomes 单独核对。三者必须覆盖全部变更，
+            // 否则说明有更新被丢掉，不能返回成功。
+            const handled = Number(saved?.changed || 0) + Number(saved?.skipped || 0) + Number(saved?.moved || 0);
+            if(handled!==changes.length) throw new Error('CodeBuddy 未确认会话写入');
           }
           return result;
         } finally { db.close(); }
