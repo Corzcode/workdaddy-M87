@@ -207,7 +207,7 @@ try {
       $expectedPackages += "${legacyPrefix}-Portable-${Version}.zip"
     }
     Invoke-WindowsZipBuild -Bash $bash -Profile $profile -ReleaseVersion $Version -CachedPython $PythonPath -GoExecutable $GoPath
-    $packages += Invoke-WindowsInstallerBuild -Bash $bash -Profile $profile -PackageName $packageName -ReleaseVersion $Version -Compiler $iscc
+    $packages += Invoke-WindowsInstallerBuild -Profile $profile -PackageName $packageName -ReleaseVersion $Version -Compiler $iscc
   }
   $actualPackages = @(Get-ChildItem -LiteralPath $OutputDirectory -File |
     Where-Object { $_.Name -like "*-Setup-$Version.exe" -or $_.Name -like "*-Portable-$Version.zip" } |

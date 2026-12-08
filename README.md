@@ -86,7 +86,7 @@ node scripts/check-test-inventory.js
 node --test --test-timeout=120000 scripts/test/*.test.js
 ```
 
-当前基线：**201 项测试 / 23 个测试文件全绿**。只有 `scripts/test/` 顶层的 `*.test.js` 会被流水线收集，子目录或其它位置的测试视为未覆盖；`check-test-inventory.js` 会直接拦下这类孤岛测试。
+当前基线：**202 项测试 / 23 个测试文件全绿**。只有 `scripts/test/` 顶层的 `*.test.js` 会被流水线收集，子目录或其它位置的测试视为未覆盖；`check-test-inventory.js` 会直接拦下这类孤岛测试。
 
 推送前可在本地启用同一套门禁，测试不通过会直接中止 `git push`：
 

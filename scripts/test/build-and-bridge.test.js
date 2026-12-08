@@ -169,3 +169,42 @@ test('原生启动器用目录模式编译并带图标资源，便携版 EXE 不
     'rsrc.syso 与 ' + iconLabel + ' 不一致：换图标后要重新生成（rsrc -ico <icon> -o windows-native/rsrc.syso）'
   );
 });
+
+test('发布脚本给内部函数传参必须与函数声明一致', () => {
+  // 曾经给 Invoke-WindowsInstallerBuild 多传了 -Bash，PowerShell 绑定参数时直接抛
+  // 「A parameter cannot be found that matches parameter name 'Bash'」，而该错误
+  // 只在 CI 出安装包那一步暴露，本地跑便携包完全看不到。
+  const source = readSource('build-win-release.ps1').replace(/`\n/g, ' ');
+
+  const declared = new Map();
+  for (const match of source.matchAll(/function\s+([A-Za-z][\w-]*)\s*\{\s*param\s*\(/g)) {
+    const open = source.indexOf('(', match.index + match[0].length - 1);
+    let depth = 0;
+    let close = -1;
+    for (let i = open; i < source.length; i += 1) {
+      if (source[i] === '(') depth += 1;
+      else if (source[i] === ')') {
+        depth -= 1;
+        if (depth === 0) { close = i; break; }
+      }
+    }
+    assert.ok(close > open, '无法解析 ' + match[1] + ' 的参数块');
+    const block = source.slice(open + 1, close);
+    declared.set(match[1], new Set([...block.matchAll(/\$([A-Za-z_]\w*)/g)].map((m) => m[1].toLowerCase())));
+  }
+  assert.ok(declared.size >= 2, '没有解析到 build-win-release.ps1 的内部函数');
+
+  const problems = [];
+  for (const line of source.split('\n')) {
+    const call = line.match(/\b(Invoke-[A-Za-z][\w-]*)\s+(-\S.*)$/);
+    if (!call) continue;
+    const names = declared.get(call[1]);
+    if (!names) continue;
+    for (const arg of call[2].matchAll(/(?:^|\s)-([A-Za-z]\w*)/g)) {
+      if (!names.has(arg[1].toLowerCase())) {
+        problems.push(call[1] + ' 没有参数 -' + arg[1] + '：' + line.trim().slice(0, 90));
+      }
+    }
+  }
+  assert.deepEqual(problems, [], '传了未声明的参数，PowerShell 会在运行到那一步时直接失败');
+});
