@@ -10,7 +10,12 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const root = path.join(__dirname, '..');
-const daemon = fs.readFileSync(path.join(root, 'daemon.js'), 'utf8');
+// Windows CI 按 core.autocrlf 把仓库检出成 CRLF；源码断言统一换行后再比较，
+// 否则按 \n 写的正则会在 CI 上匹配不到，整个测试文件在加载期就失败。
+function readSource(...segments) {
+  return fs.readFileSync(path.join(root, ...segments), 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+}
+const daemon = readSource('daemon.js');
 const downloaderBlock = daemon.match(/function downloadUrlToFile\([\s\S]*?\n}\n\nfunction downloadUpdateWindows/);
 assert.ok(downloaderBlock, 'shared update downloader must exist');
 const downloaderSource = downloaderBlock[0].replace(/\n\nfunction downloadUpdateWindows$/, '');
@@ -125,26 +130,26 @@ test('offline update cache accepts both old and new SHA-256 field names', () => 
   assert.match(daemon, /normalizeAssetSha256\(c\.dmgSha256\) \|\| normalizeAssetSha256\(c\.assetSha256\)/);
   assert.match(daemon, /dmgSha256: updateState\.dmgSha256/);
   assert.match(daemon, /updateState\.dmgSha256 = cache\.dmgSha256 \|\| cache\.assetSha256/);
-  const updateService = fs.readFileSync(path.join(root, 'update-service.js'), 'utf8');
+  const updateService = readSource('update-service.js');
   assert.match(updateService, /'gitee\.com'/);
 });
 
 test('Windows update probes the real profile port family and persisted port', () => {
-  const apply = fs.readFileSync(path.join(root, 'apply-update.ps1'), 'utf8');
+  const apply = readSource('apply-update.ps1');
   assert.match(apply, /47832, 17832, 27832, 37832/);
   assert.match(apply, /ui-port\.json/);
   assert.doesNotMatch(apply, /\(\[int\]\$Port \+ 1\)/);
 });
 
 test('Windows process boundary allows all four products without weakening path checks', () => {
-  const boundary = fs.readFileSync(path.join(root, 'windows-process-boundary.ps1'), 'utf8');
+  const boundary = readSource('windows-process-boundary.ps1');
   assert.match(boundary, /\^\(\?i:WorkBuddy\|WorkBuddyAI\|CodeBuddy CN\|CodeBuddy\)\\\.exe\$/);
   assert.match(boundary, /Assert-SameProcessOwner/);
   assert.match(boundary, /Resolve-StrictWindowsPath/);
 });
 
 test('manual Setup keeps a pre-install backup and restores it on incomplete installation', () => {
-  const installer = fs.readFileSync(path.join(root, 'win', 'workdaddy.iss'), 'utf8');
+  const installer = readSource('win', 'workdaddy.iss');
   assert.match(installer, /RobocopySetupTree\(AppDir, SetupBackupDir/);
   assert.match(installer, /procedure DeinitializeSetup/);
   assert.match(installer, /SetupBackupMade and not SetupInstallSucceeded/);

@@ -6,7 +6,12 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const daemon = fs.readFileSync(path.join(__dirname, '..', 'daemon.js'), 'utf8');
+// Windows CI 会按 core.autocrlf 检出为 CRLF；统一换行后再做正则提取，
+// 否则按 \n 写的边界正则匹配不到，测试文件会在加载期整体失败。
+function readSource(name) {
+  return fs.readFileSync(path.join(__dirname, '..', name), 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+}
+const daemon = readSource('daemon.js');
 const block = daemon.match(/\/\/ __wbsInjectionTargetBlockStart([\s\S]*?)\/\/ __wbsInjectionTargetBlockEnd/);
 assert.ok(block, 'daemon injection-target pure-function block must exist');
 const context = { URL, path, process };
@@ -135,7 +140,7 @@ test('built injection source embeds URL-only trust config without changing API/C
 });
 
 test('inject.js runtime guard rejects subframes and untrusted locations before token assignment', () => {
-  const inject = fs.readFileSync(path.join(__dirname, '..', 'inject.js'), 'utf8');
+  const inject = readSource('inject.js');
   const guard = inject.match(/var INJECTION_TARGET = __WBS_INJECTION_TARGET__;([\s\S]*?)\n  \/\/ This runs before/);
   assert.ok(guard, 'inject runtime guard must exist before token assignment');
   assert.ok(inject.indexOf('if (!wbsCurrentInjectionTargetIsTrusted()) return;') < inject.indexOf("var WBS_API_TOKEN = '__WBS_API_TOKEN__';"));

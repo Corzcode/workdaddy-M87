@@ -244,3 +244,9 @@ test('build entry points run the release version checker', () => {
     assert.match(source(`scripts/${name}`), /check-release-config\.js/, name);
   }
 });
+
+test('gitattributes pins JavaScript to LF so Windows checkouts match source assertions', () => {
+  const rules = source('.gitattributes').replace(/\r\n/g, '\n').split('\n').map(line => line.trim());
+  assert.ok(rules.includes('*.js text eol=lf'), '.gitattributes 必须把 *.js 固定为 LF');
+  assert.ok(rules.includes('*.sh text eol=lf'), '.gitattributes 必须把 *.sh 固定为 LF');
+});
