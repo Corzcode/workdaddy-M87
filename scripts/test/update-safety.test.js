@@ -99,6 +99,14 @@ test('shared downloader enforces the byte limit while streaming and removes the 
   assert.equal(fs.existsSync(dest), false);
 });
 
+test('shared downloader removes a zero-byte response instead of leaving a partial', async t => {
+  const dir = temporaryDir(t);
+  const dest = path.join(dir, 'asset.part');
+  const https = fakeHttps([{ body: Buffer.alloc(0) }]);
+  await assert.rejects(loadDownloader(https)('https://github.com/release/asset', dest, { maxBytes: 8 }), /下载文件为空/);
+  assert.equal(fs.existsSync(dest), false);
+});
+
 test('shared downloader rejects oversized content-length before writing a body', async t => {
   const dir = temporaryDir(t);
   const dest = path.join(dir, 'asset.part');

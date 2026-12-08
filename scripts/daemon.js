@@ -1521,7 +1521,12 @@ function downloadUrlToFile(url, dest, options) {
           });
           out.on('finish', () => {
             if (aborted) return;
-            if (received <= 0) return fail(new Error('下载文件为空'), false);
+            if (received <= 0) {
+              // finish 早于 close：句柄可能还没释放，等 close 再删空文件。
+              if (out.closed) return fail(new Error('下载文件为空'), false);
+              out.once('close', () => fail(new Error('下载文件为空'), false));
+              return;
+            }
             finish(resolve, { size: received, totalBytes: total, resumed: startAt > 0 });
           });
           res.pipe(out);
