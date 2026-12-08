@@ -1280,6 +1280,11 @@ function downloadUrlToFilePowerShell(url, dest, options) {
       let stat = null;
       try { stat = fs.statSync(dest); } catch (_) {}
       const size = stat && stat.isFile() ? stat.size : 0;
+      // 6 = 超过 maxBytes：超限的半成品没有续传价值，必须删掉，否则每次重试都会再超限。
+      if (code === 6) {
+        try { fs.rmSync(dest, { force: true, maxRetries: 5, retryDelay: 50 }); } catch (_) {}
+        return fail(new Error('更新包超过大小限制（500MB）'));
+      }
       // 3 = 服务端 416：本地字节数已不小于远端文件，按下载完成处理，交给哈希校验裁决。
       const complete = code === 0 || code === 3 || (code === 4 && size > existing && size > 0);
       if (!complete) {
@@ -1405,7 +1410,10 @@ function downloadUrlToFile(url, dest, options) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let redirects = 0;
-    const removePartial = () => { try { fs.rmSync(dest, { force: true }); } catch (_) {} };
+    const removePartial = () => {
+      // 杀软/索引器可能短暂占用刚关闭的文件，重试几次再放弃。
+      try { fs.rmSync(dest, { force: true, maxRetries: 5, retryDelay: 50 }); } catch (_) {}
+    };
     const finish = (fn, value) => {
       if (settled) return;
       settled = true;
@@ -1487,8 +1495,22 @@ function downloadUrlToFile(url, dest, options) {
             if (aborted) return;
             aborted = true;
             try { req.destroy(); } catch (_) {}
-            try { out.destroy(); } catch (_) {}
-            fail(error, keepPartial);
+            if (keepPartial) {
+              try { out.destroy(); } catch (_) {}
+              return fail(error, true);
+            }
+            // Windows 不允许删除仍被写流打开的文件：等 close 真正释放句柄后再清理，
+            // 否则 rmSync 抛 EBUSY/EPERM 被吞掉，会留下一个超限的 .part。
+            const cleanup = () => {
+              removePartial();
+              finish(reject, error);
+            };
+            if (out.closed) {
+              cleanup();
+              return;
+            }
+            out.once('close', cleanup);
+            try { out.destroy(); } catch (_) { cleanup(); }
           };
           out.on('error', (error) => abort(error, true));
           res.on('error', (error) => abort(error, true));
