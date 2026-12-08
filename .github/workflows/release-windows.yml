@@ -44,11 +44,42 @@ jobs:
       - name: Run tests
         shell: pwsh
         run: |
-          $files = Get-ChildItem -LiteralPath scripts/test -Filter *.test.js |
+          # 测试文件不入库（.gitignore 排除 scripts/test/），发布流水线只做语法门禁；
+          # 若分支里确实带了测试文件，再顺带跑一遍。
+          node --check scripts/daemon.js
+          if ($LASTEXITCODE -ne 0) { throw "daemon.js 语法检查失败" }
+          node --check scripts/inject.js
+          if ($LASTEXITCODE -ne 0) { throw "inject.js 语法检查失败" }
+          $testDir = Join-Path $PWD 'scripts/test'
+          if (-not (Test-Path -LiteralPath $testDir -PathType Container)) {
+            Write-Host '未找到 scripts/test（测试文件不入库），跳过单元测试'
+            exit 0
+          }
+          $files = Get-ChildItem -LiteralPath $testDir -Filter *.test.js |
             ForEach-Object { $_.FullName }
-          if (-not $files) { throw '未找到测试文件' }
+          if (-not $files) {
+            Write-Host 'scripts/test 为空，跳过单元测试'
+            exit 0
+          }
           node --test $files
           if ($LASTEXITCODE -ne 0) { throw "测试失败（退出码 $LASTEXITCODE）" }
+
+      - name: Run launcher (Go) unit tests
+        shell: pwsh
+        run: |
+          # 仓库没有 go.mod，必须用 GOPATH 模式，否则 go 直接报 cannot find main module。
+          if (-not (Test-Path -LiteralPath scripts/windows-native/main_test.go -PathType Leaf)) {
+            Write-Host '未找到 Go 测试，跳过'
+            exit 0
+          }
+          $env:GO111MODULE = 'off'
+          Push-Location -LiteralPath scripts/windows-native
+          try {
+            go test . -count=1
+            if ($LASTEXITCODE -ne 0) { throw "Go 测试失败（退出码 $LASTEXITCODE）" }
+          } finally {
+            Pop-Location
+          }
 
       - name: Resolve release version
         id: version

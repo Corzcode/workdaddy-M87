@@ -132,7 +132,9 @@ function readJournal(appDataDir) {
 /**
  * 写入初始 PREPARED journal。
  *
- * plan: { backupDir, keep, remove, branches, operationId?, startedAt? }
+ * plan: { backupDir, quarantineDir, operationId?, startedAt?, keep, remove, branches }
+ * quarantineDir 记录被删副本的消息文件被搬去的隔离区，必须早于任何破坏性写入
+ * 落盘，否则恢复备份时找不到正文。
  * remove 成员可带 file 快照；未提供时写入“文件不存在”的空快照。
  */
 function startJournal(appDataDir, plan = {}) {
@@ -142,6 +144,7 @@ function startJournal(appDataDir, plan = {}) {
     startedAt: text(source.startedAt) || nowIso(),
     updatedAt: text(source.updatedAt) || nowIso(),
     backupDir: text(source.backupDir),
+    quarantineDir: text(source.quarantineDir),
     stage: 'PREPARED',
     keep: normalizeList(source.keep, normalizeMember),
     remove: normalizeList(source.remove, normalizeRemove),

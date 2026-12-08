@@ -146,6 +146,22 @@ const BACKUP_DIR_NAME = 'shared-pool-backup';
 // 旧版本按时间戳生成备份目录；新版本固定为单份备份，升级后顺带清理这些遗留目录。
 const LEGACY_BACKUP_RE = /^shared-pool-backup-\d{8}-\d{6}(-\d+)?$/;
 
+function pad2(value) {
+  return String(value).padStart(2, '0');
+}
+
+// 被顶下来的旧备份改用 legacy 时间戳名：resolveSharedPoolBackupDir() 本来就认
+// 这个格式，面板「恢复备份」因此仍能发现它；而 .shared-pool-backup.old-<ts> 这种
+// 名字既不被 resolver 识别，又会被临时目录清理逻辑当成残留删掉。
+function legacyBackupName(appDataDir, now) {
+  const stamp = '' + now.getFullYear() + pad2(now.getMonth() + 1) + pad2(now.getDate()) +
+    '-' + pad2(now.getHours()) + pad2(now.getMinutes()) + pad2(now.getSeconds());
+  let candidate = path.join(text(appDataDir), BACKUP_DIR_NAME + '-' + stamp);
+  let n = 1;
+  while (fs.existsSync(candidate)) candidate = path.join(text(appDataDir), BACKUP_DIR_NAME + '-' + stamp + '-' + (n++));
+  return candidate;
+}
+
 function isPathInside(parent, target) {
   const rel = path.relative(path.resolve(parent), path.resolve(target));
   return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
@@ -211,10 +227,37 @@ function readSharedPoolBackupInfo(appDataDir, preferredDir) {
     createdAt: manifest && typeof manifest.createdAt === 'string' ? manifest.createdAt : null,
     files: manifest && Array.isArray(manifest.files) ? manifest.files : files,
     bytes,
+    // 面板可据此提示这份备份是否来自 SQLite 自洽快照（真空快照才强一致）。
+    dbSnapshot: manifest && typeof manifest.dbSnapshot === 'string' ? manifest.dbSnapshot : '',
   };
 }
 
-// 清理本模块的临时目录；保留最近一分钟的目录，避免误删并发请求正在写入的备份。
+// 临时目录（备份 staging 与恢复 undo）名里带了 process.pid。GB 级库的备份或
+// 慢盘恢复完全可能超过一分钟，只按 mtime 判断会把另一个请求正在写的目录删掉。
+// 因此三条规则叠加，缺一不可：
+//   1. 目录名带 pid 且进程仍存活 -> 跳过
+//   2. 一分钟内的新目录 -> 跳过
+//   3. 超过 24 小时 -> 一律清理（防 pid 复用导致永久残留）
+const TEMP_PROTECT_MS = 60 * 1000;
+const TEMP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function tempOwnerPid(name) {
+  // 时间戳是 13 位毫秒数，pid 不会超过 9 位，据此区分两段数字。
+  const match = /-(\d{1,9})-(\d{10,16})$/.exec(String(name || ''));
+  return match ? Number(match[1]) : 0;
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM 说明进程存在但当前用户无权发信号，仍算存活。
+    return !!(error && error.code === 'EPERM');
+  }
+}
+
 function removeStaleSharedPoolTemps(appDataDir) {
   let entries;
   try { entries = fs.readdirSync(appDataDir, { withFileTypes: true }); } catch (_) { return; }
@@ -223,7 +266,10 @@ function removeStaleSharedPoolTemps(appDataDir) {
     const dir = path.join(appDataDir, entry.name);
     let age = 0;
     try { age = Date.now() - fs.statSync(dir).mtimeMs; } catch (_) { continue; }
-    if (age < 60 * 1000) continue;
+    if (age < TEMP_MAX_AGE_MS) {
+      if (age < TEMP_PROTECT_MS) continue;
+      if (isProcessAlive(tempOwnerPid(entry.name))) continue;
+    }
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
   }
 }
@@ -237,6 +283,110 @@ function removeLegacyBackupDirs(appDataDir, keepDir) {
     const dir = path.join(appDataDir, entry.name);
     if (path.resolve(dir) === path.resolve(keepDir)) continue;
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+  }
+}
+
+function sqlLiteral(value) {
+  return "'" + String(value).replace(/'/g, "''") + "'";
+}
+
+const SQLITE_HEADER = Buffer.from('SQLite format 3\u0000', 'binary');
+
+function readSqliteHeader(file) {
+  let fd = null;
+  try {
+    fd = fs.openSync(file, 'r');
+    const head = Buffer.alloc(SQLITE_HEADER.length);
+    if (fs.readSync(fd, head, 0, head.length, 0) < head.length) return null;
+    return head;
+  } catch (_) {
+    return null;
+  } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch (_) {} }
+  }
+}
+
+function looksLikeSqlite(file) {
+  const head = readSqliteHeader(file);
+  return !!head && head.equals(SQLITE_HEADER);
+}
+
+function openSqliteReadOnly(file) {
+  let sqlite = null;
+  try { sqlite = require('node:sqlite'); } catch (_) { return null; }
+  if (!sqlite || typeof sqlite.DatabaseSync !== 'function') return null;
+  try { return new sqlite.DatabaseSync(file, { readOnly: true }); } catch (_) { return null; }
+}
+
+// VACUUM INTO 在一个读事务内生成自包含快照：直接把运行中的主库、-wal、-shm
+// 分三次 copyFileSync 会得到三个不同时间点的文件，可能包含「半条 WAL」，
+// 备份打不开或恢复到不一致状态。失败（客户端持排他锁、主库损坏、node:sqlite
+// 不可用）时由调用方回退到逐文件复制，并把实际模式写进 manifest。
+//
+// 两个必须注意的坑：
+//   1. DatabaseSync(path) 在文件不存在时会「创建」一个 0 字节空库，VACUUM 随后
+//      会对这个空库成功，得到一份内容为空却被标记为可信的备份。所以先校验
+//      size（真实 workbuddy.db 不可能小于一个 page）。
+//   2. 连接必须只读：读写连接在 close 时若为最后一个连接会 checkpoint 并删除
+//      -wal，反而把要备份的边车吃掉。
+function vacuumIntoSnapshot(sessionDbPath, targetPath) {
+  let stat;
+  try { stat = fs.statSync(sessionDbPath); } catch (_) { return false; }
+  if (!stat.isFile() || stat.size < 512) return false;
+  // VACUUM INTO 要求目标文件不存在。
+  try { fs.rmSync(targetPath, { force: true }); } catch (_) { return false; }
+  const db = openSqliteReadOnly(sessionDbPath);
+  if (!db) return false;
+  try {
+    db.exec('PRAGMA busy_timeout = 8000');
+    db.exec('VACUUM INTO ' + sqlLiteral(targetPath));
+  } catch (_) {
+    return false;
+  } finally {
+    try { db.close(); } catch (_) {}
+  }
+  // 只认「存在 + 有 SQLite 文件头」，不做全量 integrity_check（GB 级库要几十秒）。
+  return looksLikeSqlite(targetPath);
+}
+
+// Windows 上杀软/索引器/资源管理器预览会短暂占用 -wal/-shm，rmSync 常抛 EBUSY。
+// 重试三次可以避免整条恢复流程因此无谓地回滚。
+function sleepSync(ms) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch (_) {}
+}
+
+function removeFileWithRetry(file, attempts = 3) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.rmSync(file, { force: true });
+      return;
+    } catch (error) {
+      if (attempt + 1 >= attempts) throw error;
+      sleepSync(100);
+    }
+  }
+}
+
+// 备份库自身先过一遍 quick_check：半写/损坏的备份覆盖上去，比不恢复更糟。
+// 没有 SQLite 文件头的备份（老格式、或测试用的占位文件）跳过这项检查。
+function assertBackupDbUsable(backupDbPath) {
+  if (!looksLikeSqlite(backupDbPath)) return;
+  const db = openSqliteReadOnly(backupDbPath);
+  if (!db) return;
+  let verdict = '';
+  try {
+    const row = db.prepare('PRAGMA quick_check').get();
+    verdict = row ? String(Object.values(row)[0] == null ? '' : Object.values(row)[0]) : '';
+  } catch (error) {
+    verdict = 'error: ' + error.message;
+  } finally {
+    try { db.close(); } catch (_) {}
+  }
+  if (verdict.trim().toLowerCase() !== 'ok') {
+    throw Object.assign(
+      new Error('共享池备份数据库未通过完整性校验，已停止恢复以免覆盖现有数据：' + (verdict || '未知结果')),
+      { code: 'EBADBACKUP', backupDir: path.dirname(backupDbPath) }
+    );
   }
 }
 
@@ -256,45 +406,104 @@ function backupSharedPoolState(options = {}) {
   fs.rmSync(tempDir, { recursive: true, force: true });
   fs.mkdirSync(tempDir, { recursive: true, mode: 0o700 });
   const copied = [];
-  const copy = (file, required) => {
-    if (!file || !fs.existsSync(file)) {
-      if (required) throw new Error('备份文件不存在: ' + path.basename(file || ''));
-      return;
-    }
-    const target = path.join(tempDir, path.basename(file));
-    fs.copyFileSync(file, target);
-    copied.push(path.basename(file));
+  const ops = options.fsOps && typeof options.fsOps === 'object' ? options.fsOps : {};
+  const renameSync = typeof ops.renameSync === 'function' ? ops.renameSync : fs.renameSync;
+  const copyFileSync = typeof ops.copyFileSync === 'function' ? ops.copyFileSync : fs.copyFileSync;
+  const vacuumInto = typeof options.vacuumInto === 'function' ? options.vacuumInto : vacuumIntoSnapshot;
+  const copyOne = (file, targetName) => {
+    copyFileSync(file, path.join(tempDir, targetName));
+    if (!copied.includes(targetName)) copied.push(targetName);
+  };
+  const statSignature = (file) => {
+    try { const stat = fs.statSync(file); return stat.size + ':' + stat.mtimeMs; } catch (_) { return ''; }
   };
   try {
-    copy(sessionDbPath, true);
-    // WAL/SHM 不是每个版本的 WorkBuddy 都会保留；存在时一并复制。
-    copy(sessionDbPath + '-wal', false);
-    copy(sessionDbPath + '-shm', false);
-    copy(metaPath, true);
+    const walPath = sessionDbPath + '-wal';
+    const walBefore = statSignature(walPath);
+    let dbSnapshot = 'file-copy';
+    let walCopied = false;
+    if (vacuumInto(sessionDbPath, path.join(tempDir, 'workbuddy.db'))) {
+      dbSnapshot = 'vacuum-into';
+      copied.push('workbuddy.db');
+    } else {
+      if (!fs.existsSync(sessionDbPath)) throw new Error('备份文件不存在: ' + path.basename(sessionDbPath));
+      // 主库先落地；-wal 只在探测前后 stat 完全未变时才复制，否则可能把探测
+      // 之后才 checkpoint 进主库的帧再叠加一次。-shm 一律不进备份：它是可重建
+      // 缓存，与 -wal 不同步的 shm 是最大的损坏来源。
+      copyOne(sessionDbPath, 'workbuddy.db');
+      if (walBefore && statSignature(walPath) === walBefore) {
+        copyOne(walPath, 'workbuddy.db-wal');
+        walCopied = true;
+      }
+    }
+    if (!fs.existsSync(metaPath)) throw new Error('备份文件不存在: ' + path.basename(metaPath));
+    copyOne(metaPath, 'meta.json');
     fs.writeFileSync(path.join(tempDir, 'manifest.json'), JSON.stringify({
       createdAt: now.toISOString(),
       files: copied,
+      // 记录这份备份是否来自 SQLite 自洽快照，便于事后判断它是否可信。
+      dbSnapshot,
+      walCopied,
+      shmOmitted: true,
+      consistent: dbSnapshot === 'vacuum-into',
       note: '始终只保留最新一份备份。恢复请使用 WorkDaddy 面板的「恢复备份」，它会先关闭 WorkBuddy，再用这些文件覆盖回原位置。',
     }, null, 2), { mode: 0o600 });
     const replaced = fs.existsSync(backupDir);
     let oldDir = '';
     if (replaced) {
-      oldDir = path.join(appDataDir, '.shared-pool-backup.old-' + now.getTime());
-      try { fs.renameSync(backupDir, oldDir); }
-      catch (_) { fs.rmSync(backupDir, { recursive: true, force: true }); oldDir = ''; }
+      oldDir = legacyBackupName(appDataDir, now);
+      try {
+        renameSync(backupDir, oldDir);
+      } catch (error) {
+        // 旧备份移不开时绝不能删除：那可能是磁盘上唯一一份可恢复数据。
+        throw Object.assign(
+          new Error('无法替换旧备份（' + error.message + '），已保留原备份且未做任何改动'),
+          { code: 'EBACKUPPRESERVE', oldBackupDir: backupDir }
+        );
+      }
     }
+    const placeTempDir = () => {
+      try {
+        renameSync(tempDir, backupDir);
+        return;
+      } catch (error) {
+        // Windows 上跨卷 rename 会抛 EXDEV（备份目录可能是指向别的盘的 junction）。
+        // tempDir 是我们自己的临时目录，复制后删除是安全的。
+        if (!error || error.code !== 'EXDEV') throw error;
+        fs.cpSync(tempDir, backupDir, { recursive: true, errorOnExist: true, force: false });
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    };
     try {
-      fs.renameSync(tempDir, backupDir);
+      placeTempDir();
     } catch (error) {
-      if (oldDir) { try { fs.renameSync(oldDir, backupDir); } catch (_) {} }
+      // 先把可能半途落位的 backupDir 清掉：EXDEV 分支的 cpSync 可能只复制了一部分，
+      // 而 resolveSharedPoolBackupDir() 会优先返回这个名字，留下一份「看起来最新、
+      // 实际损坏」的备份比没有备份更危险。旧备份已改名到 oldDir（或本来就不存在），
+      // 所以这里只会是半成品；万一是个完好备份（并发场景）就不动它。
+      try {
+        if (replaced || !isBackupDirectory(backupDir)) fs.rmSync(backupDir, { recursive: true, force: true });
+      } catch (_) {}
+      let restoreError = null;
+      if (oldDir) {
+        try { renameSync(oldDir, backupDir); } catch (renameError) { restoreError = renameError; }
+      }
+      if (restoreError) {
+        // 新备份没落位、旧备份也改不回来时，旧备份仍完整地留在 oldDir，
+        // 必须把路径告诉用户，不能静默吞掉这次失败。
+        throw Object.assign(
+          new Error('新备份未能落位（' + error.message + '），旧备份已保留在 ' + oldDir),
+          { code: 'EBACKUPPRESERVE', oldBackupDir: oldDir }
+        );
+      }
       throw error;
     }
     if (oldDir) { try { fs.rmSync(oldDir, { recursive: true, force: true }); } catch (_) {} }
     removeLegacyBackupDirs(appDataDir, backupDir);
-    return { dir: backupDir, files: copied, replaced };
+    return { dir: backupDir, files: copied, replaced, dbSnapshot };
   } catch (error) {
     try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
-    error.backupDir = backupDir;
+    if (!error.backupDir) error.backupDir = backupDir;
     throw error;
   }
 }
@@ -308,37 +517,63 @@ function restoreSharedPoolState(options = {}) {
   if (!appDataDir || !sessionDbPath) throw new Error('缺少共享池恢复参数');
   const dir = text(options.backupDir) || resolveSharedPoolBackupDir(appDataDir, '');
   if (!dir || !isBackupDirectory(dir)) throw new Error('没有可用的共享池备份');
+  // 恢复前先确认备份本身可用：一份损坏/半写的备份覆盖上去，比不恢复更糟。
+  // 只对带 SQLite 文件头的备份做 quick_check（非 SQLite 或老格式备份跳过）。
+  assertBackupDbUsable(path.join(dir, 'workbuddy.db'));
   const now = options.now instanceof Date ? options.now : new Date();
-  const sidecars = ['-wal', '-shm'];
-  const undoDir = path.join(appDataDir, '.shared-pool-restore-undo-' + now.getTime());
+  const ops = options.fsOps && typeof options.fsOps === 'object' ? options.fsOps : {};
+  const copyFileSync = typeof ops.copyFileSync === 'function' ? ops.copyFileSync : fs.copyFileSync;
+  // -journal 是热回滚日志，套用到恢复后的主库会把库回滚回旧状态，永远不能留。
+  const sidecars = ['-wal', '-shm', '-journal'];
+  // 目录名带 pid：清理逻辑据此判断这份 undo 快照是否属于仍在运行的恢复流程。
+  const undoDir = path.join(appDataDir, '.shared-pool-restore-undo-' + process.pid + '-' + now.getTime());
   fs.mkdirSync(appDataDir, { recursive: true, mode: 0o700 });
+  removeStaleSharedPoolTemps(appDataDir);
   fs.mkdirSync(undoDir, { recursive: true, mode: 0o700 });
   const undo = [];
   const snapshot = (file, name) => {
     if (!fs.existsSync(file)) return;
-    fs.copyFileSync(file, path.join(undoDir, name));
+    copyFileSync(file, path.join(undoDir, name));
     undo.push(name);
   };
+  // phase 标记 live 文件是否已被改写。快照阶段就失败时一行都没动，回滚分支
+  // 绝不能执行「删除当前 sidecar」，否则会顺手删掉唯一一份活 WAL。
+  let phase = 'snapshot';
   try {
     snapshot(sessionDbPath, 'workbuddy.db');
     for (const suffix of sidecars) snapshot(sessionDbPath + suffix, 'workbuddy.db' + suffix);
-    fs.copyFileSync(path.join(dir, 'workbuddy.db'), sessionDbPath);
+    phase = 'overwrite';
+    copyFileSync(path.join(dir, 'workbuddy.db'), sessionDbPath);
     for (const suffix of sidecars) {
       const source = path.join(dir, 'workbuddy.db' + suffix);
       const target = sessionDbPath + suffix;
       // 备份里没有 WAL/SHM 时必须移除当前库的 sidecar，否则旧 WAL 会套用到恢复后的主库。
-      if (fs.existsSync(source)) fs.copyFileSync(source, target);
-      else fs.rmSync(target, { force: true });
+      if (suffix !== '-journal' && fs.existsSync(source)) copyFileSync(source, target);
+      else removeFileWithRetry(target);
     }
   } catch (error) {
-    try {
-      if (undo.includes('workbuddy.db')) fs.copyFileSync(path.join(undoDir, 'workbuddy.db'), sessionDbPath);
-      for (const suffix of sidecars) {
-        const name = 'workbuddy.db' + suffix;
-        if (undo.includes(name)) fs.copyFileSync(path.join(undoDir, name), sessionDbPath + suffix);
-        else fs.rmSync(sessionDbPath + suffix, { force: true });
+    let rollbackError = null;
+    if (phase === 'overwrite') {
+      try {
+        if (undo.includes('workbuddy.db')) copyFileSync(path.join(undoDir, 'workbuddy.db'), sessionDbPath);
+        for (const suffix of sidecars) {
+          const name = 'workbuddy.db' + suffix;
+          if (undo.includes(name)) copyFileSync(path.join(undoDir, name), sessionDbPath + suffix);
+          else removeFileWithRetry(sessionDbPath + suffix);
+        }
+      } catch (rollback) {
+        rollbackError = rollback;
       }
-    } catch (_) {}
+    }
+    if (rollbackError) {
+      // 覆盖失败 + 回滚失败：数据库处于部分覆盖状态，这份 undo 快照是唯一
+      // 可用的恢复点，绝不能删；路径必须带回给调用方和日志。
+      error.undoDir = undoDir;
+      error.rollbackFailed = true;
+      error.message += '；回滚也失败，当前库快照已保留在 ' + undoDir + '（' + rollbackError.message + '）';
+      error.backupDir = dir;
+      throw error;
+    }
     try { fs.rmSync(undoDir, { recursive: true, force: true }); } catch (_) {}
     error.backupDir = dir;
     throw error;
@@ -346,16 +581,18 @@ function restoreSharedPoolState(options = {}) {
   try { fs.rmSync(undoDir, { recursive: true, force: true }); } catch (_) {}
   let backupMeta = null;
   try { backupMeta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')); } catch (_) {}
-  let createdAt = null;
-  try {
-    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
-    if (manifest && typeof manifest.createdAt === 'string') createdAt = manifest.createdAt;
-  } catch (_) {}
+  let manifest = null;
+  try { manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')); } catch (_) {}
+  const createdAt = manifest && typeof manifest.createdAt === 'string' ? manifest.createdAt : null;
   return {
     dir,
     createdAt,
     meta: backupMeta,
-    files: ['workbuddy.db', ...sidecars.map((suffix) => 'workbuddy.db' + suffix)],
+    // 从 manifest 回读实际文件列表：真空快照备份里没有 sidecar，写死的列表会骗人。
+    files: manifest && Array.isArray(manifest.files) && manifest.files.length
+      ? manifest.files.slice()
+      : ['workbuddy.db', ...sidecars.filter((suffix) => suffix !== '-journal').map((suffix) => 'workbuddy.db' + suffix)],
+    dbSnapshot: manifest && typeof manifest.dbSnapshot === 'string' ? manifest.dbSnapshot : '',
   };
 }
 
@@ -381,6 +618,19 @@ function mergeRestoredSharedPoolMeta(metaPath, backupMeta, patch = {}) {
   return current;
 }
 
+// 工作区分组键。三条约束缺一不可：
+//   1. 只按真实项目路径。没有路径时不能退化成按名称：两个不同项目恰好同名
+//      （例如都叫「文档整理」）会被合并，用户会看到其中一个工作区「消失」。
+//   2. 路径大小写归一（仅 Windows）。
+//   3. 同一路径还必须属于同一账号。共享池关闭时按路径跨账号合并，会把另一个
+//      账号的工作区行删掉，那个账号的界面里就凭空少一个工作区。
+function spaceGroupKey(projectPath, userId, isWindows) {
+  const normalized = text(projectPath);
+  if (!normalized) return '';
+  return 'path:' + (isWindows ? normalized.toLowerCase() : normalized) +
+    '|user:' + text(userId);
+}
+
 module.exports = {
   planSharedPoolDedupe,
   backupSharedPoolState,
@@ -389,4 +639,5 @@ module.exports = {
   readSharedPoolBackupInfo,
   resolveSharedPoolBackupDir,
   sharedPoolBackupDir,
+  spaceGroupKey,
 };

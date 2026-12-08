@@ -6,7 +6,7 @@ WorkBuddy 桌面端增强助手 workdaddy 修复更新分支：多账号独立�
 
 - 项目仓库：https://github.com/M87shaonv/workdaddy-M87
 - 上游状态：原上游仓库已不可用，本仓库为独立维护分支。
-- 当前版本：`5.2.0.3`（`DAEMON_BUILD_ID = release-5.2.0.3-global-client-discovery`）
+- 当前版本：`5.2.0.4`（`DAEMON_BUILD_ID = release-5.2.0.4-shared-pool-hardening`）
 - 源码目录：`scripts/`（纯 Node.js / 浏览器 JavaScript，无构建期打包）
 - 平台：Windows 10/11（当前维护重点）；macOS / Linux 脚本保留
 
@@ -44,12 +44,18 @@ node --check scripts/win-launcher.js
 powershell -File scripts/build-windows-native.ps1
 
 # Windows 安装包（需要 Git Bash、Inno Setup、Python，详见脚本参数）
-powershell -File scripts/build-win-release.ps1 -Version 5.2.0.3
+powershell -File scripts/build-win-release.ps1 -Version 5.2.0.4
 ```
 
 运行数据默认位于 `%APPDATA%\WorkDaddy`，账号备份位于其 `accounts/` 子目录；这些数据不属于源码，已被 `.gitignore` 排除。
 
 `scripts/node_modules/ws` 是运行时唯一内置依赖（MIT），为保持仓库可直接运行而保留；新增依赖时请同时提交 `package.json` 与锁文件。
+
+测试文件（`scripts/test/*.test.js`）只保留在本地，不纳入版本控制，发布流水线仅做 `node --check` 语法门禁。本地运行测试需显式传入文件列表：
+
+```bash
+node --test scripts/test/*.test.js
+```
 
 ## 许可
 

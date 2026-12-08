@@ -22,6 +22,9 @@ accounts/
 telemetry/
 update/
 .*
+# 测试文件只保留在本地，不纳入版本控制
+scripts/test/
+
 # GitHub Actions 工作流需要纳入版本控制
 !.github/
 !.github/**

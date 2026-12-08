@@ -11362,9 +11362,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           var removed = Number(deduped.removed) || 0;
           var freed = sessionCopySizeText(Number(deduped.freedBytes) || 0);
           var spaceMerged = Number(result && result.migrated && result.migrated.spaceDedupe && result.migrated.spaceDedupe.removed) || 0;
+          // 归属迁移已降级为「尽力而为」：去重和状态都已落盘，失败只提示、不回退。
+          var warning = String((result && result.warning) || '');
           toast('已开启共享会话池' +
             (removed ? '（合并 ' + removed + ' 个重复副本，释放 ' + freed + '）' : '') +
-            (spaceMerged ? '；合并 ' + spaceMerged + ' 个重复工作区' : ''), false, root);
+            (spaceMerged ? '；合并 ' + spaceMerged + ' 个重复工作区' : '') +
+            (warning ? '；' + warning : ''), false, root);
         } else {
           toast('已关闭共享会话池；会话数据未改动', false, root);
         }

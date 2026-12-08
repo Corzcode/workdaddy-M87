@@ -431,6 +431,9 @@ function createSessionDb(options = {}) {
         let db;
         try {
           db = new sqliteModule.DatabaseSync(dbPath);
+          // 官方客户端可能正在写库；默认 busy_timeout=0 会让 BEGIN IMMEDIATE 立刻
+          // 抛 SQLITE_BUSY，把整组写入退化成随机失败。
+          db.exec('PRAGMA busy_timeout = 8000');
           db.exec('BEGIN IMMEDIATE');
           const results = preparedStatements.map((statement) => {
             const result = db.prepare(statement.sql).run(...statement.params);
@@ -473,7 +476,7 @@ function createSessionDb(options = {}) {
         const compiled = bindCliSql(statement.sql, statement.params);
         return statement.hasTrailingSemicolon ? compiled : compiled + '\n;';
       }).join('\n');
-      await runCli(sqliteCommand, ['-bail', dbPath], `BEGIN IMMEDIATE;\n${sql}\nCOMMIT;\n`);
+      await runCli(sqliteCommand, ['-bail', dbPath], `.timeout 8000\nBEGIN IMMEDIATE;\n${sql}\nCOMMIT;\n`);
       return preparedStatements.map(() => ({ changes: null, lastInsertRowid: null }));
     },
   };

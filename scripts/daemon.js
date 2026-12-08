@@ -36,6 +36,7 @@ const {
   restoreSharedPoolState,
   mergeRestoredSharedPoolMeta,
   readSharedPoolBackupInfo,
+  spaceGroupKey: buildSpaceGroupKey,
 } = require('./shared-session-pool.js');
 const {
   startJournal,
@@ -48,6 +49,12 @@ const {
   verifyMessageSnapshot,
   verifyMessageSnapshots,
 } = require('./shared-pool-journal.js');
+const {
+  quarantineRoot,
+  quarantineSessionDir,
+  quarantineSessionFiles,
+  restoreQuarantinedFiles,
+} = require('./session-quarantine.js');
 const { isAllowedApiHost } = require('./api-host.js');
 const {
   compareVersions,
@@ -601,8 +608,8 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // #507: explicit cleanup of old Windows client temp files, only before a verified cold launch.
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
-const DAEMON_VERSION = '5.2.0.3';
-const DAEMON_BUILD_ID = 'release-5.2.0.3-global-client-discovery';
+const DAEMON_VERSION = '5.2.0.4';
+const DAEMON_BUILD_ID = 'release-5.2.0.4-shared-pool-hardening';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
@@ -818,9 +825,9 @@ async function selectCdpPort(logFn = log) {
  * 写 apply-update.sh 由独立脚本接管替换（运行中的 app 无法自删，必须由外部脚本完成）→ relaunch。
  */
 const UPDATE_REPO = process.env.WBSWITCH_UPDATE_REPO || 'M87shaonv/workdaddy-M87';
-// 原作者已停止维护，原更新仓库可能被他人接管；停用一切远程自动更新，
-// 避免下载并静默执行不受信任的安装包。
-const REMOTE_UPDATE_DISABLED = true;
+// 远程更新源为本仓库（M87shaonv/workdaddy-M87）的 GitHub Releases：
+// 只有 Release tag 版本严格高于 DAEMON_VERSION 才会提示更新，安装包与
+// SHA256SUMS.txt 全部由本仓库发布流水线生成，不读取任何第三方地址。
 // 更新源降级链：GitHub 优先，请求失败（超时/非 200/解析失败）自动降级 Gitee 国内镜像。
 // 检测与下载始终使用同一个源；下载 URL 只允许从这两个白名单 origin 派生，不信任响应里的任意 URL。
 const UPDATE_SOURCES = [
@@ -1643,16 +1650,6 @@ function makeUpdateCandidate(source, rel, order) {
 // 检查更新：同时请求所有更新源，选择最高版本（同版本优先有包），结果写缓存。
 function checkUpdate(force) {
   if (IS_WIN) return checkUpdateWindows(force);
-  if (REMOTE_UPDATE_DISABLED) {
-    updateState.status = 'idle';
-    updateState.hasUpdate = false;
-    updateState.latest = DAEMON_VERSION;
-    updateState.dmgUrl = null;
-    updateState.error = null;
-    updateState.message = '远程自动更新已停用（原作者已停止维护）';
-    updateState.checkedAt = Date.now();
-    return Promise.resolve(updateState);
-  }
   // Linux 暂不提供自动更新。直接返回「无更新」，避免误下载 macOS 的 dmg。
   if (IS_LINUX) {
     updateState.status = 'idle';
@@ -1738,7 +1735,6 @@ function checkUpdate(force) {
 // 同一 daemon 内只允许一个下载流程，避免并发请求互相删除/覆盖固定目标文件。
 function downloadUpdate() {
   if (IS_WIN) return downloadUpdateWindows();
-  if (REMOTE_UPDATE_DISABLED) return Promise.reject(new Error('远程自动更新已停用'));
   if (IS_PORTABLE_WIN) return Promise.reject(new Error('便携版请从发布页手动下载新版 ZIP'));
   if (updateDownloadPromise) return updateDownloadPromise;
   updateDownloadPromise = Promise.resolve()
@@ -2227,7 +2223,6 @@ function extractAppFromDmg(dmgPath) {
 // 由 Inno Setup 确认 WorkBuddy 已退出、替换文件并启动新版。
 function applyUpdate() {
   if (IS_WIN) return applyUpdateWindows();
-  if (REMOTE_UPDATE_DISABLED) return Promise.reject(new Error('远程自动更新已停用'));
   if (updateState.status === 'installer-opened' && updateState.attemptId) {
     updateDebug('installer-already-open', { attemptId: updateState.attemptId, assetName: updateState.assetName });
     return Promise.resolve({
@@ -5838,6 +5833,26 @@ function sessionDatabaseParams(sql, params) {
 function sqliteRun(sql, params = []) {
   return (CODEBUDDY_SESSIONS || SESSION_DB).run(sql, sessionDatabaseParams(sql, params));
 }
+// 把一组写语句放进同一个 BEGIN IMMEDIATE 事务。与 sqliteRun 不同，transaction()
+// 不会经过 sessionDatabaseParams()，所以这里逐条补上身份校验，否则 user_id 参数
+// 会绕过账号归属校验。
+//
+// 后端必须与 sqliteRun / sqliteQuery 保持一致：两个 profile 下写操作分别落到
+// WorkBuddy 的 SQLite 和 CodeBuddy 存储，混用会让「读到的行」和「写入的库」不是
+// 同一个。CodeBuddy 存储没有事务实现，退化成逐条写入（与改造前行为一致）。
+function sqliteTransaction(statements) {
+  const store = CODEBUDDY_SESSIONS || SESSION_DB;
+  const prepared = (Array.isArray(statements) ? statements : []).map((statement) => ({
+    sql: statement.sql,
+    params: sessionDatabaseParams(statement.sql, statement.params || []),
+  }));
+  if (!prepared.length) return Promise.resolve([]);
+  if (typeof store.transaction === 'function') return store.transaction(prepared);
+  return prepared.reduce(
+    (chain, statement) => chain.then(() => store.run(statement.sql, statement.params)),
+    Promise.resolve([])
+  );
+}
 function sqlParamAt(textSql, params, questionIndex) {
   return params[parameterCount(textSql.slice(0, questionIndex + 1)) - 1];
 }
@@ -8037,14 +8052,17 @@ function spaceProjectPath(space) {
   const create = canonicalWorkspace(space && space.create_folder_path);
   if (primary && !isGeneratedSpacePath(primary)) return primary;
   if (create && !isGeneratedSpacePath(create)) return create;
-  return primary || create;
+  // 只剩 .workbuddy/spaces/... 这类生成路径时不算「项目路径」：多个不同项目
+  // 都可能落在同一生成目录，按它分组会把无关工作区并到一起。
+  return '';
 }
 
+// 只按「项目路径 + 账号」分组。工作区没有路径时不能退化成按名称分组：两个不同
+// 项目恰好同名（例如都叫「文档整理」）会被合并，用户会看到其中一个工作区「消失」。
+// 同一路径但属于不同账号时也不能合并：共享池关闭的情况下那会删掉别人的工作区。
+// 纯函数在 shared-session-pool.js 里，便于直接单元测试。
 function spaceGroupKey(space) {
-  const projectPath = spaceProjectPath(space);
-  if (projectPath) return 'path:' + (IS_WIN ? projectPath.toLowerCase() : projectPath);
-  const name = String(space && space.name || '').trim();
-  return name ? 'name:' + (IS_WIN ? name.toLowerCase() : name) : '';
+  return buildSpaceGroupKey(spaceProjectPath(space), space && space.user_id, IS_WIN);
 }
 
 async function dedupeSharedPoolSpaces(reason = 'shared-pool-spaces') {
@@ -8061,6 +8079,15 @@ async function dedupeSharedPoolSpaces(reason = 'shared-pool-spaces') {
     "SELECT space_id, COUNT(*) AS n FROM sessions WHERE space_id IS NOT NULL AND space_id <> '' GROUP BY space_id;"
   );
   for (const row of sessionCountRows) counts.set(String(row.space_id || ''), Number(row.n) || 0);
+  // transaction() 在 sqlite3 CLI 后端返回的 changes 恒为 null，所以移动了多少
+  // 行只能靠事务前的 GROUP BY 预取；node:sqlite 后端也会用同一份数字，保持稳定。
+  const automationCounts = new Map();
+  if (tableNames.has('automations')) {
+    const automationCountRows = await sqliteQuery(
+      "SELECT space_id, COUNT(*) AS n FROM automations WHERE space_id IS NOT NULL AND space_id <> '' GROUP BY space_id;"
+    );
+    for (const row of automationCountRows) automationCounts.set(String(row.space_id || ''), Number(row.n) || 0);
+  }
   const groups = new Map();
   for (const space of spaces) {
     const key = spaceGroupKey(space);
@@ -8100,36 +8127,53 @@ async function dedupeSharedPoolSpaces(reason = 'shared-pool-spaces') {
     const sortOrder = sortValues.length ? Math.min(...sortValues) : null;
     const lastActivity = Math.max(...list.map((item) => Number(item.last_activity_at) || 0));
     const updatedAt = Math.max(...list.map((item) => Number(item.updated_at) || 0));
-    await sqliteRun(
-      'UPDATE spaces SET pinned = ?, sort_order = ?, last_activity_at = ?, updated_at = ? WHERE id = ?;',
-      [pinned, sortOrder, lastActivity || null, updatedAt || null, keepId]
-    );
-    const sessionResult = await sqliteRun(
-      'UPDATE sessions SET space_id = ? WHERE space_id IN (' + placeholders + ');',
-      [keepId, ...removeIds]
-    );
-    sessionsMoved += Number(sessionResult && sessionResult.changes) || 0;
+    // 同一合并组的所有写操作必须在一个 BEGIN IMMEDIATE 事务里：逐条提交时任何
+    // 一步失败都会留下「spaces 已删但 sessions 仍指向它」这类孤儿引用。
+    const statements = [
+      {
+        sql: 'UPDATE spaces SET pinned = ?, sort_order = ?, last_activity_at = ?, updated_at = ? WHERE id = ?;',
+        params: [pinned, sortOrder, lastActivity || null, updatedAt || null, keepId],
+      },
+      {
+        sql: 'UPDATE sessions SET space_id = ? WHERE space_id IN (' + placeholders + ');',
+        params: [keepId, ...removeIds],
+      },
+    ];
     if (tableNames.has('automations')) {
-      const automationResult = await sqliteRun(
-        'UPDATE automations SET space_id = ? WHERE space_id IN (' + placeholders + ');',
-        [keepId, ...removeIds]
-      );
-      automationsMoved += Number(automationResult && automationResult.changes) || 0;
+      statements.push({
+        sql: 'UPDATE automations SET space_id = ? WHERE space_id IN (' + placeholders + ');',
+        params: [keepId, ...removeIds],
+      });
     }
     if (tableNames.has('space_folders')) {
-      for (const removeId of removeIds) {
-        const folders = await sqliteQuery('SELECT path, sort_order FROM space_folders WHERE space_id = ?;', [removeId]);
-        for (const folder of folders) {
-          await sqliteRun(
-            'INSERT OR IGNORE INTO space_folders(space_id, path, sort_order) VALUES (?, ?, ?);',
-            [keepId, folder.path, Number(folder.sort_order) || 0]
-          );
-          foldersMoved++;
-        }
-      }
-      await sqliteRun('DELETE FROM space_folders WHERE space_id IN (' + placeholders + ');', removeIds);
+      // 不能「先 SELECT 再 INSERT」：transaction() 只回传 changes、不返回结果集，
+      // 所以压成一条 INSERT ... SELECT，读写发生在同一事务内，没有中间窗口。
+      const folderRows = await sqliteQuery(
+        'SELECT space_id FROM space_folders WHERE space_id IN (' + placeholders + ');',
+        removeIds
+      );
+      foldersMoved += folderRows.length;
+      statements.push({
+        sql: 'INSERT OR IGNORE INTO space_folders(space_id, path, sort_order) ' +
+          'SELECT ?, path, sort_order FROM space_folders WHERE space_id IN (' + placeholders + ');',
+        params: [keepId, ...removeIds],
+      });
+      statements.push({
+        sql: 'DELETE FROM space_folders WHERE space_id IN (' + placeholders + ');',
+        params: removeIds,
+      });
     }
-    await sqliteRun('DELETE FROM spaces WHERE id IN (' + placeholders + ');', removeIds);
+    statements.push({
+      sql: 'DELETE FROM spaces WHERE id IN (' + placeholders + ');',
+      params: removeIds,
+    });
+    try {
+      await sqliteTransaction(statements);
+    } catch (error) {
+      throw new Error('合并工作区失败，该组已整组回滚: ' + error.message);
+    }
+    sessionsMoved += removeIds.reduce((sum, id) => sum + (counts.get(id) || 0), 0);
+    automationsMoved += removeIds.reduce((sum, id) => sum + (automationCounts.get(id) || 0), 0);
     mergedGroups++;
     removed += removeIds.length;
   }
@@ -8178,21 +8222,29 @@ async function migrateSharedPoolOwnership(targetUid, reason = 'shared-pool') {
   const before = await sqliteQuery('SELECT id, user_id FROM sessions;');
   const ids = before.map((row) => String(row.id || '')).filter(isValidSessionId);
   const sessionMoves = before.filter((row) => String(row.user_id || '') !== target).length;
-  if (sessionMoves) await sqliteRun('UPDATE sessions SET user_id = ? WHERE user_id <> ?;', [target, target]);
   const spaceRows = await sqliteQuery('SELECT COUNT(*) AS n FROM spaces WHERE user_id <> ?;', [target]);
   const spaceMoves = Number(spaceRows[0] && spaceRows[0].n) || 0;
-  if (spaceMoves) await sqliteRun('UPDATE spaces SET user_id = ? WHERE user_id <> ?;', [target, target]);
   const eventRows = await sqliteQuery(
     'SELECT COUNT(*) AS n FROM session_model_switch_events WHERE user_id <> ? AND session_id IN (SELECT id FROM sessions);',
     [target]
   );
   const eventMoves = Number(eventRows[0] && eventRows[0].n) || 0;
-  if (eventMoves) {
-    await sqliteRun(
-      'UPDATE session_model_switch_events SET user_id = ? WHERE user_id <> ? AND session_id IN (SELECT id FROM sessions);',
-      [target, target]
-    );
+  // 三张表的 user_id 必须在同一个事务里改完：逐条 UPDATE 时中途失败会让归属
+  // 只迁了一半（例如 sessions 已归新账号、automations 还挂在旧账号上）。
+  const statements = [];
+  if (sessionMoves) {
+    statements.push({ sql: 'UPDATE sessions SET user_id = ? WHERE user_id <> ?;', params: [target, target] });
   }
+  if (spaceMoves) {
+    statements.push({ sql: 'UPDATE spaces SET user_id = ? WHERE user_id <> ?;', params: [target, target] });
+  }
+  if (eventMoves) {
+    statements.push({
+      sql: 'UPDATE session_model_switch_events SET user_id = ? WHERE user_id <> ? AND session_id IN (SELECT id FROM sessions);',
+      params: [target, target],
+    });
+  }
+  if (statements.length) await sqliteTransaction(statements);
   adoptAutoCopySessions(DATA_DIR, target, ids);
   if (ids.length) {
     // 索引库里的账号标签也要跟着迁移，否则搜索结果会显示旧账号。
@@ -8253,13 +8305,22 @@ async function enableSharedSessionPool(options = {}) {
         keepSessionId,
       });
       const removeIds = Array.from(new Set(plan.remove.map((item) => item.id)));
+      let quarantineDir = '';
       if (removeIds.length) {
         // 任何数据库行或消息文件被修改前先落盘计划与附件快照；这是崩溃后
         // 识别恢复状态的唯一依据，必须早于破坏性写入。
         const snapshots = collectMessageSnapshots(PROFILE.dataRoot, removeIds);
         const snapshotById = new Map(snapshots.map((item) => [item.id, item]));
+        // 副本的消息文件不再直接删除，而是搬进备份目录内的隔离区：备份本身只
+        // 覆盖数据库，正文一旦删掉，「恢复备份」就还原不回来。
+        const operationId = typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : crypto.randomBytes(16).toString('hex');
+        quarantineDir = quarantineRoot(backup.dir, operationId);
         startJournal(DATA_DIR, {
+          operationId,
           backupDir: backup.dir,
+          quarantineDir,
           keep: plan.keep,
           remove: plan.remove.map((item) => Object.assign({}, item, {
             file: snapshotById.get(item.id) || { path: '', size: 0, mtimeMs: 0, exists: false },
@@ -8273,7 +8334,7 @@ async function enableSharedSessionPool(options = {}) {
           clearJournal(DATA_DIR);
           throw new Error('去重计划生成后会话消息文件已变化（' + preflight.changed.join(', ') + '），未删除任何数据，请重试');
         }
-        // 先删数据库行再删文件：即使文件删除失败，也只会留下不可见的孤儿文件，
+        // 先删数据库行再搬文件：即使搬移失败，也只会留下不可见的孤儿文件，
         // 不会在列表中出现指向缺失消息的会话行。
         advanceJournal(DATA_DIR, 'APPLYING');
         for (let offset = 0; offset < removeIds.length; offset += 90) {
@@ -8285,28 +8346,29 @@ async function enableSharedSessionPool(options = {}) {
         advanceJournal(DATA_DIR, 'DB_COMMITTED');
         let deleteFailure = null;
         for (const id of removeIds) {
-          // 删除每个副本前逐一复验；一旦变化立即中止，不再删除该副本及后续副本。
+          // 搬移每个副本前逐一复验；一旦变化立即中止，不再处理该副本及后续副本。
           if (!verifyMessageSnapshot(snapshotById.get(id), PROFILE.dataRoot)) {
             const changeError = new Error('会话消息文件在去重计划后发生变化: ' + id);
             try { markJournalFailure(DATA_DIR, 'ROLLBACK_REQUIRED', changeError); } catch (_) {}
             throw changeError;
           }
-          try { deleteSessionFiles(PROFILE.dataRoot, id); }
+          try { quarantineSessionFiles(PROFILE.dataRoot, id, quarantineSessionDir(backup.dir, operationId, id)); }
           catch (error) {
-            log(`[shared-pool] 删除重复副本文件失败 ${id}: ${error.message}`);
+            log(`[shared-pool] 隔离重复副本文件失败 ${id}: ${error.message}`);
             if (!deleteFailure) deleteFailure = error;
           }
+          // 消息窗口缓存不在隔离范围内（它是共享的单个 JSON），条目留着会让
+          // 界面出现指向已删会话的幽灵项；缓存本身可重建，失败只记录。
+          try { removeSessionAppCache(PROFILE.dataRoot, id); }
+          catch (cacheError) { log(`[shared-pool] 清理会话缓存条目失败 ${id}: ${cacheError.message}`); }
           invalidateSessionSize(id);
           try { SESSION_SEARCH.removeSession(id); } catch (_) {}
         }
-        // 数据库行已删除但文件未全部清理时，必须停留为恢复状态，不能标记完成。
+        // 数据库行已删除但文件未全部搬走时，必须停留为恢复状态，不能标记完成。
         if (deleteFailure) {
           try { markJournalFailure(DATA_DIR, 'RECOVERY_REQUIRED', deleteFailure); } catch (_) {}
-          throw new Error('删除重复副本文件失败，已标记恢复状态: ' + deleteFailure.message);
+          throw new Error('隔离重复副本文件失败，已标记恢复状态: ' + deleteFailure.message);
         }
-        advanceJournal(DATA_DIR, 'COMPLETED');
-        clearJournal(DATA_DIR);
-        log('[shared-pool] 去重 journal 已完成并清理');
       }
       removeAutoCopyLineageMembers(DATA_DIR, plan.detach);
       const freedBytes = plan.remove.reduce((sum, item) => {
@@ -8336,20 +8398,52 @@ async function enableSharedSessionPool(options = {}) {
       error.backupDir = backup.dir;
       throw error;
     }
-    const migrated = await migrateSharedPoolOwnership(uid, 'shared-pool-enable');
-    // 池模式下复制没有意义，关闭全量镜像，避免关闭池后立即重新制造副本。
+    // 去重不可逆，状态必须在去重成功后立刻落盘：否则归属迁移抛错时整个开启
+    // 流程失败、面板显示「未开启」，用户再点一次就会基于错误的假设重复执行
+    // 一遍破坏性流程。池模式下复制也没有意义，顺手关掉全量镜像。
     setAutoCopyAllSessions(DATA_DIR, false);
-    const settings = writeSharedSessionPool(DATA_DIR, {
-      enabled: true,
-      enabledAt: Date.now(),
-      disabledAt: null,
-      backupDir: backup.dir,
-      autoCopyAllDisabled: true,
-      deduped,
-    });
+    let settings;
+    try {
+      settings = writeSharedSessionPool(DATA_DIR, {
+        enabled: true,
+        enabledAt: Date.now(),
+        disabledAt: null,
+        backupDir: backup.dir,
+        autoCopyAllDisabled: true,
+        deduped,
+      });
+    } catch (error) {
+      // 副本已隔离、数据库行已删除，但开关没写下去：journal 仍停在
+      // DB_COMMITTED，标记失败后面板会要求「恢复备份」，并挡住重复开启。
+      try {
+        if (readJournal(DATA_DIR)) markJournalFailure(DATA_DIR, 'RECOVERY_REQUIRED', error);
+      } catch (_) {}
+      error.backupDir = backup.dir;
+      throw error;
+    }
+    // 归属迁移可重入（每次账号切换都会再跑一次），失败只告警、不回退开关。
+    let migrated = null;
+    let warning = '';
+    try {
+      migrated = await migrateSharedPoolOwnership(uid, 'shared-pool-enable');
+    } catch (error) {
+      warning = '归属迁移失败，将在下次账号切换时自动重试：' + error.message;
+      log('[shared-pool] ' + warning);
+    }
+    // 状态已落盘，去重 journal 才算真正完成；残留的 COMPLETED 也会在下次
+    // inspectJournal 时被自动清理，所以这里的失败只记录、不上抛。
+    try {
+      if (readJournal(DATA_DIR)) {
+        advanceJournal(DATA_DIR, 'COMPLETED');
+        clearJournal(DATA_DIR);
+        log('[shared-pool] 去重 journal 已完成并清理');
+      }
+    } catch (error) {
+      log('[shared-pool] 清理去重 journal 失败: ' + error.message);
+    }
     await refreshWorkBuddySessionList(uid, 'shared-pool-enable').catch(() => {});
     try { reloadIdeWorkbenchWindows('shared-pool-enable'); } catch (_) {}
-    return { settings, deduped, migrated, backupDir: backup.dir, openSessionId: keepSessionId };
+    return { settings, deduped, migrated, warning, backupDir: backup.dir, openSessionId: keepSessionId };
   } catch (error) {
     if (release) { try { release(); } catch (_) {} release = null; }
     throw error;
@@ -8361,6 +8455,80 @@ async function enableSharedSessionPool(options = {}) {
 // 恢复是“退出客户端 → 覆盖数据库 → 重启客户端”的异步流程；用一个进程内标记
 // 阻止用户在 400ms 响应窗口内重复触发，避免两个恢复任务同时写同一个数据库。
 let sharedPoolRestoreInProgress = false;
+
+// 开启 / 关闭 / 去重 / 恢复四条路径共用一把进程内锁。原先只有恢复有标记位，
+// 于是「去重」能在「开启」的迁移中途插进来，「关闭」能在去重写到一半时把状态
+// 改成关闭，结果是状态下说没开、数据却已经被删。锁只能加在路由层：
+// migrateSharedPoolOwnership 内部会调用 dedupeSharedPoolSpaces，加在函数上会自锁。
+let sharedPoolOperationInFlight = '';
+
+const SHARED_POOL_OPERATION_LABELS = {
+  enable: '开启共享池',
+  disable: '关闭共享池',
+  dedupe: '合并重复工作区',
+  restore: '恢复备份',
+};
+
+function sharedPoolBusyError() {
+  if (!sharedPoolOperationInFlight && !sharedPoolRestoreInProgress) return null;
+  const key = sharedPoolOperationInFlight || 'restore';
+  const running = SHARED_POOL_OPERATION_LABELS[key] || key;
+  return Object.assign(new Error('共享池正在执行「' + running + '」，请稍后再试'), {
+    status: 409,
+    code: 'SHARED_POOL_BUSY',
+  });
+}
+
+// 成功返回释放函数（幂等）；已有操作在跑时抛 status=409。
+function acquireSharedPoolOperation(name) {
+  const key = String(name || '');
+  if (!key) throw new Error('缺少共享池操作名称');
+  const busy = sharedPoolBusyError();
+  if (busy) throw busy;
+  sharedPoolOperationInFlight = key;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (sharedPoolOperationInFlight === key) sharedPoolOperationInFlight = '';
+  };
+}
+
+// 把某份备份里隔离出来的消息文件搬回数据根。隔离区放在备份目录内、随备份的
+// 原子替换一起淘汰，所以「恢复哪份备份」天然决定「搬回哪一批正文」；journal
+// 里的 quarantineDir 只作兜底（journal 已完成清理、备份仍被保留的场景）。
+function restoreSharedPoolQuarantine(backupDir) {
+  const total = { restored: 0, skipped: 0, failed: 0, errors: [] };
+  const dirs = new Set();
+  const base = backupDir ? path.join(String(backupDir), 'quarantine') : '';
+  if (base) {
+    try {
+      for (const entry of fs.readdirSync(base, { withFileTypes: true })) {
+        if (entry.isDirectory()) dirs.add(path.join(base, entry.name));
+      }
+    } catch (error) {
+      if (!error || error.code !== 'ENOENT') log('[shared-pool] 读取隔离区失败: ' + error.message);
+    }
+  }
+  try {
+    const journal = readJournal(DATA_DIR);
+    if (journal && journal.quarantineDir) dirs.add(journal.quarantineDir);
+  } catch (_) {}
+  for (const dir of dirs) {
+    try {
+      const result = restoreQuarantinedFiles(dir, PROFILE.dataRoot);
+      total.restored += result.restored;
+      total.skipped += result.skipped;
+      total.failed += result.failed;
+      if (Array.isArray(result.errors)) total.errors.push(...result.errors);
+    } catch (error) {
+      total.failed++;
+      total.errors.push({ relative: dir, message: error.message });
+      log('[shared-pool] 搬回隔离区失败 ' + dir + ': ' + error.message);
+    }
+  }
+  return total;
+}
 
 // 恢复共享池备份：必须保证 WorkBuddy 已退出，避免在客户端持有数据库时覆盖文件。
 // 只还原会话数据库与自动同步配置，保留当前账号列表和账号身份数据；共享池自动关闭。
@@ -8393,9 +8561,23 @@ async function restoreSharedPoolBackup(backupDir, options = {}) {
         deduped: { removed: 0, kept: 0, branches: 0, freedBytes: 0, at: null },
       });
       log(`[shared-pool] 已恢复备份 ${path.basename(result.dir)}，共享池已自动关闭`);
-      // 数据库与 meta 都已恢复成功，去重 journal 不再有意义；清理后解除恢复状态。
-      try { clearJournal(DATA_DIR); }
-      catch (clearError) { log('[shared-pool] 清理去重 journal 失败: ' + clearError.message); }
+      // 数据库覆盖成功后再把去重时搬进隔离区的消息文件搬回：备份本身不含正文，
+      // 只还原数据库会让被删副本的会话行指向不存在的 .jsonl。
+      // 隔离区就在备份目录内，所以「恢复哪份备份」天然决定「搬回哪一批文件」；
+      // journal 里的 quarantineDir 只作为兜底（journal 完成清理后仍在的场景）。
+      const quarantine = restoreSharedPoolQuarantine(result.dir);
+      if (quarantine.restored || quarantine.skipped || quarantine.failed) {
+        log(`[shared-pool] 隔离区文件已搬回 restored=${quarantine.restored} skipped=${quarantine.skipped} failed=${quarantine.failed}`);
+      }
+      // 有文件没搬回来时保留 journal：面板会继续提示「恢复备份」，用户可以重试，
+      // 而不会误以为数据已经完整。
+      if (quarantine.failed) {
+        log('[shared-pool] 仍有 ' + quarantine.failed + ' 个隔离区文件未搬回，保留恢复状态以便重试');
+      } else {
+        // 数据库与正文都已恢复成功，去重 journal 不再有意义；清理后解除恢复状态。
+        try { clearJournal(DATA_DIR); }
+        catch (clearError) { log('[shared-pool] 清理去重 journal 失败: ' + clearError.message); }
+      }
     } catch (error) {
       // 数据库覆盖失败时客户端已经退出；仍然拉起客户端，避免用户被留在程序关闭状态。
       if (options.restart === true && clientQuit) {
@@ -14468,6 +14650,8 @@ function handleApi(req, res) {
         supported: true,
         sharedPool: sharedPoolPublicStatus(),
         autoCopyAll: readAutoCopyConfig(DATA_DIR).allSessions === true,
+        // 面板据此置灰按钮；GET 不加锁，否则状态轮询会互相 409。
+        operation: sharedPoolOperationInFlight || '',
       });
     }
     if (req.method === 'POST') {
@@ -14475,9 +14659,8 @@ function handleApi(req, res) {
         try {
           // 用共享池备份恢复会话数据库：先回复请求，再退出客户端、覆盖数据库并自动重启。
           if (body && body.action === 'restore-backup') {
-            if (sharedPoolRestoreInProgress) {
-              return json(res, 409, { ok: false, error: '已有恢复任务正在进行，请稍候' });
-            }
+            const busy = sharedPoolBusyError();
+            if (busy) return json(res, 409, { ok: false, error: busy.message });
             const settings = readSharedSessionPool(DATA_DIR);
             const info = readSharedPoolBackupInfo(DATA_DIR, settings.backupDir);
             if (!info.exists) return json(res, 404, { ok: false, error: '没有可恢复的共享池备份' });
@@ -14486,44 +14669,64 @@ function handleApi(req, res) {
             if (running === null) {
               return json(res, 409, { ok: false, error: '无法确认 WorkBuddy 是否在运行，请手动关闭 WorkBuddy 后重试' });
             }
+            // 锁要跨后台任务持有：先占用，再在恢复任务结束时释放。
             sharedPoolRestoreInProgress = true;
-            json(res, 202, {
-              ok: true,
-              pending: true,
-              restarting: running === true,
-              backup: info,
-              sharedPool: sharedPoolPublicStatus(),
-            });
+            sharedPoolOperationInFlight = 'restore';
+            try {
+              json(res, 202, {
+                ok: true,
+                pending: true,
+                restarting: running === true,
+                backup: info,
+                sharedPool: sharedPoolPublicStatus(),
+              });
+            } catch (respondError) {
+              // 响应写不出去（面板已断开）时不能把锁留在原地：那会让开启/关闭/
+              // 去重/恢复四条路径永远 409，只能重启 daemon 才能恢复。
+              sharedPoolRestoreInProgress = false;
+              if (sharedPoolOperationInFlight === 'restore') sharedPoolOperationInFlight = '';
+              throw respondError;
+            }
             // 留出时间让面板收到响应并提示用户，再执行退出/恢复。
             setTimeout(() => {
               restoreSharedPoolBackup(info.dir, { restart: running === true })
                 .catch((error) => log('[shared-pool] 恢复备份失败: ' + error.message))
-                .finally(() => { sharedPoolRestoreInProgress = false; });
+                .finally(() => {
+                  sharedPoolRestoreInProgress = false;
+                  if (sharedPoolOperationInFlight === 'restore') sharedPoolOperationInFlight = '';
+                });
             }, 400);
             return;
           }
           // 手动清理合并后产生的重复工作区（同一项目路径只保留一条 spaces）。
           if (body && body.action === 'dedupe-spaces') {
-            if (sharedPoolRestoreInProgress) {
-              return json(res, 409, { ok: false, error: '正在恢复共享池备份，请稍候' });
-            }
+            // 先报「谁在跑」，再看 journal：两条都是 409，但提示要准确。
+            const busy = sharedPoolBusyError();
+            if (busy) return json(res, 409, { ok: false, error: busy.message });
             const journalInspection = inspectJournal(DATA_DIR);
             if (journalInspection.recoveryRequired) {
               return json(res, 409, { ok: false, error: '上次共享池去重未完成，请先在会话页使用「恢复备份」完成恢复' });
             }
-            const result = await dedupeSharedPoolSpaces('shared-pool-dedupe-spaces');
-            return json(res, 200, { ok: true, ...result, sharedPool: sharedPoolPublicStatus() });
+            const releaseOperation = acquireSharedPoolOperation('dedupe');
+            try {
+              const result = await dedupeSharedPoolSpaces('shared-pool-dedupe-spaces');
+              return json(res, 200, { ok: true, ...result, sharedPool: sharedPoolPublicStatus() });
+            } finally {
+              releaseOperation();
+            }
           }
           if (!body || typeof body.enabled !== 'boolean') {
             return json(res, 400, { ok: false, error: '缺少共享会话池开关状态' });
           }
           if (body.enabled === false) {
-            writeSharedSessionPool(DATA_DIR, { enabled: false, disabledAt: Date.now() });
+            const releaseOperation = acquireSharedPoolOperation('disable');
+            try {
+              writeSharedSessionPool(DATA_DIR, { enabled: false, disabledAt: Date.now() });
+            } finally {
+              releaseOperation();
+            }
             log('[shared-pool] 已关闭共享会话池（会话数据未改动）');
             return json(res, 200, { ok: true, sharedPool: sharedPoolPublicStatus() });
-          }
-          if (sharedPoolRestoreInProgress) {
-            return json(res, 409, { ok: false, error: '正在恢复共享池备份，请稍候' });
           }
           const existing = readSharedSessionPool(DATA_DIR);
           if (existing.enabled) {
@@ -14532,25 +14735,39 @@ function handleApi(req, res) {
           if (body.confirm !== true) {
             return json(res, 400, { ok: false, error: '开启共享会话池需要确认备份与去重操作' });
           }
+          {
+            const busy = sharedPoolBusyError();
+            if (busy) return json(res, 409, { ok: false, error: busy.message });
+          }
           // 路由层提前返回 409，让面板能显示可读的恢复提示；enable 内部仍有兜底检查。
           const journalInspection = inspectJournal(DATA_DIR);
           if (journalInspection.recoveryRequired) {
             return json(res, 409, { ok: false, error: '上次共享池去重未完成，请先在会话页使用「恢复备份」完成恢复' });
           }
-          const result = await enableSharedSessionPool({
-            keepSessionId: typeof body.keepSessionId === 'string' ? body.keepSessionId : '',
-          });
+          const releaseOperation = acquireSharedPoolOperation('enable');
+          let result;
+          try {
+            result = await enableSharedSessionPool({
+              keepSessionId: typeof body.keepSessionId === 'string' ? body.keepSessionId : '',
+            });
+          } finally {
+            releaseOperation();
+          }
           return json(res, 200, {
             ok: true,
             sharedPool: sharedPoolPublicStatus(),
             deduped: result.deduped,
             migrated: result.migrated,
+            // 归属迁移失败只是告警：去重已完成且状态已落盘，数据本身是自洽的。
+            warning: result.warning || '',
             backupDir: result.backupDir || '',
             openSessionId: result.openSessionId || '',
             alreadyEnabled: result.alreadyEnabled === true,
           });
         } catch (error) {
-          return json(res, 500, {
+          // 操作锁冲突要映射成 409，面板才能显示「稍后再试」而不是「服务异常」。
+          const status = error && (error.status === 409 || error.code === 'SHARED_POOL_BUSY') ? 409 : 500;
+          return json(res, status, {
             ok: false,
             error: error.message,
             backupDir: error.backupDir || '',
