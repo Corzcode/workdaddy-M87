@@ -6,7 +6,7 @@ WorkBuddy 桌面端增强助手 workdaddy 修复更新分支：多账号独立�
 
 - 项目仓库：https://github.com/M87shaonv/workdaddy-M87
 - 上游状态：原上游仓库已不可用，本仓库为独立维护分支。
-- 当前版本：`5.2.0.4`（`DAEMON_BUILD_ID = release-5.2.0.4-update-apply-guard`）
+- 当前版本：`5.2.0.5`（`DAEMON_BUILD_ID = release-5.2.0.5-update-progress-resume`）
 - 源码目录：`scripts/`（纯 Node.js / 浏览器 JavaScript，无构建期打包）
 - 平台：Windows 10/11（当前维护重点）；macOS / Linux 脚本保留
 
@@ -32,7 +32,7 @@ WorkBuddy 桌面端增强助手 workdaddy 修复更新分支：多账号独立�
 - 修复附件过多的会话无法 Fork
 - 修复更新检查的证书错误与 Windows 发布构建问题
 - 修复点击「安装新版本」无反应且反复提示「更新包已校验」：面板中启动安装的函数定义在轮询回调内部，按钮点击即抛 `ReferenceError`，安装脚本从未被拉起
-- 修复更新包选择与校验：按安装形态严格匹配 `Setup.exe` / `Portable.zip`，版本号支持四段（如 `5.2.0.4`）；发布方未提供 SHA-256 时不再被空哈希否决
+- 修复更新包选择与校验：按安装形态严格匹配 `Setup.exe` / `Portable.zip`，版本号支持四段（如 `5.2.0.5`）；所有更新源都必须提供可信 SHA-256，缺哈希时停止更新
 - 修复安装失败后界面长期停在「安装中…」：按安装脚本日志回执判定结果，失败立即提示原因，超时给出上限
 - 本地 API 认证收紧：重启客户端同样需要本地 token
 
@@ -49,16 +49,17 @@ node --check scripts/win-launcher.js
 powershell -File scripts/build-windows-native.ps1
 
 # Windows 安装包（需要 Git Bash、Inno Setup、Python，详见脚本参数）
-powershell -File scripts/build-win-release.ps1 -Version 5.2.0.4
+powershell -File scripts/build-win-release.ps1 -Version 5.2.0.5
 ```
 
 运行数据默认位于 `%APPDATA%\WorkDaddy`，账号备份位于其 `accounts/` 子目录；这些数据不属于源码，已被 `.gitignore` 排除。
 
 `scripts/node_modules/ws` 是运行时唯一内置依赖（MIT），为保持仓库可直接运行而保留；新增依赖时请同时提交 `package.json` 与锁文件。
 
-测试文件（`scripts/test/*.test.js`）只保留在本地，不纳入版本控制，发布流水线仅做 `node --check` 语法门禁。本地运行测试需显式传入文件列表：
+测试文件（`scripts/test/*.test.js`）纳入版本控制。发布前运行版本一致性检查与单元测试；任一检查失败都会阻断发布：
 
 ```bash
+node scripts/check-release-config.js
 node --test scripts/test/*.test.js
 ```
 

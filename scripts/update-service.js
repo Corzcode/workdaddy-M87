@@ -16,6 +16,7 @@ const PACKAGE_NAMES = {
 const ALLOWED_ASSET_HOSTS = new Set([
   'github.com',
   'api.github.com',
+  'gitee.com',
 ]);
 
 function versionParts(version) {
@@ -93,9 +94,28 @@ function normalizeExpectedHex(expectedHex) {
 }
 
 // 校验 Buffer / Uint8Array / 文件路径的 SHA-256 是否与 expectedHex 一致。
+// 文件路径走分块读取：安装包上限 500MB，整文件 readFileSync 会让常驻 daemon
+// 在更新瞬间吃掉几百 MB 堆内存。
 function verifySha256(bufferOrPath, expectedHex) {
   const expected = normalizeExpectedHex(expectedHex);
   if (!expected) return false;
+  if (typeof bufferOrPath === 'string' && fs.existsSync(bufferOrPath)) {
+    let fd;
+    try {
+      const hash = crypto.createHash('sha256');
+      fd = fs.openSync(bufferOrPath, 'r');
+      const buf = Buffer.allocUnsafe(1024 * 1024);
+      let read = 0;
+      while ((read = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+        hash.update(buf.subarray(0, read));
+      }
+      return hash.digest('hex') === expected;
+    } catch (_) {
+      return false;
+    } finally {
+      if (typeof fd === 'number') { try { fs.closeSync(fd); } catch (_) {} }
+    }
+  }
   let content;
   try {
     if (Buffer.isBuffer(bufferOrPath)) {
@@ -103,7 +123,7 @@ function verifySha256(bufferOrPath, expectedHex) {
     } else if (bufferOrPath instanceof Uint8Array) {
       content = Buffer.from(bufferOrPath.buffer, bufferOrPath.byteOffset, bufferOrPath.byteLength);
     } else if (typeof bufferOrPath === 'string') {
-      content = fs.existsSync(bufferOrPath) ? fs.readFileSync(bufferOrPath) : Buffer.from(bufferOrPath);
+      content = Buffer.from(bufferOrPath);
     } else {
       return false;
     }

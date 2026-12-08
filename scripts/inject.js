@@ -1959,6 +1959,34 @@ function preserveNativePanelMount(doc, root, Observer) {
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 (function () {
+  var INJECTION_TARGET = __WBS_INJECTION_TARGET__;
+  function wbsCurrentInjectionTargetIsTrusted() {
+    try {
+      if (window.top !== window) return false;
+      var url = new URL(location.href);
+      if (url.username || url.password) return false;
+      if (url.protocol === 'http:' || url.protocol === 'https:') {
+        return (INJECTION_TARGET.allowedOrigins || []).indexOf(url.origin) >= 0;
+      }
+      if (url.protocol !== 'file:' && url.protocol !== 'vscode-file:') return false;
+      var pathname = decodeURIComponent(url.pathname).replace(/\\/g, '/');
+      if (url.protocol === 'vscode-file:') {
+        return INJECTION_TARGET.profileKind === 'codebuddy' && url.hostname.toLowerCase() === 'vscode-app' && /\/(?:agentManager|workbench)\.html$/i.test(pathname);
+      }
+      if (url.hostname && url.hostname !== 'localhost') return false;
+      var root = String(INJECTION_TARGET.installRoot || '').replace(/\\/g, '/').replace(/\/$/, '');
+      if (!root) return false;
+      var windows = /^[A-Za-z]:\//.test(root);
+      var comparePath = windows ? ('/' + pathname.replace(/^\//, '')).toLowerCase() : pathname;
+      var compareRoot = windows ? ('/' + root).toLowerCase() : root;
+      return comparePath === compareRoot || comparePath.indexOf(compareRoot + '/') === 0;
+    } catch (_) {
+      return false;
+    }
+  }
+  // This runs before the long-lived token is assigned or any widget is mounted.
+  // It also protects same-document redirects and explicit subframe evaluation.
+  if (!wbsCurrentInjectionTargetIsTrusted()) return;
   // 兜底清理：移除任何历史版本注入的残留节点，并清除旧守卫。
   // 关键：必须在守卫判断之前执行，否则旧注册的 window.__wbsWidget 会拦截新代码，
   // 导致“改了文件、重启守护、Command+R 仍跑旧逻辑 / 旧按钮残留”。
@@ -3209,6 +3237,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       try { console.error(line); } catch (_) {}
       if (WBS_DIAGNOSTICS_ENABLED) {
         try {
+          if (!wbsCurrentInjectionTargetIsTrusted()) return;
           fetch(API + '/api/breadcrumb', { method: 'POST', headers: { 'content-type': 'application/json', 'X-WorkDaddy-Token': WBS_API_TOKEN }, body: JSON.stringify({ msg: 'crash:' + kind + ':' + msg, extra: { stack: (stack || '').slice(0, 1500) } }) }).catch(function () {});
         } catch (_) {}
       }
@@ -3536,6 +3565,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   }
 
   function api(path, opts) {
+    if (!wbsCurrentInjectionTargetIsTrusted()) return Promise.reject(new Error('当前页面不是可信 WorkBuddy 上下文'));
     opts = opts || {};
     var request = {};
     Object.keys(opts).forEach(function (key) { request[key] = opts[key]; });
@@ -4854,6 +4884,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var payload = { event: event, href: location.href, title: document.title, active: a ? { tag: a.tagName, id: a.id || '', cls: typeof a.className === 'string' ? a.className.slice(0, 160) : '', rect: r ? { x: r.x, y: r.y, w: r.width, h: r.height } : null } : null };
         if (extra) payload.extra = extra;
         console.log('[quick-phrase-diagnostics]', JSON.stringify(payload));
+        if (!wbsCurrentInjectionTargetIsTrusted()) return;
         fetch(API + '/api/breadcrumb', { method: 'POST', headers: { 'content-type': 'application/json', 'X-WorkDaddy-Token': WBS_API_TOKEN }, body: JSON.stringify({ msg: '[quick-phrase-diagnostics] ' + JSON.stringify(payload) }) }).catch(function () {});
       } catch (_) {}
     }
@@ -7581,6 +7612,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function crumb(msg) {
       try { console.log('[wbscrum]', msg); } catch (e) {}
       try {
+        if (!wbsCurrentInjectionTargetIsTrusted()) return;
         fetch(API + '/api/breadcrumb', { method: 'POST', headers: { 'content-type': 'application/json', 'X-WorkDaddy-Token': WBS_API_TOKEN }, body: JSON.stringify({ msg: msg }) }).catch(function () {});
       } catch (e) {}
     }
@@ -13437,6 +13469,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (btn) btn.style.display = 'none';
     }
     var lastUpdateCheckAt = 0;
+    // 更新流程的三个跨次状态：轮询定时器单例（防止重复点击叠出多个 interval）、
+    // 是否有更新流程正在跑（下载/安装期间重开面板不要再把卡片重置掉）。
+    var updatePollTimer = null;
+    var updateInProgress = false;
     function checkForUpdate(force) {
       var now = Date.now();
       // 启动检查和面板打开检查可能相邻触发；非强制请求 60 秒内复用结果。
@@ -13457,6 +13493,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (checkStatus) checkStatus.textContent = '正在检查更新…';
       api('/api/update-check' + (force ? '?force=1' : '')).then(function (d) {
         finishCheck();
+        // 下载/安装进行中重开面板：不要重置更新卡片与按钮。否则「安装新版本」
+        // 会被打回「立即更新」，用户再点一次就从 0 重新下载——这正是「一直在下载」
+        // 的观感来源（面板每秒重建按钮 + 每开一次面板重下）。
+        if (updateInProgress) {
+          if (checkStatus) checkStatus.textContent = '更新进行中，请在上方卡片查看进度';
+          return;
+        }
         var tab = root.querySelector('.wbs-tab[data-tab="about"]');
         var card = aboutPane && aboutPane.querySelector('#wbs-update-card');
         if (tab) tab.classList.remove('wbs-tab-dot');
@@ -13551,13 +13594,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function formatDownloadTransfer(status) {
       var rate = Number(status && status.downloadRate) || 0;
       var eta = status && status.etaSeconds;
+      var done = Number(status && status.downloadedBytes) || 0;
+      var total = Number(status && status.totalBytes) || 0;
       var parts = [];
-      // 初始请求尚未收到数据时不要展示“0 B/s · 剩余时间计算中”。
+      // 先报「已下载 / 总大小」，再报速率与剩余时间：慢速下载时百分比可能长时间
+      // 不动，字节数仍在涨，这是让用户相信「没卡死」的关键信息。
+      if (done > 0) {
+        parts.push(formatUpdateSize(done) + (total > 0 ? ' / ' + formatUpdateSize(total) : ''));
+      }
       if (rate > 0) {
         parts.push(formatDownloadRate(rate));
-        parts.push(formatDownloadEta(eta));
-      } else if (eta !== null && typeof eta !== 'undefined' && isFinite(Number(eta))) {
-        parts.push(formatDownloadEta(eta));
+        if (eta !== null && typeof eta !== 'undefined' && isFinite(Number(eta))) {
+          parts.push(formatDownloadEta(eta));
+        }
       }
       return parts.length ? ' · ' + parts.join(' · ') : '';
     }
@@ -13580,6 +13629,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var prog = aboutPane.querySelector('#wbs-update-progress');
       var card = aboutPane.querySelector('#wbs-update-card');
       if (!btn || !card) return;
+      // 立刻标记「更新进行中」：点击后到第一次状态轮询之间（最多 1 秒）如果用户
+      // 重开面板，checkForUpdate 不能把卡片重置回「立即更新」。
+      updateInProgress = true;
       btn.disabled = true;
       btn.textContent = '下载中…';
       if (prog) { prog.innerHTML = ''; prog._wbsLastLog = ''; prog._wbsInstallReadyShown = false; appendUpdateLog(prog, '正在准备更新…'); }
@@ -13635,8 +13687,26 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var applyStarted = false;
         var applyRequestedAt = 0;
         var lastStatus = null;
+        var timer = null;
         var bar = card ? card.querySelector('#wbs-update-bar') : null;
         var barFill = bar ? bar.querySelector('#wbs-update-bar-fill') : null;
+        // 单例轮询：重复点「立即更新」不会再叠出第二个 interval 同时刷同一条日志。
+        function stopPoll() {
+          if (timer) clearInterval(timer);
+          if (updatePollTimer === timer) updatePollTimer = null;
+          timer = null;
+        }
+        function startPoll() {
+          if (timer) return;
+          timer = setInterval(runPoll, 1000);
+          updatePollTimer = timer;
+        }
+        // 所有终态都从这里走：清定时器、清「更新进行中」标记，避免面板一直转。
+        function settle(fn, value) {
+          updateInProgress = false;
+          stopPoll();
+          fn(value);
+        }
         function renderRebootUi() {
           var text = '正在重启…';
           var pct = 95;
@@ -13648,6 +13718,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (bar) bar.style.display = '';
           if (barFill) barFill.style.width = pct + '%';
         }
+        function checkRebootTimeout() {
+          if (rebootElapsed <= 120000) return false;
+          var timeoutError = new Error('新版本服务在 120 秒内未恢复，请手动启动客户端或查看安装日志');
+          timeoutError.payload = lastStatus || {};
+          settle(reject, timeoutError);
+          return true;
+        }
         // fireApply / enterRebootWait 必须定义在这里（Promise 作用域）而不是轮询回调内部：
         // 按钮 onclick 走的是 startConfirmedInstall，它在轮询回调作用域之外，
         // 一旦把这两个函数写在 setInterval 回调里，点击安装就会抛
@@ -13658,11 +13735,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           applyStarted = true;
           api('/api/update-apply', { method: 'POST' }).then(function (r) {
             if (r && r.ok) { enterRebootWait(); }
-            else { clearInterval(timer); reject(new Error(formatUpdateFailure(r, '安装失败'))); }
+            else { settle(reject, new Error(formatUpdateFailure(r, '安装失败'))); }
           }).catch(function (e2) {
             var msg = String((e2 && e2.message) || e2);
-            if (/ECONNREFUSED|Failed to fetch|NetworkError|load failed/i.test(msg)) { enterRebootWait(); }
-            else { clearInterval(timer); reject(new Error(formatUpdateFailure(e2, '安装失败'))); }
+            // daemon 被安装脚本杀掉时，不同产品/传输层报的错不一样：
+            // 直连是 ECONNREFUSED，CDP 桥是「本地 API 尚未连接 / 请求超时」。
+            if (/ECONNREFUSED|Failed to fetch|NetworkError|load failed|本地 API|请求超时|未连接/i.test(msg)) {
+              enterRebootWait();
+            } else {
+              settle(reject, new Error(formatUpdateFailure(e2, '安装失败')));
+            }
           });
         }
         function enterRebootWait() {
@@ -13671,15 +13753,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           rebootElapsed = 0;
           renderRebootUi();
           if (btn) btn.textContent = '重启中…';
+          startPoll(); // 进入重启等待必须保持轮询，否则永远等不到新版本
         }
         function startConfirmedInstall() {
           if (applyStarted || rebooting) return;
           if (btn) { btn.disabled = true; btn.textContent = '安装中…'; }
           appendUpdateLog(prog, '正在启动安装程序…');
           applyRequestedAt = Date.now();
+          updateInProgress = true;
           fireApply();
+          startPoll(); // 「待安装」阶段轮询已停，点安装后要恢复，才能看到重启结果
         }
-        var timer = setInterval(function () {
+        function runPoll() {
           rounds++;
           api('/api/update-status').then(function (s) {
             if (!prog) return;
@@ -13689,53 +13774,60 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               // 安装脚本失败时 daemon 不会重启，只会把状态切成 error（daemon 侧按
               // apply.log 回执判定）。这里必须立刻收尾，否则要干等到 120 秒超时。
               if (s.status === 'error' && s.error) {
-                clearInterval(timer);
                 var installFailed = new Error(formatUpdateFailure(s, '安装失败'));
                 installFailed.payload = s;
                 if (btn) { btn.disabled = true; btn.textContent = '安装未生效'; }
-                reject(installFailed);
-                return;
-              }
-              if (rebootElapsed > 120000) {
-                clearInterval(timer);
-                var timeoutError = new Error('新版本服务在 120 秒内未恢复');
-                timeoutError.payload = lastStatus || {};
-                reject(timeoutError);
+                settle(reject, installFailed);
                 return;
               }
               // 重启等待阶段：新 daemon 已就绪且有版本 → 完成
               var newVer = s.version;
               if (newVer && (!WBS_VERSION || WBS_VERSION.indexOf('__WBS_') === 0 || newVer !== WBS_VERSION)) {
-                clearInterval(timer);
                 if (bar) bar.style.display = '';
                 if (barFill) barFill.style.width = '100%';
                 appendUpdateLog(prog, '已升级到 v' + newVer + '，更新完成');
                 if (btn) btn.textContent = '已完成';
-                resolve(true);
-              } else {
-                rebootElapsed += 1000;
-                renderRebootUi();
+                settle(resolve, true);
+                return;
               }
+              rebootElapsed += 1000;
+              renderRebootUi();
+              checkRebootTimeout();
               return;
             }
             var st = s.status;
             if (st === 'downloading' || st === 'verifying') {
-              var transfer = '';
-              if (st === 'downloading') {
-                transfer = formatDownloadTransfer(s);
+              updateInProgress = true;
+              var pct = Number(s.progress) || 0;
+              if (bar) bar.style.display = '';
+              if (st === 'verifying') {
+                if (barFill) barFill.style.width = '100%';
+                appendUpdateLog(prog, s.message || '校验安装包…');
+                if (btn) { btn.disabled = true; btn.textContent = '校验中…'; }
+              } else {
+                // 进度条必须在这里真正驱动：之前只有「重启等待」和「下载完成」两处
+                // 改过 bar，下载全程进度条一直隐藏，用户看到的只有一行「正在下载…」。
+                if (barFill) barFill.style.width = pct + '%';
+                var line = s.message || '正在下载安装包…';
+                if (Number(s.totalBytes) > 0) line += ' ' + pct + '%';
+                var transfer = formatDownloadTransfer(s);
+                if (transfer) line += transfer;
+                appendUpdateLog(prog, line);
+                if (btn) {
+                  btn.disabled = true;
+                  btn.textContent = Number(s.totalBytes) > 0 ? '下载中 ' + pct + '%' : '下载中…';
+                }
               }
-              appendUpdateLog(prog, (s.message || '正在下载…') + (s.progress ? ' ' + s.progress + '%' : '') + transfer);
             } else if (st === 'installing') {
               // Windows 安装由 apply-update.ps1 接管；继续轮询，daemon 被替换后
               // 连接失败会进入重启等待，新版本就绪后以实际版本收尾。
               if (WBS_PLATFORM === 'win32') {
                 // 安装脚本接管但长时间不退出：给出上限，避免面板一直「安装中…」。
                 if (applyRequestedAt && Date.now() - applyRequestedAt > 180000) {
-                  clearInterval(timer);
                   var installTimeout = new Error('安装超过 180 秒仍未完成，请查看安装日志或手动运行安装包');
                   installTimeout.payload = s;
                   if (btn) { btn.disabled = true; btn.textContent = '安装超时'; }
-                  reject(installTimeout);
+                  settle(reject, installTimeout);
                   return;
                 }
                 appendUpdateLog(prog, s.message || '正在安装新版本…');
@@ -13746,10 +13838,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 fireApply();
               }
             } else if (st === 'error') {
-              clearInterval(timer);
               var statusError = new Error(formatUpdateFailure(s, '更新出错'));
               statusError.payload = s;
-              reject(statusError);
+              settle(reject, statusError);
             } else if (st === 'idle' && s.downloaded) {
               if (WBS_PLATFORM === 'win32') {
                 // 已经点过安装、状态却回到「已下载」：说明 apply-update.ps1 没有接管
@@ -13757,15 +13848,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 // 此时必须先报错，否则按钮会被反复重建，用户点一次刷一次日志，形成死循环。
                 if (applyStarted) {
                   if (!applyRequestedAt || Date.now() - applyRequestedAt < 8000) return;
-                  clearInterval(timer);
                   var staleError = new Error('安装脚本未接管更新：服务仍在旧版本上运行，请查看安装日志后重试');
                   staleError.payload = s;
                   if (btn) { btn.disabled = true; btn.textContent = '安装未生效'; }
-                  reject(staleError);
+                  settle(reject, staleError);
                   return;
                 }
                 // 不自动安装：下载校验成功后等用户确认，再调用 apply-update.ps1。
                 showWindowsInstallReady(prog, btn, card, startConfirmedInstall);
+                // 待安装阶段没有状态变化，停掉轮询；用户点「安装新版本」后由
+                // startConfirmedInstall 重新拉起，避免每秒空转请求。
+                updateInProgress = true;
+                stopPoll();
               } else {
                 appendUpdateLog(prog, '下载完成，准备安装…');
                 fireApply();
@@ -13776,10 +13870,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           }).catch(function (e) {
             // 连接断开（daemon 已退出替换文件）= 正在重启；稍等片刻再进入等待态
             if (!rebooting && rounds > 2) { appendUpdateLog(prog, '更新服务正在重启…'); enterRebootWait(); return; }
-            if (rebooting) { rebootElapsed += 1000; renderRebootUi(); return; }
-            clearInterval(timer); reject(new Error(formatUpdateFailure(e, '更新失败')));
+            if (rebooting) {
+              rebootElapsed += 1000;
+              renderRebootUi();
+              // 连接一直失败也要有时间上限，否则永久停在「启动较慢，请稍候…」。
+              checkRebootTimeout();
+              return;
+            }
+            settle(reject, new Error(formatUpdateFailure(e, '更新失败')));
           });
-        }, 1000);
+        }
+        startPoll();
       });
     }
 

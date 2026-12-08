@@ -5,7 +5,8 @@
 param(
   [string]$SrcDir = $PSScriptRoot,
   [string]$AppDir = '',
-  [string]$Profile = 'workbuddy-cn'
+  # 构建时按产品替换；源码直接运行时回退到 workbuddy-cn。
+  [string]$Profile = '__WBS_DEFAULT_PROFILE__'
 )
 
 try {

@@ -993,19 +993,43 @@ function importModels(targetFile, sourceFile) {
   return { imported, skipped, official: target.models.map((model, index) => Object.assign({ index }, sanitizeModel(model, { revealKey: true }))) };
 }
 
+function metaIntegrityError(file, error, detail) {
+  const wrapped = new Error(
+    detail + '：' + file + '。请先备份并修复或恢复该文件；WorkDaddy 已停止本次操作，未覆盖原文件。'
+  );
+  wrapped.code = error && error.code ? error.code : 'EINVALIDMETA';
+  wrapped.path = file;
+  wrapped.metaPath = file;
+  wrapped.cause = error;
+  return wrapped;
+}
+
 function readMeta(dataDir) {
-  let meta = { accounts: {} };
+  const file = metaFile(dataDir);
+  let raw;
   try {
-    meta = JSON.parse(fs.readFileSync(metaFile(dataDir), 'utf8'));
-  } catch (_) {
-    /* 首次运行或旧版本没有 meta.json */
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    // 只有文件不存在才代表首次运行；权限、I/O 等错误必须显式失败，不能伪装成空配置。
+    if (error && error.code === 'ENOENT') return { accounts: {} };
+    throw metaIntegrityError(file, error, '无法读取元数据');
   }
-  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) meta = {};
+  let meta;
+  try {
+    meta = JSON.parse(raw);
+  } catch (error) {
+    throw metaIntegrityError(file, error, '元数据 JSON 损坏');
+  }
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+    throw metaIntegrityError(file, null, '元数据 JSON 顶层必须是对象');
+  }
   if (!meta.accounts || typeof meta.accounts !== 'object' || Array.isArray(meta.accounts)) meta.accounts = {};
   return meta;
 }
 
 function writeMeta(dataDir, meta) {
+  // 即使调用方绕过 readMeta，也不能用新内容静默覆盖损坏或不可读的元数据。
+  readMeta(dataDir);
   ensureDirs(dataDir);
   const mf = metaFile(dataDir);
   const tmp = `${mf}.tmp.${process.pid}`;

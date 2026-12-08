@@ -124,6 +124,13 @@ try {
   if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
     throw "版本号必须是 x.y.z 或 x.y.z.w 格式，实际为: $Version"
   }
+  $nodeCommand = Get-Command node.exe -ErrorAction SilentlyContinue
+  if (-not $nodeCommand) { $nodeCommand = Get-Command node -ErrorAction SilentlyContinue }
+  if (-not $nodeCommand) { throw '找不到 Node.js，无法执行发布版本一致性检查。' }
+  $versionCheckArgs = @((Join-Path $scriptsRoot 'check-release-config.js'), '--version', $Version)
+  if ($env:WORKDADDY_RELEASE_TAG) { $versionCheckArgs += @('--tag', $env:WORKDADDY_RELEASE_TAG) }
+  & $nodeCommand.Source @versionCheckArgs
+  if ($LASTEXITCODE -ne 0) { throw '发布版本一致性检查失败，已停止构建。' }
 
   $gitBashCandidates = @(
     (Join-Path ${env:ProgramFiles} 'Git\bin\bash.exe'),

@@ -27,5 +27,25 @@ For i = 0 To WScript.Arguments.Count - 1
 Next
 If WScript.Arguments.Count = 0 Then WScript.Quit 1
 
+' 切走工作目录：daemon 以 <AppDir>\scripts 为 cwd 启动 wscript，子进程继承这个 cwd
+' 会让安装目录一直「正在使用中」，便携版 Move-Item 直接失败（报目录被占用）。
+On Error Resume Next
+shell.CurrentDirectory = shell.ExpandEnvironmentStrings("%TEMP%")
+On Error GoTo 0
+
 ' 0 = 隐藏窗口；False = 不等待（本脚本立即退出，powershell 继续在独立进程树中执行）
-shell.Run cmd, 0, False
+On Error Resume Next
+Dim rc, errNum, errDesc
+rc = shell.Run(cmd, 0, False)
+errNum = Err.Number
+errDesc = Err.Description
+On Error GoTo 0
+If errNum <> 0 Then
+  ' 启动失败必须留下痕迹：daemon 只认 apply.log 回执，沉默失败会让面板干等到超时。
+  Dim fso, logFile, logPath
+  Set fso = CreateObject("Scripting.FileSystemObject")
+  logPath = fso.BuildPath(shell.ExpandEnvironmentStrings("%TEMP%"), "workdaddy-apply-spawn-error.log")
+  Set logFile = fso.OpenTextFile(logPath, 8, True)
+  logFile.WriteLine Now & " spawn-error err=" & errNum & " " & errDesc & " cmd=" & cmd
+  logFile.Close
+End If

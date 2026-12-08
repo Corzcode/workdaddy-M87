@@ -32,6 +32,7 @@ const { sanitizeSessionCopyError } = require('./session-copy-error');
 const { auditAutoCopyConfig, validateDuplicateMergeMembers } = require('./auto-copy-audit.js');
 const {
   planSharedPoolDedupe,
+  sessionSnapshotFingerprint,
   backupSharedPoolState,
   restoreSharedPoolState,
   mergeRestoredSharedPoolMeta,
@@ -608,8 +609,8 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // #507: explicit cleanup of old Windows client temp files, only before a verified cold launch.
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
-const DAEMON_VERSION = '5.2.0.4';
-const DAEMON_BUILD_ID = 'release-5.2.0.4-update-apply-guard';
+const DAEMON_VERSION = '5.2.0.5';
+const DAEMON_BUILD_ID = 'release-5.2.0.5-update-progress-resume';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
@@ -836,7 +837,10 @@ const UPDATE_SOURCES = [
 ];
 const UPDATE_API = UPDATE_SOURCES[0].api; // 首选源（日志/调试兼容保留）
 const UPDATE_CHECK_INTERVAL = 6 * 3600 * 1000; // 每 6 小时检查一次（GitHub 未认证限流 60 次/h）
-const UPDATE_REQ_TIMEOUT = 10000; // 网络超时，超时静默失败不阻塞面板
+const UPDATE_REQ_TIMEOUT = 10000; // 元数据请求超时（检查更新/取 SHA256SUMS），静默失败不阻塞面板
+const UPDATE_STALL_TIMEOUT = 90000; // 安装包下载的「无数据」容忍时长：慢速链路上 10 秒太短，会被反复掐断
+const UPDATE_PROGRESS_INTERVAL = 1000; // 进度采样间隔（按磁盘字节数算，与传输方式无关）
+const UPDATE_DOWNLOAD_ATTEMPTS = 3; // 安装包下载最多尝试次数，失败后按 .part 续传而不是从 0 重来
 const UPDATE_MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024; // 单个更新包上限 500MB
 const UPDATE_DIR = path.join(DATA_DIR, 'update'); // 下载/解包目录
 const UPDATE_CHECK_CACHE = path.join(DATA_DIR, 'update-check.json');
@@ -1078,6 +1082,8 @@ function updateCachePayload() {
     dmgUrl: updateState.dmgUrl,
     dmgSize: updateState.dmgSize,
     assetName: updateState.assetName,
+    assetSha256: updateState.assetSha256,
+    dmgSha256: updateState.dmgSha256,
     checksumsUrl: updateState.checksumsUrl,
     notes: updateState.notes,
     publishedAt: updateState.publishedAt,
@@ -1093,6 +1099,8 @@ function applyCachedUpdateCheck(cache) {
   updateState.dmgUrl = cache.dmgUrl || null;
   updateState.dmgSize = Number(cache.dmgSize) || 0;
   updateState.assetName = cache.assetName || null;
+  updateState.assetSha256 = cache.assetSha256 || null;
+  updateState.dmgSha256 = cache.dmgSha256 || cache.assetSha256 || null;
   updateState.checksumsUrl = cache.checksumsUrl || null;
   updateState.notes = cache.notes || '';
   updateState.publishedAt = cache.publishedAt || null;
@@ -1201,23 +1209,63 @@ function checkUpdateWindows(force) {
 
 // 仅从白名单域下载，自动跟随 GitHub 302，硬限制单个文件大小。
 // 系统证书链下载：PowerShell 使用 Windows 证书存储，能通过公司代理/杀毒软件注入的根证书。
+// 这里用 HttpWebRequest + Range + 追加写，而不是 Invoke-WebRequest -OutFile：
+// 后者不支持续传、且 -TimeoutSec 是整包总时长，40MB 慢速链路上必然被掐断，
+// 每次重试又从 0 开始 —— 表现就是「一直在下载」永远下不完。
 function downloadUrlToFilePowerShell(url, dest, options) {
   const opts = options || {};
   if (!validateAssetUrl(url)) return Promise.reject(new Error('下载地址不在允许的白名单: ' + url));
   const maxBytes = Number(opts.maxBytes) || UPDATE_MAX_DOWNLOAD_BYTES;
+  const allowResume = opts.resume !== false;
   try { fs.mkdirSync(path.dirname(dest), { recursive: true }); } catch (_) {}
+  let existing = 0;
+  if (allowResume) {
+    try {
+      const st = fs.statSync(dest);
+      existing = st.isFile() ? st.size : 0;
+    } catch (_) {
+      existing = 0;
+    }
+  } else {
+    try { fs.rmSync(dest, { force: true }); } catch (_) {}
+  }
   return new Promise((resolve, reject) => {
     let settled = false;
     const finish = (fn, value) => { if (settled) return; settled = true; fn(value); };
     const fail = (error) => {
-      try { fs.rmSync(dest, { force: true }); } catch (_) {}
+      // 保留已下载字节（不删 dest），交给上层重试续传；只有纯错误才丢弃。
       finish(reject, error);
     };
     const script = [
       '$ErrorActionPreference="Stop";',
       '$ProgressPreference="SilentlyContinue";',
       '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;',
-      `Invoke-WebRequest -UseBasicParsing -Uri ${powerShellQuote(url)} -Headers @{'User-Agent'='WorkDaddy/${DAEMON_VERSION}'} -TimeoutSec 600 -MaximumRedirection 5 -OutFile ${powerShellQuote(dest)};`,
+      `$dest = ${powerShellQuote(dest)};`,
+      `$existing = ${existing};`,
+      `$maxBytes = ${Math.floor(maxBytes)};`,
+      `$req = [Net.HttpWebRequest]::Create(${powerShellQuote(url)});`,
+      `$req.UserAgent = ${powerShellQuote('WorkDaddy/' + DAEMON_VERSION)};`,
+      '$req.Timeout = 30000;', // 建连/等响应头
+      '$req.ReadWriteTimeout = 90000;', // 单次读超时：只要还在出数据就不会断
+      '$req.AllowAutoRedirect = $true;',
+      '$req.MaximumAutomaticRedirections = 5;',
+      '$status = 0;',
+      'if ($existing -gt 0) { $req.AddRange($existing) }',
+      'try { $resp = $req.GetResponse() } catch {',
+      '  $r = $_.Exception.Response;',
+      '  if ($r -and [int]$r.StatusCode -eq 416) { exit 3 }',
+      '  [Console]::Error.WriteLine($_.Exception.Message); exit 4 }',
+      '$status = [int]$resp.StatusCode;',
+      'if ($existing -gt 0 -and $status -eq 206) { $mode = [IO.FileMode]::Append } else { $mode = [IO.FileMode]::Create }',
+      '$fs = [IO.File]::Open($dest, $mode, [IO.FileAccess]::Write);',
+      '$src = $resp.GetResponseStream();',
+      '$buf = New-Object byte[] 262144;',
+      '$written = if ($mode -eq [IO.FileMode]::Append) { $existing } else { 0 };',
+      'while (($n = $src.Read($buf, 0, $buf.Length)) -gt 0) {',
+      '  if ($written + $n -gt $maxBytes) { [Console]::Error.WriteLine("更新包超过大小限制"); exit 6 }',
+      '  $fs.Write($buf, 0, $n); $written += $n; $fs.Flush() }',
+      '$fs.Close(); $src.Close(); $resp.Close();',
+      'exit 0;',
     ].join(' ');
     let child;
     try {
@@ -1229,15 +1277,27 @@ function downloadUrlToFilePowerShell(url, dest, options) {
     child.stderr.on('data', (chunk) => { stderr += String(chunk); });
     child.on('error', fail);
     child.on('close', (code) => {
-      if (code !== 0) return fail(new Error('系统证书链下载失败: ' + stderr.trim().slice(0, 200)));
-      let stat;
-      try { stat = fs.statSync(dest); } catch (error) { return fail(error); }
-      if (!stat.isFile() || stat.size <= 0) return fail(new Error('下载文件为空'));
-      if (stat.size > maxBytes) return fail(new Error('更新包超过大小限制（500MB）'));
-      if (typeof opts.onProgress === 'function') {
-        try { opts.onProgress(stat.size, stat.size); } catch (_) {}
+      let stat = null;
+      try { stat = fs.statSync(dest); } catch (_) {}
+      const size = stat && stat.isFile() ? stat.size : 0;
+      // 3 = 服务端 416：本地字节数已不小于远端文件，按下载完成处理，交给哈希校验裁决。
+      const complete = code === 0 || code === 3 || (code === 4 && size > existing && size > 0);
+      if (!complete) {
+        return fail(new Error('系统证书链下载失败(code=' + code + '): ' + stderr.trim().slice(0, 200)));
       }
-      finish(resolve, { size: stat.size, totalBytes: stat.size });
+      if (size <= 0) return fail(new Error('下载文件为空'));
+      if (size > maxBytes) {
+        try { fs.rmSync(dest, { force: true }); } catch (_) {}
+        return fail(new Error('更新包超过大小限制（500MB）'));
+      }
+      // 请求被中途打断但已有增量：当作可续传的错误，让上层重试。
+      if (code === 4 && size <= existing) {
+        return fail(new Error('系统证书链下载中断，已保留 ' + existing + ' 字节供续传'));
+      }
+      if (typeof opts.onProgress === 'function') {
+        try { opts.onProgress(size, size); } catch (_) {}
+      }
+      finish(resolve, { size, totalBytes: size, resumed: existing > 0 });
     });
   });
 }
@@ -1254,10 +1314,94 @@ async function downloadAssetWithFallback(url, dest, options) {
   }
 }
 
+function formatMegabytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(0) + ' KB';
+  return (n / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+// 进度按「目标文件在磁盘上的字节数」采样，与传输方式无关：
+// Node https 直连能看到增长，证书链兜底走 PowerShell 时同样能看到增长。
+// 这样即使服务端不返回 content-length，面板也至少能显示已下载字节与速率。
+function createDownloadProgressSampler(dest, readTotal, onProgress) {
+  const window = []; // { at, bytes } 最近 6 秒的采样点
+  let stopped = false;
+  const readBytes = () => {
+    try {
+      const st = fs.statSync(dest);
+      return st.isFile() ? st.size : 0;
+    } catch (_) {
+      return 0;
+    }
+  };
+  const tick = () => {
+    const bytes = readBytes();
+    const now = Date.now();
+    window.push({ at: now, bytes });
+    while (window.length > 6) window.shift();
+    const first = window[0];
+    const span = Math.max(0.001, (now - first.at) / 1000);
+    const rate = bytes > first.bytes ? Math.round((bytes - first.bytes) / span) : 0;
+    if (typeof onProgress === 'function') {
+      let total = 0;
+      try { total = Number(readTotal && readTotal()) || 0; } catch (_) { total = 0; }
+      try { onProgress(bytes, total, rate); } catch (_) {}
+    }
+  };
+  const timer = setInterval(tick, UPDATE_PROGRESS_INTERVAL);
+  if (typeof timer.unref === 'function') timer.unref();
+  return {
+    stop() {
+      if (stopped) return;
+      tick(); // 补一次终值，避免最后一秒的增量丢失
+      stopped = true;
+      clearInterval(timer);
+    },
+  };
+}
+
+// 清理更新目录里过期的续传缓存与半截临时目录。只删超过 24 小时的：
+// 正在续传的 <asset>.part（keepNames）永远跳过，避免把用户等了半天的进度删掉。
+function removeStaleUpdatePartials(dir, keepNames) {
+  const keep = new Set((keepNames || []).filter(Boolean));
+  let entries;
+  try {
+    entries = fs.readdirSync(dir);
+  } catch (_) {
+    return;
+  }
+  const now = Date.now();
+  for (const name of entries) {
+    const isPart = /\.part$/i.test(name);
+    const isTempDir = /^download-/i.test(name);
+    if (!isPart && !isTempDir) continue;
+    if (isPart && keep.has(name)) continue;
+    const full = path.join(dir, name);
+    try {
+      const st = fs.statSync(full);
+      if (now - st.mtimeMs < 24 * 60 * 60 * 1000) continue;
+      fs.rmSync(full, { recursive: true, force: true });
+      log('[update] 清理过期下载缓存 ' + name);
+    } catch (_) {}
+  }
+}
+
+// 下载安装包。支持 HTTP Range 续传：失败时保留 .part，下次从断点继续，
+// 不再从 0 字节重来（慢速网络下这正是「一直在下载」的来源）。
 function downloadUrlToFile(url, dest, options) {
   const opts = options || {};
   const maxBytes = Number(opts.maxBytes) || UPDATE_MAX_DOWNLOAD_BYTES;
   const onProgress = opts.onProgress;
+  const allowResume = opts.resume !== false;
+  const sizeOf = () => {
+    try {
+      const st = fs.statSync(dest);
+      return st.isFile() ? st.size : 0;
+    } catch (_) {
+      return 0;
+    }
+  };
   return new Promise((resolve, reject) => {
     let settled = false;
     let redirects = 0;
@@ -1267,18 +1411,23 @@ function downloadUrlToFile(url, dest, options) {
       settled = true;
       fn(value);
     };
-    const fail = (error) => {
-      removePartial();
+    // keepPartial=true 时保留已下载字节，交给上层重试续传。
+    const fail = (error, keepPartial) => {
+      if (!keepPartial) removePartial();
       finish(reject, error);
     };
     const visit = (current) => {
       if (!validateAssetUrl(current)) return fail(new Error('下载地址不在允许的白名单: ' + current));
       if (redirects > 5) return fail(new Error('下载重定向次数过多'));
+      const existing = allowResume ? sizeOf() : 0;
+      const headers = {
+        'User-Agent': 'WorkDaddy/' + DAEMON_VERSION,
+        Accept: 'application/octet-stream',
+      };
+      if (existing > 0) headers.Range = 'bytes=' + existing + '-';
       let req;
       try {
-        req = require('https').get(current, {
-          headers: { 'User-Agent': 'WorkDaddy/' + DAEMON_VERSION, Accept: 'application/octet-stream' },
-        }, (res) => {
+        req = require('https').get(current, { headers }, (res) => {
           if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
             redirects++;
             res.resume();
@@ -1290,47 +1439,79 @@ function downloadUrlToFile(url, dest, options) {
             }
             return visit(next);
           }
-          if (res.statusCode !== 200) {
+          // 416：本地已有字节数不小于服务端文件，按「已下载完」处理，交给上层校验哈希。
+          if (res.statusCode === 416) {
             res.resume();
-            return fail(new Error('下载失败 HTTP ' + res.statusCode));
+            if (existing > 0) return finish(resolve, { size: existing, totalBytes: existing, resumed: true });
+            return fail(new Error('下载失败 HTTP 416'));
           }
-          const total = parseInt(res.headers['content-length'] || '0', 10) || 0;
+          if (res.statusCode !== 200 && res.statusCode !== 206) {
+            res.resume();
+            // 4xx/5xx 一律丢弃半成品，避免下次续传时把错误响应拼进安装包。
+            return fail(new Error('下载失败 HTTP ' + res.statusCode), false);
+          }
+          let startAt = 0;
+          let declaredTotal = 0;
+          if (res.statusCode === 206 && existing > 0) {
+            const range = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(String(res.headers['content-range'] || ''));
+            const start = range ? Number(range[1]) : -1;
+            if (start !== existing) {
+              res.resume();
+              return fail(new Error('续传位置不匹配（本地 ' + existing + ' 字节），已丢弃重下'), false);
+            }
+            startAt = existing;
+            if (range && range[3] !== '*') declaredTotal = Number(range[3]) || 0;
+          } else if (existing > 0) {
+            // 服务端不支持 Range（返回 200），只能从头写。
+            try { fs.truncateSync(dest, 0); } catch (_) { removePartial(); }
+            if (typeof opts.onResumeReset === 'function') {
+              try { opts.onResumeReset(existing); } catch (_) {}
+            }
+          }
+          const contentLength = parseInt(res.headers['content-length'] || '0', 10) || 0;
+          const total = declaredTotal || (startAt + contentLength);
           if (total > maxBytes) {
             res.resume();
-            return fail(new Error('更新包超过大小限制（500MB）'));
+            return fail(new Error('更新包超过大小限制（500MB）'), false);
           }
-          let received = 0;
+          let received = startAt;
           let out;
           try {
-            out = fs.createWriteStream(dest, { flags: 'wx' });
+            out = fs.createWriteStream(dest, { flags: startAt > 0 ? 'a' : 'w' });
           } catch (error) {
             res.resume();
-            return fail(error);
+            return fail(error, true);
           }
-          out.on('error', fail);
-          res.on('error', fail);
+          let aborted = false;
+          const abort = (error, keepPartial) => {
+            if (aborted) return;
+            aborted = true;
+            try { req.destroy(); } catch (_) {}
+            try { out.destroy(); } catch (_) {}
+            fail(error, keepPartial);
+          };
+          out.on('error', (error) => abort(error, true));
+          res.on('error', (error) => abort(error, true));
           res.on('data', (chunk) => {
             received += chunk.length;
-            if (received > maxBytes) {
-              try { req.destroy(); } catch (_) {}
-              try { out.destroy(); } catch (_) {}
-              return fail(new Error('更新包超过大小限制（500MB）'));
-            }
+            if (received > maxBytes) return abort(new Error('更新包超过大小限制（500MB）'), false);
             if (onProgress) onProgress(received, total);
           });
           out.on('finish', () => {
-            if (received <= 0) return fail(new Error('下载文件为空'));
-            finish(resolve, { size: received, totalBytes: total });
+            if (aborted) return;
+            if (received <= 0) return fail(new Error('下载文件为空'), false);
+            finish(resolve, { size: received, totalBytes: total, resumed: startAt > 0 });
           });
           res.pipe(out);
         });
       } catch (error) {
-        return fail(error);
+        return fail(error, true);
       }
-      req.on('error', fail);
-      req.setTimeout(UPDATE_REQ_TIMEOUT, () => {
+      req.on('error', (error) => fail(error, true));
+      // 用「无数据容忍时长」而不是元数据超时：慢速链路只要还在出数据就不该被掐断。
+      req.setTimeout(UPDATE_STALL_TIMEOUT, () => {
         try { req.destroy(); } catch (_) {}
-        fail(new Error('下载超时'));
+        fail(new Error('下载停滞超过 ' + Math.round(UPDATE_STALL_TIMEOUT / 1000) + ' 秒'), true);
       });
     };
     visit(url);
@@ -1374,12 +1555,25 @@ async function downloadUpdateWindowsInternal() {
   }
 
   fs.mkdirSync(UPDATE_DIR, { recursive: true });
-  const tempDir = fs.mkdtempSync(path.join(UPDATE_DIR, 'download-'));
-  const assetTemp = path.join(tempDir, assetName);
-  const checksumsTemp = path.join(tempDir, 'SHA256SUMS.txt');
+  // 安装包先落成 <asset>.part，校验通过才改名；失败保留 .part 供下次续传。
+  // 不再用 mkdtemp 临时目录：daemon 中途被结束（安装脚本会杀掉它）时临时目录
+  // 不会被清理，会像以前那样留下几十 MB 的残缺包。
+  const partPath = path.join(UPDATE_DIR, assetName + '.part');
+  const checksumsTemp = path.join(UPDATE_DIR, 'SHA256SUMS.txt');
   const finalPath = path.join(UPDATE_DIR, assetName);
-  const cleanup = () => { try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {} };
-  const startedAt = Date.now();
+  const partialBytes = () => {
+    try {
+      const st = fs.statSync(partPath);
+      return st.isFile() ? st.size : 0;
+    } catch (_) {
+      return 0;
+    }
+  };
+  removeStaleUpdatePartials(UPDATE_DIR, [path.basename(partPath)]);
+  // 上一次下到一半的字节数：面板可以直接显示「已下载 X，可续传」。
+  updateState.downloadedBytes = partialBytes();
+  let expectedTotal = Number(updateState.dmgSize) || 0;
+  if (!updateState.totalBytes) updateState.totalBytes = expectedTotal;
 
   try {
     updateState.status = 'downloading';
@@ -1389,13 +1583,25 @@ async function downloadUpdateWindowsInternal() {
       assetUrl: updateState.dmgUrl,
       checksumsUrl: updateState.checksumsUrl,
       expectedSize: updateState.dmgSize,
+      resumeFrom: updateState.downloadedBytes,
     });
-    await downloadAssetWithFallback(updateState.checksumsUrl, checksumsTemp, { maxBytes: 1024 * 1024 });
-
-    const checksumMap = parseChecksums(fs.readFileSync(checksumsTemp, 'utf8'));
-    const expectedSha = checksumMap[assetName];
-    if (!expectedSha) {
-      throw new Error('SHA256SUMS.txt 中找不到 ' + assetName + ' 的校验值');
+    let expectedSha = /\b[a-f0-9]{64}\b/i.test(String(updateState.assetSha256 || ''))
+      ? String(updateState.assetSha256).trim().toLowerCase()
+      : null;
+    try {
+      await downloadAssetWithFallback(updateState.checksumsUrl, checksumsTemp, {
+        maxBytes: 1024 * 1024,
+        resume: false, // 校验文件很小，续传反而会拼出非法内容
+      });
+      const checksumMap = parseChecksums(fs.readFileSync(checksumsTemp, 'utf8'));
+      const freshSha = checksumMap[assetName];
+      if (freshSha) expectedSha = freshSha;
+      else if (!expectedSha) throw new Error('SHA256SUMS.txt 中找不到 ' + assetName + ' 的校验值');
+    } catch (error) {
+      // 离线/限流时取不到 SHA256SUMS，但上次检查已经把哈希缓存下来：
+      // 只要缓存哈希还在，就仍然能校验已下载的包，不该让 40MB 白下。
+      if (!expectedSha) throw error;
+      log('[update] 取校验文件失败，改用上次缓存的 SHA-256 校验: ' + (error && error.message ? error.message : error));
     }
     updateState.assetSha256 = expectedSha;
 
@@ -1417,37 +1623,73 @@ async function downloadUpdateWindowsInternal() {
     if (fs.existsSync(finalPath)) {
       try { fs.rmSync(finalPath, { force: true }); } catch (_) {}
     }
+    // 残留的 .part 若已经超过声明大小（换过源的旧包），先丢掉再下。
+    if (expectedTotal && partialBytes() > expectedTotal) {
+      try { fs.rmSync(partPath, { force: true }); } catch (_) {}
+    }
 
-    updateState.message = '正在下载安装包…';
-    await downloadAssetWithFallback(updateState.dmgUrl, assetTemp, {
-      maxBytes: UPDATE_MAX_DOWNLOAD_BYTES,
-      onProgress: (received, total) => {
-        updateState.downloadedBytes = received;
-        const expectedTotal = total || updateState.dmgSize || 0;
-        updateState.totalBytes = expectedTotal || 0;
-        const elapsed = Math.max(0.001, (Date.now() - startedAt) / 1000);
-        updateState.downloadRate = Math.round(received / elapsed);
-        if (expectedTotal) {
-          updateState.progress = Math.min(99, Math.round((received / expectedTotal) * 100));
-          updateState.etaSeconds = updateState.downloadRate > 0
-            ? Math.max(0, Math.ceil((expectedTotal - received) / updateState.downloadRate))
-            : null;
-        }
-      },
+    const resumedFrom = partialBytes();
+    updateState.status = 'downloading';
+    updateState.message = resumedFrom > 0
+      ? '正在下载安装包…（从 ' + formatMegabytes(resumedFrom) + ' 处续传）'
+      : '正在下载安装包…';
+    const sampler = createDownloadProgressSampler(partPath, () => expectedTotal, (bytes, total, rate) => {
+      if (total) expectedTotal = total;
+      updateState.downloadedBytes = bytes;
+      updateState.totalBytes = expectedTotal || 0;
+      updateState.downloadRate = rate || 0;
+      if (expectedTotal) {
+        updateState.progress = Math.min(99, Math.round((bytes / expectedTotal) * 100));
+        updateState.etaSeconds = updateState.downloadRate > 0
+          ? Math.max(0, Math.ceil((expectedTotal - bytes) / updateState.downloadRate))
+          : null;
+      } else {
+        // 服务端没给总大小：保留字节数与速率，进度条走「不确定」样式。
+        updateState.progress = 0;
+        updateState.etaSeconds = null;
+      }
     });
+    try {
+      let lastError = null;
+      for (let attempt = 1; attempt <= UPDATE_DOWNLOAD_ATTEMPTS; attempt += 1) {
+        if (attempt > 1) {
+          const at = partialBytes();
+          updateState.message = '下载中断，正在重试（' + attempt + '/' + UPDATE_DOWNLOAD_ATTEMPTS + '）'
+            + (at > 0 ? '，从 ' + formatMegabytes(at) + ' 处续传…' : '…');
+          updateDebug('download-retry', { attempt, resumeFrom: at, error: lastError && lastError.message });
+          await new Promise((r) => setTimeout(r, 1500 * attempt));
+        }
+        try {
+          await downloadAssetWithFallback(updateState.dmgUrl, partPath, {
+            maxBytes: UPDATE_MAX_DOWNLOAD_BYTES,
+            resume: true,
+            onResumeReset: (bytes) => log('[update] 服务端未返回 206，丢弃已下载 ' + bytes + ' 字节重下'),
+          });
+          lastError = null;
+          break;
+        } catch (error) {
+          lastError = error;
+          if (attempt >= UPDATE_DOWNLOAD_ATTEMPTS) throw error;
+          log('[update] 下载失败（第 ' + attempt + ' 次）：' + (error && error.message ? error.message : error));
+        }
+      }
+    } finally {
+      sampler.stop();
+    }
 
     updateState.status = 'verifying';
     updateState.progress = 100;
     updateState.message = '校验安装包…';
-    const stat = fs.statSync(assetTemp);
+    const stat = fs.statSync(partPath);
     if (!stat.isFile() || stat.size <= 0) {
       throw new Error('下载的安装包为空');
     }
-    if (!verifySha256(assetTemp, expectedSha)) {
+    if (!verifySha256(partPath, expectedSha)) {
+      try { fs.rmSync(partPath, { force: true }); } catch (_) {}
       throw new Error('SHA-256 校验失败，已删除损坏的安装包');
     }
     try { fs.rmSync(finalPath, { force: true }); } catch (_) {}
-    fs.renameSync(assetTemp, finalPath);
+    fs.renameSync(partPath, finalPath);
 
     updateState.downloaded = true;
     updateState.verified = true;
@@ -1461,16 +1703,24 @@ async function downloadUpdateWindowsInternal() {
     updateState.message = '安装包已就绪（校验通过）';
     log(`[update] 下载并校验完成 ${assetName} sha256=${expectedSha}`);
     updateDebug('download-verified', { assetName, size: stat.size, sha256: expectedSha });
+    // 把哈希一起缓存：下次 daemon 重启、或离线取不到 SHA256SUMS 时，
+    // 仍能校验已下载的包并直接安装，不用重下 40MB。
+    try { fs.writeFileSync(UPDATE_CHECK_CACHE, JSON.stringify(updateCachePayload())); } catch (_) {}
     return finalPath;
   } catch (error) {
     updateState.status = 'error';
     updateState.error = error && error.message ? error.message : String(error);
     updateState.message = '更新包下载或校验失败';
+    // 失败时不要假装「什么都没有」：把已保留的字节数报给面板，让用户知道可以续传。
+    const kept = partialBytes();
+    if (kept > 0) {
+      updateState.downloadedBytes = kept;
+      if (!updateState.totalBytes) updateState.totalBytes = expectedTotal || 0;
+      updateState.message = '下载中断：已保留 ' + formatMegabytes(kept) + '，点「重试」可从中断处续传';
+    }
     log(`[update] 下载失败 ${assetName}: ${updateState.error}`);
-    updateDebug('download-error', { assetName, error: updateState.error });
+    updateDebug('download-error', { assetName, error: updateState.error, keptBytes: kept });
     throw error;
-  } finally {
-    cleanup();
   }
 }
 
@@ -1521,7 +1771,45 @@ function watchApplyOutcome(attemptId, applyLogPath) {
   if (timer.unref) timer.unref();
 }
 
+// 安装阶段硬上限：apply-update.ps1 被杀软拦截或静默失败时不会有任何回执，
+// 状态必须能在 4 分钟内自己退回 error，否则更新面板会被永久焊死在「安装中…」，
+// 之后连「检查更新」都会被 installing 守卫拒掉。
+function armInstallingWatchdog(attemptId, timeoutMs) {
+  if (!attemptId) return;
+  const limit = Number(timeoutMs) || 240000;
+  const startedAt = Date.now();
+  const timer = setInterval(() => {
+    if (updateState.status !== 'installing' || updateState.attemptId !== attemptId) {
+      clearInterval(timer);
+      return;
+    }
+    if (Date.now() - startedAt < limit) return;
+    clearInterval(timer);
+    updateState.status = 'error';
+    updateState.message = '安装超时';
+    updateState.error = '安装脚本在 ' + Math.round(limit / 1000)
+      + ' 秒内没有任何回执（可能被安全软件拦截），请查看安装日志或手动运行安装包';
+    log('[update] 安装超时 attempt=' + attemptId);
+    updateDebug('apply-timeout', { attemptId, limitMs: limit });
+  }, 5000);
+  if (timer.unref) timer.unref();
+}
+
 async function applyUpdateWindowsInternal() {
+  // 安装任务的 API 层互斥：脚本已经启动后 updateApplyPromise 就 resolve 了，
+  // 连点两次会再 spawn 一个 apply-update.ps1，两个脚本同时移动同一个目录必然互毁。
+  if (updateState.status === 'installing' && updateState.attemptId) {
+    log('[update] 已有安装任务在执行 attempt=' + updateState.attemptId + '，忽略重复请求');
+    updateDebug('apply-duplicate-ignored', { attemptId: updateState.attemptId });
+    return {
+      ok: true,
+      started: false,
+      alreadyRunning: true,
+      status: 'installing',
+      attemptId: updateState.attemptId,
+      message: '安装已在进行中，无需重复点击',
+    };
+  }
   if (!updateState.downloaded || !updateState.verified || !updateState.packagePath) {
     updateState.status = 'error';
     updateState.error = '尚未下载并校验更新包，已停止安装';
@@ -1586,6 +1874,10 @@ async function applyUpdateWindowsInternal() {
   updateState.status = 'installing';
   updateState.message = '正在安装新版本…';
   updateState.error = null;
+  // 脚本被安全软件拦截、连 apply.log 都没写出来时，watchApplyOutcome 读不到任何
+  // 回执，状态会永久停在 installing；此后所有「检查更新/下载」都会被 installing
+  // 守卫静默拒绝，面板看起来像彻底失灵。这里给一个硬上限兜底。
+  armInstallingWatchdog(attempt.id);
   updateDebug('apply-start', {
     attemptId: attempt.id,
     fromVersion: DAEMON_VERSION,
@@ -1622,6 +1914,10 @@ async function applyUpdateWindowsInternal() {
     '-Port', String(ACTUAL_PORT),
     '-Profile', PROFILE.id,
     '-AttemptId', attempt.id,
+    // 必须显式传日志路径：脚本自己按 %APPDATA%\WorkDaddy 推算，一旦
+    // WBSWITCH_DATA_DIR 被定制（便携/多实例），两边路径就会分叉，
+    // watchApplyOutcome 永远读不到 FAILED 回执，面板只能等到超时。
+    '-LogPath', path.join(UPDATE_DIR, 'apply.log'),
   ];
   await new Promise((resolve, reject) => {
     let settled = false;
@@ -1771,7 +2067,7 @@ function checkUpdate(force) {
       updateState.status = 'idle';
       updateState.message = updateState.hasUpdate ? '发现新版本 v' + latestCandidate.latest : '已是最新版本';
       // 缓存发布信息（含成功的更新源），不缓存依赖当前运行版本的判断结果。
-      try { fs.writeFileSync(UPDATE_CHECK_CACHE, JSON.stringify({ latest: latestCandidate.latest, source: updateState.source, dmgUrl: updateState.dmgUrl, dmgSize: updateState.dmgSize, dmgSha256: updateState.dmgSha256, assetName: updateState.assetName, notes: updateState.notes, checkedAt: updateState.checkedAt })); } catch (_) {}
+      try { fs.writeFileSync(UPDATE_CHECK_CACHE, JSON.stringify(updateCachePayload())); } catch (_) {}
       log(`[update] 检查完成: source=${updateState.source} latest=${latestCandidate.latest} hasUpdate=${updateState.hasUpdate} (current=${DAEMON_VERSION})`);
       updateDebug('check-result', { source: updateState.source, current: DAEMON_VERSION, latest: latestCandidate.latest, hasUpdate: updateState.hasUpdate, assetName: updateState.assetName, assetSize: updateState.dmgSize, assetSha256: updateState.dmgSha256 });
       return updateState;
@@ -1791,7 +2087,7 @@ function checkUpdate(force) {
         updateState.dmgUrl = c.dmgUrl;
         updateState.dmgSize = Number(c.dmgSize) || 0;
         updateState.assetName = c.assetName || null;
-        updateState.dmgSha256 = normalizeAssetSha256(c.dmgSha256) || parseSha256Map(c.notes)[c.assetName] || parseSha256(c.notes);
+        updateState.dmgSha256 = normalizeAssetSha256(c.dmgSha256) || normalizeAssetSha256(c.assetSha256) || parseSha256Map(c.notes)[c.assetName] || parseSha256(c.notes);
         updateState.notes = c.notes;
         updateState.checkedAt = c.checkedAt || Date.now();
         if (UPDATE_SOURCES.some((s) => s.id === c.source)) updateState.source = c.source;
@@ -1838,19 +2134,15 @@ function downloadUpdateInternal() {
     expectedSha256: expectSha,
     expectedSize: updateState.dmgSize,
   });
-  if (!expectSha && updateState.source !== 'gitee') {
+  if (!expectSha) {
+    // GitHub 与 Gitee 镜像都必须提供可信摘要；白名单只能证明来源，不能证明
+    // 发布资产未被截断、污染或错误关联版本。
     const error = new Error('发布未提供可信的 SHA-256，已停止更新');
     updateState.status = 'error';
     updateState.error = error.message;
     updateState.message = '安装包缺少完整性校验，已停止更新';
     updateDebug('download-error', { stage: 'preflight', error: error.message, target: path.basename(target) });
     return Promise.reject(error);
-  }
-  if (!expectSha) {
-    // Gitee 镜像无 digest、notes 也不强制维护哈希：来源已被白名单限定为
-    // gitee.com/M87shaonv/workdaddy-M87，跳过完整性校验（notes 里有哈希时仍会校验）。
-    log('[update] Gitee 镜像未提供 SHA-256，跳过完整性校验（下载源已限定白名单）');
-    updateDebug('download-skip-sha256', { source: updateState.source, latest: updateState.latest, target: path.basename(target) });
   }
   if (fs.existsSync(target)) {
     const checked = validateUpdateArtifact(target, expectSha);
@@ -1872,92 +2164,53 @@ function downloadUpdateInternal() {
   updateState.status = 'downloading';
   updateState.progress = 0;
   updateState.message = '正在下载安装包…';
-  return new Promise((resolve, reject) => {
-    const mod = require('https');
-    const cleanupTemp = () => { try { fs.unlinkSync(tempTarget); } catch (_) {} };
-    let settled = false;
-    const failDownload = (error) => {
-      if (settled) return;
-      settled = true;
-      cleanupTemp();
+  // 所有平台共用同一个下载器：逐跳白名单、最多 5 次重定向、Range 续传、
+  // 无数据停滞超时、响应头与流式写入双重 500MB 上限都在这里统一执行。
+  return downloadUrlToFile(updateState.dmgUrl, tempTarget, {
+    maxBytes: UPDATE_MAX_DOWNLOAD_BYTES,
+    resume: true,
+    onProgress: (received, total) => {
+      updateState.downloadedBytes = received;
+      updateState.totalBytes = total || updateState.dmgSize || 0;
+      updateState.progress = total ? Math.min(99, Math.round((received / total) * 100)) : updateState.progress;
+      updateDebug('download-progress', { progress: updateState.progress, downloadedBytes: received, totalBytes: total, target: path.basename(target) });
+    },
+  }).then(({ size }) => {
+    updateState.progress = 100;
+    updateState.status = 'verifying';
+    updateState.message = '校验安装包…';
+    const checked = validateUpdateArtifact(tempTarget, expectSha);
+    if (!checked.ok) {
+      try { fs.unlinkSync(tempTarget); } catch (_) {}
       updateState.status = 'error';
-      updateState.error = error && error.message ? error.message : String(error);
-      updateState.message = '下载安装包失败';
-      const failure = error instanceof Error ? error : new Error(String(error));
-      log(`[update] 下载失败 stage=stream target=${path.basename(target)} temp=${path.basename(tempTarget)}: ${failure.message}`);
-      updateDebug('download-error', { stage: 'stream', error: failure.message, target: path.basename(target), tempTarget: path.basename(tempTarget) });
-      reject(failure);
-    };
-    mod.get(updateState.dmgUrl, { headers: { 'User-Agent': 'WorkDaddy/' + DAEMON_VERSION } }, (res) => {
-      updateDebug('download-response', { statusCode: res.statusCode, contentType: res.headers['content-type'] || null, contentLength: res.headers['content-length'] || null, target: path.basename(target) });
-      if (res.statusCode >= 400) return failDownload(new Error('下载失败 HTTP ' + res.statusCode));
-      if ((res.statusCode >= 300) && res.headers.location) {
-        // 跟随重定向（GitHub 资产会 302 到 objects.githubusercontent.com）
-        updateState.dmgUrl = res.headers.location;
-        resolve(downloadUpdateInternal());
-        res.resume();
-        return;
-      }
-      const contentType = String(res.headers['content-type'] || '').toLowerCase();
-      if (IS_MAC && /text\/html|application\/json/.test(contentType)) {
-        res.resume();
-        return failDownload(new Error(`下载响应不是 DMG (content-type=${contentType})`));
-      }
-      const total = parseInt(res.headers['content-length'] || '0', 10) || updateState.dmgSize;
-      let received = 0;
-      let lastDebugProgress = -1;
-      const startedAt = Date.now();
-      updateState.totalBytes = total || 0;
-      const out = fs.createWriteStream(tempTarget, { flags: 'wx' });
-      res.on('data', (c) => {
-        received += c.length;
-        updateState.downloadedBytes = received;
-        const elapsed = Math.max(0.001, (Date.now() - startedAt) / 1000);
-        updateState.downloadRate = Math.round(received / elapsed);
-        if (total) {
-          updateState.progress = Math.min(99, Math.round((received / total) * 100));
-          updateState.etaSeconds = updateState.downloadRate > 0 ? Math.max(0, Math.ceil((total - received) / updateState.downloadRate)) : null;
-          if (updateState.progress >= lastDebugProgress + 10) {
-            lastDebugProgress = updateState.progress;
-            updateDebug('download-progress', { progress: updateState.progress, downloadedBytes: received, totalBytes: total, downloadRate: updateState.downloadRate, etaSeconds: updateState.etaSeconds });
-          }
-        }
-      });
-      res.pipe(out);
-      out.on('finish', () => {
-        updateState.progress = 100;
-        updateState.status = 'verifying';
-        updateState.message = '校验安装包…';
-        const checked = validateUpdateArtifact(tempTarget, expectSha);
-        if (!checked.ok) {
-          settled = true;
-          cleanupTemp();
-          updateState.status = 'error';
-          updateState.error = checked.reason;
-          updateState.message = '安装包校验失败，已删除损坏包';
-          log(`[update] 下载失败 stage=verify target=${path.basename(target)} temp=${path.basename(tempTarget)}: ${checked.reason}`);
-          return reject(new Error(checked.reason));
-        }
-        try {
-          fs.renameSync(tempTarget, target);
-        } catch (error) {
-          return failDownload(new Error('安装包落盘失败: ' + error.message));
-        }
-        settled = true;
-        updateState.downloaded = true;
-        updateState.status = 'idle';
-        updateState.downloadedBytes = checked.size || received;
-        updateState.totalBytes = updateState.downloadedBytes;
-        updateState.downloadRate = 0;
-        updateState.etaSeconds = 0;
-        updateState.message = '安装包已就绪（校验通过）';
-        log(`[update] 下载完成 ${target} sha256=${checked.digest}`);
-        updateDebug('download-verified', { target: path.basename(target), size: received, sha256: checked.digest });
-        resolve(target);
-      });
-      out.on('error', failDownload);
-      res.on('error', failDownload);
-    }).on('error', failDownload);
+      updateState.error = checked.reason;
+      updateState.message = '安装包校验失败，已删除损坏包';
+      log(`[update] 下载失败 stage=verify target=${path.basename(target)}: ${checked.reason}`);
+      throw new Error(checked.reason);
+    }
+    try {
+      fs.renameSync(tempTarget, target);
+    } catch (error) {
+      throw new Error('安装包落盘失败: ' + error.message);
+    }
+    updateState.downloaded = true;
+    updateState.status = 'idle';
+    updateState.downloadedBytes = checked.size || size;
+    updateState.totalBytes = updateState.downloadedBytes;
+    updateState.downloadRate = 0;
+    updateState.etaSeconds = 0;
+    updateState.message = '安装包已就绪（校验通过）';
+    log(`[update] 下载完成 ${target} sha256=${checked.digest}`);
+    updateDebug('download-verified', { target: path.basename(target), size, sha256: checked.digest });
+    return target;
+  }).catch((error) => {
+    try { fs.unlinkSync(tempTarget); } catch (_) {}
+    updateState.status = 'error';
+    updateState.error = error && error.message ? error.message : String(error);
+    updateState.message = '下载安装包失败';
+    log(`[update] 下载失败 stage=stream target=${path.basename(target)}: ${updateState.error}`);
+    updateDebug('download-error', { stage: 'stream', error: updateState.error, target: path.basename(target), tempTarget: path.basename(tempTarget) });
+    throw error;
   });
 }
 
@@ -3149,6 +3402,11 @@ async function connectCdp() {
       cdp.targetUrl = target.url || '';
       cdp.targetTitle = target.title || '';
       cdp.targetDescription = target.description || '';
+      cdp.mainFrameId = '';
+      cdpSend('Page.getFrameTree').then((tree) => {
+        const id = tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id;
+        if (cdp.connected && id) cdp.mainFrameId = id;
+      }).catch(() => {});
       // Target ids survive a transient WebSocket reconnect but change with a
       // restarted renderer, unlike the navigation serial missed while offline.
       cdpPageSessionId = String(target.id || target.webSocketDebuggerUrl || 'unknown');
@@ -3253,6 +3511,109 @@ function dispatchAutomationEvent(type, detail = {}) {
   });
 }
 
+// __wbsInjectionTargetBlockStart
+// Injection identity is deliberately URL-only: titles can belong to the old
+// document while a cross-origin navigation is already committed.
+function injectionInstallationRoot(profile) {
+  const binary = String(profile && profile.appPath || '');
+  if (!binary) return '';
+  const app = /^(.+?\.app)[\\/]Contents[\\/]/i.exec(binary);
+  if (app) return app[1];
+  return path.dirname(binary);
+}
+
+function parseInjectionUrl(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  try {
+    const url = new URL(value);
+    if (!['http:', 'https:', 'file:', 'vscode-file:'].includes(url.protocol)) return null;
+    if (url.username || url.password) return null;
+    return url;
+  } catch (_) {
+    return null;
+  }
+}
+
+function isTrustedInjectionUrl(value, profile) {
+  const url = parseInjectionUrl(value);
+  if (!url || !profile) return false;
+  const domains = {
+    'workbuddy-cn': ['workbuddy.cn'],
+    'workbuddy-ai': ['workbuddy.ai'],
+    'codebuddy-cn': ['codebuddy.cn'],
+    'codebuddy-intl': ['codebuddy.ai'],
+  };
+  if (url.protocol === 'http:' || url.protocol === 'https:') {
+    if (profile.customTarget) {
+      try {
+        const api = new URL(profile.apiHost);
+        return (api.protocol === 'https:' || api.protocol === 'http:') && api.origin === url.origin;
+      } catch (_) { return false; }
+    }
+    // 只接受明确列出的 origin；任意子域、非标准端口和 HTTP 都不是注入身份。
+    return injectionTargetConfig(profile).allowedOrigins.includes(url.origin);
+  }
+  let pathname;
+  try { pathname = decodeURIComponent(url.pathname).replace(/\\/g, '/'); } catch (_) { return false; }
+  if (url.protocol === 'vscode-file:') {
+    // VS Code's file scheme uses a virtual vscode-app host, not the on-disk
+    // installation path. The profile-bound CDP session plus these renderer
+    // entrypoints are the identity; arbitrary vscode-file documents stay out.
+    return profile.kind === 'codebuddy' && url.hostname.toLowerCase() === 'vscode-app' && /\/(?:agentManager|workbench)\.html$/i.test(pathname);
+  }
+  if (url.hostname && url.hostname !== 'localhost') return false;
+  const root = injectionInstallationRoot(profile).replace(/\\/g, '/').replace(/\/$/, '');
+  if (!root) return false;
+  const windows = /^[A-Za-z]:\//.test(root);
+  const normalizedPath = windows ? '/' + pathname.replace(/^\//, '') : pathname;
+  const normalizedRoot = windows ? '/' + root : root;
+  const comparePath = windows ? normalizedPath.toLowerCase() : normalizedPath;
+  const compareRoot = windows ? normalizedRoot.toLowerCase() : normalizedRoot;
+  return comparePath === compareRoot || comparePath.startsWith(compareRoot + '/');
+}
+
+function injectionTargetConfig(profile) {
+  const domains = {
+    'workbuddy-cn': ['workbuddy.cn'],
+    'workbuddy-ai': ['workbuddy.ai'],
+    'codebuddy-cn': ['codebuddy.cn'],
+    'codebuddy-intl': ['codebuddy.ai'],
+  };
+  const allowedOrigins = profile.customTarget ? [profile.apiHost] : (domains[profile.id] || []).flatMap((domain) =>
+    ['https://' + domain, 'https://www.' + domain, 'https://accounts.' + domain]);
+  const validOrigins = allowedOrigins.filter((value) => {
+    try { const url = new URL(value); return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password; } catch (_) { return false; }
+  }).map((value) => new URL(value).origin);
+  return {
+    profileId: profile.id, profileKind: profile.kind,
+    installRoot: injectionInstallationRoot(profile),
+    trustedDomains: profile.customTarget ? [] : (domains[profile.id] || []),
+    allowedOrigins: validOrigins,
+  };
+}
+
+// Main-frame events own the target cache; child-frame navigations must never
+// relabel the top-level identity. Even an empty/invalid main URL replaces the
+// old cache so a later load event cannot authorize the previous document.
+function applyCdpFrameNavigation(state, frame) {
+  const next = { targetUrl: state && state.targetUrl || '', mainFrameId: state && state.mainFrameId || '' };
+  if (!frame || typeof frame !== 'object') return { ...next, role: 'unknown', changed: false };
+  if (frame.parentId) return { ...next, role: 'subframe', changed: false };
+  if (!frame.id) return { ...next, role: 'unknown', changed: false };
+  const targetUrl = typeof frame.url === 'string' ? frame.url : '';
+  const changed = targetUrl !== next.targetUrl || frame.id !== next.mainFrameId;
+  return { targetUrl, mainFrameId: frame.id, role: 'mainframe', changed };
+}
+function applyCdpSameDocumentNavigation(state, frameId, url) {
+  const next = { targetUrl: state && state.targetUrl || '', mainFrameId: state && state.mainFrameId || '' };
+  if (frameId && next.mainFrameId && frameId !== next.mainFrameId) {
+    return { ...next, role: 'subframe', changed: false };
+  }
+  const targetUrl = typeof url === 'string' ? url : '';
+  return { targetUrl, role: 'mainframe', changed: targetUrl !== next.targetUrl };
+}
+// __wbsInjectionTargetBlockEnd
+
 function onCdpEvent(method, params) {
   switch (method) {
     case 'Runtime.bindingCalled': {
@@ -3325,8 +3686,12 @@ function onCdpEvent(method, params) {
     }
     case 'Page.frameNavigated': {
       const frame = params.frame || {};
+      const navigation = applyCdpFrameNavigation(cdp, frame);
+      cdp.targetUrl = navigation.targetUrl;
+      cdp.mainFrameId = navigation.mainFrameId;
       // 跨账号刷新会换掉主 frame id；必须在默认 execution context 创建前跟随新 id。
-      if (!frame.parentId && frame.id) {
+      // 子框架导航只更新它自己的文档，不得改写主 target 身份。
+      if (navigation.role === 'mainframe') {
         mainFrameNavigationSerial++;
         if (pendingReloadInjection) {
           pendingReloadInjection.frameId = frame.id;
@@ -3334,6 +3699,13 @@ function onCdpEvent(method, params) {
         }
       }
       scheduleBackup('cdp-navigate');
+      break;
+    }
+    case 'Page.navigatedWithinDocument': {
+      // 同文档重定向没有 frameNavigated，也必须立即作废旧 URL。
+      const navigation = applyCdpSameDocumentNavigation(cdp, params.frameId, params.url);
+      cdp.targetUrl = navigation.targetUrl;
+      if (navigation.role === 'mainframe') mainFrameNavigationSerial++;
       break;
     }
     default:
@@ -3378,6 +3750,18 @@ function ideInjectPage(entry, reason) {
   entry.attempts++;
   entry.injecting = (async () => {
     try {
+      if (entry.closed || entry.ws.readyState !== 1) return;
+      const current = await ideSend(entry, 'Runtime.evaluate', {
+        expression: '(function(){try{return {url:location.href,isTop:window.top===window};}catch(e){return {error:String(e)};}})()',
+        returnByValue: true,
+      });
+      if (entry.closed || entry.navigation !== navigation) return;
+      const target = current && current.result && current.result.value;
+      if (!target || target.error || target.isTop !== true || typeof target.url !== 'string') {
+        throw new Error('无法读取 IDE 主框架 URL');
+      }
+      entry.url = target.url;
+      if (!isTrustedInjectionUrl(target.url, PROFILE)) throw new Error('IDE 当前页面不是可信注入目标');
       const script = buildInjectScript();
       // 与主连接注入管线一致：先注册 binding（rendererBridgeSource 的 __wbsApiFetch 依赖它）
       await ideSend(entry, 'Runtime.addBinding', { name: BINDING });
@@ -3448,6 +3832,24 @@ function ideConnectPage(target) {
     if (msg.method === 'Runtime.bindingCalled') {
       entry.bridge(msg.params || {}).catch(() => {});
       return;
+    }
+    if (msg.method === 'Page.frameNavigated') {
+      const frame = msg.params && msg.params.frame || {};
+      const navigation = applyCdpFrameNavigation(entry, frame);
+      if (navigation.role === 'mainframe' && navigation.changed) {
+        entry.url = navigation.targetUrl;
+        entry.mainFrameId = navigation.mainFrameId;
+        entry.navigation++;
+        entry.mounted = false;
+      }
+    }
+    if (msg.method === 'Page.navigatedWithinDocument') {
+      const navigation = applyCdpSameDocumentNavigation(entry, msg.params && msg.params.frameId, msg.params && msg.params.url);
+      if (navigation.role === 'mainframe') {
+        entry.url = navigation.targetUrl;
+        entry.navigation++;
+        entry.mounted = false;
+      }
     }
     // workbench 刷新会重建 DOM，加载完成后补一次注入（脚本幂等）
     if (msg.method === 'Page.loadEventFired') {
@@ -5550,6 +5952,33 @@ async function performAccountCheckin(uid) {
   return { uid, ...(refreshError ? { refreshError } : {}), ...rec };
 }
 
+async function readCurrentInjectionTarget(executionContextId) {
+  if (!cdp.connected || !cdp.ws || cdp.ws.readyState !== 1) {
+    throw new Error('CDP 未连接，无法校验注入目标');
+  }
+  const context = executionContextId == null ? {} : { contextId: executionContextId };
+  let response;
+  try {
+    response = await cdpSend('Runtime.evaluate', {
+      expression: '(function(){try{return {url:location.href,isTop:window.top===window};}catch(e){return {error:String(e)};}})()',
+      returnByValue: true,
+      ...context,
+    });
+  } catch (e) {
+    throw new Error('无法读取当前 frame URL，拒绝注入: ' + e.message);
+  }
+  const current = response && response.result && response.result.value;
+  if (!current || current.error || typeof current.url !== 'string' || current.isTop !== true) {
+    throw new Error('当前 frame 不是可信主框架或 URL 不可读，拒绝注入');
+  }
+  // Never authorize from cdp.targetUrl: this read is the injection boundary.
+  cdp.targetUrl = current.url;
+  if (!isTrustedInjectionUrl(current.url, PROFILE)) {
+    throw new Error('当前页面不属于可信 WorkBuddy 注入目标，拒绝注入');
+  }
+  return current;
+}
+
 /** 通过 CDP 把右下角组件注入到 WorkBuddy 渲染进程（幂等，可反复调用） */
 async function injectWidget(reason, executionContextId) {
   // CodeBuddy replaces its bootstrap body while loading agentManager. Mounting
@@ -5559,14 +5988,12 @@ async function injectWidget(reason, executionContextId) {
   if (!cdp.connected) {
     return Promise.reject(new Error('CDP 未连接，无法注入组件'));
   }
-  // 防御闸与发现/选页共用归属规则，既隔离兄弟客户端，也尊重自定义安装目录绑定。
-  if (cdp.targetUrl) {
-    const target = { type: 'page', url: cdp.targetUrl, title: cdp.targetTitle || '', description: cdp.targetDescription || '' };
-    if (!isTargetForProfile(target, PROFILE)) {
-      const cls = classifyTarget(target.url, target.title, target.description) || 'unknown';
-      log(`[cdp] 目标页面属于 ${cls}（当前 profile=${PROFILE.id}），拒绝注入`);
-      return Promise.reject(new Error(`目标页面 ${cls} 不属于当前 profile ${PROFILE.id}`));
-    }
+  // 每次注入都读取实际主 frame/location.href；缓存仅用于诊断，不能作为授权依据。
+  try {
+    await readCurrentInjectionTarget(executionContextId);
+  } catch (e) {
+    log(`[cdp] 注入目标校验失败(${reason}): ${e.message}`);
+    return Promise.reject(e);
   }
   // 节流：仅抑制 connect 与 page-load 在 <1s 内连发的重复注入（避免闪烁）。
   // 关键：manual（launcher/用户显式 /api/inject）恒不等候、必须无条件注入——
@@ -5753,6 +6180,7 @@ function buildInjectScript() {
     .replace(/__WBS_VERSION__/g, DAEMON_VERSION)
     // 注入本地 API 能力凭证；旧版面板不会携带该 header，但新版 daemon 会在启动时重新注入新版面板。
     .replace(/__WBS_API_TOKEN__/g, API_TOKEN)
+    .replace(/__WBS_INJECTION_TARGET__/g, () => JSON.stringify(injectionTargetConfig(PROFILE)).replace(/</g, '\\u003c'))
     .replace(/__WBS_DIAGNOSTICS_ENABLED__/g, diagnosticsEnabled() ? 'true' : 'false')
     .replace(/__WBS_PROFILE__/g, PROFILE.id)
     .replace(/__WBS_CAPS__/g, () => JSON.stringify({...PROFILE.capabilities, appName: PROFILE.appName}))
@@ -8366,14 +8794,30 @@ async function enableSharedSessionPool(options = {}) {
       const config = readAutoCopyConfig(DATA_DIR);
       const sizeById = await readSessionSizesCached(ids);
       const messageIds = collectSessionMessageIds(PROFILE.dataRoot, ids);
+      // 去重前比较完整会话快照的语义指纹。无法读取或快照不完整的副本不参与
+      // 删除；内容一致才允许淘汰，避免把独立续写的分叉会话当成冗余副本。
+      const messageFingerprintById = new Map();
+      for (const id of ids) {
+        try {
+          const snapshot = await sessionSync.readSnapshotAsync(PROFILE.dataRoot, id, ids);
+          const fingerprint = sessionSnapshotFingerprint(snapshot);
+          if (fingerprint) messageFingerprintById.set(id, fingerprint);
+        } catch (error) {
+          log('[shared-pool] 会话指纹读取失败，保留副本 ' + id + ': ' + error.message);
+        }
+      }
       const plan = planSharedPoolDedupe({
         config,
         rows,
         sizeById,
         messageIds,
+        messageFingerprintById,
         currentUid: uid,
         keepSessionId,
       });
+      if (plan.conflicts && plan.conflicts.length) {
+        log('[shared-pool] 检测到 ' + plan.conflicts.length + ' 个内容不一致或无法验证的会话组，已保留全部分叉副本');
+      }
       const removeIds = Array.from(new Set(plan.remove.map((item) => item.id)));
       let quarantineDir = '';
       if (removeIds.length) {
@@ -16485,12 +16929,13 @@ function wakeAutomationScheduler() {
 }
 runAutomationSchedules();
 scanAutomationAgentInbox();
-// 自动更新：启动时检查一次（延迟 8s 等网络就绪），之后每 6 小时一次
-if (!IS_PORTABLE_WIN) {
-  setTimeout(() => { checkUpdate(true).catch(() => {}); }, 8000);
-  updateTimer = setInterval(() => { checkUpdate(false).catch(() => {}); }, UPDATE_CHECK_INTERVAL);
-  updateTimer.unref && updateTimer.unref();
-}
+// 自动更新：启动时检查一次（延迟 8s 等网络就绪），之后每 6 小时一次。
+// 便携版同样要检查：旧逻辑用 !IS_PORTABLE_WIN 关掉了整个定时器，便携用户永远
+// 看不到红点，只能靠自己想起来点「检查更新」。安装形态只影响选包（Setup/Portable）。
+try { removeStaleUpdatePartials(UPDATE_DIR); } catch (_) {}
+setTimeout(() => { checkUpdate(true).catch(() => {}); }, 8000);
+updateTimer = setInterval(() => { checkUpdate(false).catch(() => {}); }, UPDATE_CHECK_INTERVAL);
+updateTimer.unref && updateTimer.unref();
 
 process.on('SIGTERM', () => {
   try { SESSION_SEARCH.close(); } catch (_) {}

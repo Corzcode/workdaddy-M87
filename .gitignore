@@ -22,8 +22,13 @@ accounts/
 telemetry/
 update/
 .*
-# 测试文件只保留在本地，不纳入版本控制
-scripts/test/
+# 单元测试纳入版本控制，发布流水线必须运行
+
+# 便携包产物（由 build-win-zip.sh 生成，仓库内用 scripts/ 下的同名入口）
+/Start-WorkDaddy.cmd
+/Stop-WorkDaddy.cmd
+WorkDaddy.portable
+scripts/WorkDaddy.ico
 
 # GitHub Actions 工作流需要纳入版本控制
 !.github/

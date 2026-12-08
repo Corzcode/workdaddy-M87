@@ -100,15 +100,42 @@ function safeId(value) {
   return /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(id) ? id : '';
 }
 
+function automationIntegrityError(file, error, detail) {
+  const wrapped = new Error(
+    detail + '：' + file + '。请先备份并修复或恢复该文件；WorkDaddy 已停止本次操作，未覆盖原文件。'
+  );
+  wrapped.code = error && error.code ? error.code : 'EAUTOMATIONINVALID';
+  wrapped.path = file;
+  wrapped.storePath = file;
+  wrapped.cause = error;
+  return wrapped;
+}
+
 function readAutomations(dataDir) {
+  const file = storePath(dataDir);
+  let source;
   try {
-    const raw = JSON.parse(fs.readFileSync(storePath(dataDir), 'utf8'));
-    const list = Array.isArray(raw) ? raw : raw && Array.isArray(raw.items) ? raw.items : [];
-    return list.filter(Boolean).map((item) => isSupportedTaskSchema(item) ? normalizeTask(item) : clone(item));
-  } catch (_) { return []; }
+    source = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return [];
+    throw automationIntegrityError(file, error, '无法读取自动化任务');
+  }
+  let raw;
+  try {
+    raw = JSON.parse(source);
+  } catch (error) {
+    throw automationIntegrityError(file, error, '自动化任务 JSON 损坏');
+  }
+  if (!Array.isArray(raw) && !(raw && typeof raw === 'object' && Array.isArray(raw.items))) {
+    throw automationIntegrityError(file, null, '自动化任务 JSON 顶层必须是数组或包含 items 数组的对象');
+  }
+  const list = Array.isArray(raw) ? raw : raw.items;
+  return list.filter(Boolean).map((item) => isSupportedTaskSchema(item) ? normalizeTask(item) : clone(item));
 }
 
 function writeAutomations(dataDir, items) {
+  // 所有写入路径共享这一防线，避免损坏存储被后续保存、安装或导入静默重置。
+  readAutomations(dataDir);
   fs.mkdirSync(dataDir, { recursive: true });
   const file = storePath(dataDir);
   const tmp = file + '.tmp-' + process.pid;

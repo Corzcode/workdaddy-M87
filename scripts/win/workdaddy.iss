@@ -88,6 +88,9 @@ Type: filesandordirs; Name: "{app}"
 [Code]
 var
   PreserveExistingLifecycle: Boolean;
+  SetupBackupDir: String;
+  SetupBackupMade: Boolean;
+  SetupInstallSucceeded: Boolean;
   ElevatedInstallConfirmed: Boolean;
   ElevatedSessionConfirmed: Boolean;
   ClientPage: TInputFileWizardPage;
@@ -684,6 +687,32 @@ begin
   end;
 end;
 
+procedure PruneSetupBackups();
+var
+  FindRec: TFindRec;
+  ParentDir: String;
+  Prefix: String;
+  CurrentName: String;
+begin
+  // 仅在安装成功后清理更早的自动备份；当前备份仍是可手工回退的恢复点。
+  if SetupBackupDir = '' then
+    exit;
+  ParentDir := ExtractFileDir(SetupBackupDir);
+  Prefix := ExtractFileName(ExpandConstant('{app}')) + '.setup-backup-*';
+  CurrentName := ExtractFileName(SetupBackupDir);
+  if FindFirst(ParentDir + '\' + Prefix, faDirectory, FindRec) then
+  begin
+    try
+      repeat
+        if (FindRec.Name <> CurrentName) and ((FindRec.Attributes and faDirectory) <> 0) then
+          DelTree(ParentDir + '\' + FindRec.Name, True, True, True);
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
@@ -691,6 +720,8 @@ begin
     if not SaveSelectedClient() then
       RaiseException('无法保存 ' + ExpectedClientDisplayName() + ' 客户端选择，安装已停止。');
     RenameUninstallerAndFixEntries();
+    SetupInstallSucceeded := True;
+    PruneSetupBackups();
   end;
 end;
 
@@ -951,11 +982,24 @@ begin
     ElevatedInstallConfirmed := True;
 end;
 
+function RobocopySetupTree(SourceDir, DestDir: String; var ResultCode: Integer): Boolean;
+begin
+  // Setup 直接运行时没有 apply-update.ps1 的外层备份。复制失败、安装中断或
+  // 文件锁都会留下混合版本，因此先把完整安装目录放到同级备份目录。
+  Result := Exec(
+    ExpandConstant('{sys}\robocopy.exe'),
+    '"' + SourceDir + '" "' + DestDir + '" /E /COPY:DAT /DCOPY:DAT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode
+  );
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
   ClientName: String;
   ProductName: String;
+  AppDir: String;
+  BackupStamp: String;
 begin
   Result := '';
   ClientName := ExpectedClientDisplayName();
@@ -976,6 +1020,23 @@ begin
   begin
     Result := '无法确认 ' + ClientName + ' 已退出。可能原因是客户端仍有后台进程、进程权限高于当前用户、系统正在退出客户端，或安全软件阻止了进程检测。请手动结束当前客户端后重新运行安装程序。';
     exit;
+  end;
+
+  AppDir := ExpandConstant('{app}');
+  if DirExists(AppDir) then
+  begin
+    BackupStamp := GetDateTimeString('yyyymmddhhnnss', '', '');
+    SetupBackupDir := AppDir + '.setup-backup-' + BackupStamp;
+    while DirExists(SetupBackupDir) do
+      SetupBackupDir := SetupBackupDir + '-new';
+    if not RobocopySetupTree(AppDir, SetupBackupDir, ResultCode) or (ResultCode >= 8) then
+    begin
+      SetupBackupDir := '';
+      Result := '无法备份当前安装目录，安装已停止且原文件未被改写。请检查磁盘空间、目录权限和安全软件后重试。';
+      exit;
+    end;
+    SetupBackupMade := True;
+    Log('Setup 安装前备份: ' + SetupBackupDir);
   end;
 
   if not RunNativeHelper(
@@ -1000,4 +1061,44 @@ begin
     Result := '安装无法继续：旧版 ' + ProductName + ' 的状态文件与实际程序不一致，或发现多个同名进程（错误码 12）。为避免误关其他程序，安装器没有强行处理。请重启 Windows，确认 ' + ClientName + ' 已完全退出，并直接双击安装包重试；不要手动删除 ' + ProductName + ' 数据目录。'
   else if ResultCode <> 0 then
     Result := '安装无法完成 ' + ProductName + ' 后台清理（错误码 ' + IntToStr(ResultCode) + '）。系统没有返回可靠的进程信息，可能是安全软件拦截或文件仍被占用。请重启 Windows，确认 ' + ClientName + ' 和 ' + ProductName + ' 都已退出后，直接双击安装包重试。';
+end;
+
+procedure DeinitializeSetup();
+var
+  ResultCode: Integer;
+  AppDir: String;
+  FailedDir: String;
+  BackupStamp: String;
+begin
+  // Inno 在文件复制/安装器中断时不一定自动回滚。先把未完成的安装目录隔离，
+  // 再从备份恢复到空目录，避免 /E 留下新版文件形成混合安装；失败目录也保留。
+  if SetupBackupMade and not SetupInstallSucceeded then
+  begin
+    Log('Setup 安装未完成，开始从备份恢复: ' + SetupBackupDir);
+    RunNativeHelper('--stop-lifecycle --app-dir "' + ExpandConstant('{app}') + '"', ResultCode);
+    AppDir := ExpandConstant('{app}');
+    if DirExists(AppDir) then
+    begin
+      BackupStamp := GetDateTimeString('yyyymmddhhnnss', '', '');
+      FailedDir := AppDir + '.setup-failed-' + BackupStamp;
+      while DirExists(FailedDir) do
+        FailedDir := FailedDir + '-new';
+      if not RenameFile(AppDir, FailedDir) then
+      begin
+        Log('Setup 无法隔离未完成安装目录，备份保留在: ' + SetupBackupDir + '；请手动恢复');
+        if not WizardSilent then
+          MsgBox('安装失败且无法隔离未完成目录。原版本备份位于：' + #13#10 + SetupBackupDir + #13#10 + '请不要删除该目录。', mbError, MB_OK);
+        exit;
+      end;
+      Log('未完成安装目录已隔离到: ' + FailedDir);
+    end;
+    if RobocopySetupTree(SetupBackupDir, AppDir, ResultCode) and (ResultCode < 8) then
+      Log('Setup 回滚完成，备份保留在: ' + SetupBackupDir)
+    else
+    begin
+      Log('Setup 回滚失败，备份保留在: ' + SetupBackupDir + '；请手动恢复');
+      if not WizardSilent then
+        MsgBox('安装失败且自动回滚未完成。原版本备份位于：' + #13#10 + SetupBackupDir + #13#10 + '请不要删除该目录。', mbError, MB_OK);
+    end;
+  end;
 end;

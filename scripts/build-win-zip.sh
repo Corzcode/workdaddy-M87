@@ -41,6 +41,15 @@ if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
   echo "错误：发布版本必须是 x.y.z 或 x.y.z.w，实际为 ${VERSION}" >&2
   exit 2
 fi
+if ! command -v node >/dev/null 2>&1; then
+  echo "错误：缺少 Node.js，无法执行发布版本一致性检查" >&2
+  exit 2
+fi
+VERSION_CHECK_ARGS=(--version "$VERSION")
+if [ -n "${WORKDADDY_RELEASE_TAG:-}" ]; then
+  VERSION_CHECK_ARGS+=(--tag "$WORKDADDY_RELEASE_TAG")
+fi
+node "$DIR/scripts/check-release-config.js" "${VERSION_CHECK_ARGS[@]}"
 PROFILE="${WORKDADDY_BUILD_PROFILE:-}"
 if [ -z "$PROFILE" ]; then
   for profile in workbuddy-cn workbuddy-ai codebuddy-cn codebuddy-intl; do
@@ -61,12 +70,26 @@ echo "==> 版本: ${VERSION}"
 echo "==> 产物: ${OUT}"
 
 # 发行包必须自带固定 Node 运行时；不能把 WorkBuddy 的私有运行时目录当成用户环境依赖。
-# 版本、下载地址和校验值与 Dream Skin 的 Windows 打包策略一致，允许通过
-# WORKDADDY_NODE_ARCHIVE 指向预下载压缩包以支持离线/受限网络构建。
+# 版本、URL 和 SHA-256 必须来自同一个映射项，禁止独立覆盖其中任何一项造成错配。
+# WORKDADDY_NODE_ARCHIVE 仅用于指定预下载压缩包，仍须通过同一 SHA-256 校验。
+resolve_node_runtime() {
+  case "$1" in
+    22.23.1)
+      printf '%s\n' 'https://npmmirror.com/mirrors/node/v22.23.1/node-v22.23.1-win-x64.zip'
+      printf '%s\n' '7df0bc9375723f4a86b3aa1b7cc73342423d9677a8df4538aca31a049e309c29'
+      ;;
+    *) echo "错误：未配置 Node.js $1 的 URL/SHA-256 映射，拒绝构建" >&2; return 2 ;;
+  esac
+}
 NODE_VERSION="${WORKDADDY_NODE_VERSION:-22.23.1}"
+if ! [[ "$NODE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "错误：Node.js 版本格式无效: ${NODE_VERSION}" >&2
+  exit 2
+fi
+NODE_RUNTIME="$(resolve_node_runtime "$NODE_VERSION")"
+NODE_URL="${NODE_RUNTIME%%$'\n'*}"
+NODE_SHA256="${NODE_RUNTIME#*$'\n'}"
 NODE_ARCHIVE="node-v${NODE_VERSION}-win-x64.zip"
-NODE_URL="${WORKDADDY_NODE_URL:-https://npmmirror.com/mirrors/node/v${NODE_VERSION}/${NODE_ARCHIVE}}"
-NODE_SHA256="7df0bc9375723f4a86b3aa1b7cc73342423d9677a8df4538aca31a049e309c29"
 NODE_CACHE="${WORKDADDY_NODE_CACHE:-$DIR/release/.cache}"
 mkdir -p "$NODE_CACHE"
 
@@ -231,16 +254,27 @@ scripts = sys.argv[1]
 profile = os.environ['PROFILE']
 build_version = os.environ.get('BUILD_VERSION', '')
 
-# win-launcher.js：默认 profile（仅当源码仍是 || 'workbuddy-cn' 时替换）
-wl = os.path.join(scripts, 'win-launcher.js')
-with open(wl, encoding='utf-8') as f:
-    s = f.read()
-old = "process.env.WBSWITCH_PROFILE || 'workbuddy-cn'"
-new = "process.env.WBSWITCH_PROFILE || '%s'" % profile
-if old in s:
+# win-launcher.js / watchdog.js：默认 profile。
+# 必须锚定 `const PROFILE_ID = ...` 整行，不能只 replace 前半段：
+# 文件里还有一处 `process.env.WBSWITCH_PROFILE || 'workbuddy-cn')`（提权探测兜底），
+# 之前的写法会先命中那一行，导致 PROFILE_ID 仍是 workbuddy-cn——AI/CodeDaddy 包
+# 更新完成后重启出来的还是 CN 客户端，数据目录与端口全错。
+for target in ('win-launcher.js', 'watchdog.js'):
+    path_target = os.path.join(scripts, target)
+    with open(path_target, encoding='utf-8') as f:
+        s = f.read()
+    old = "const PROFILE_ID = process.env.WBSWITCH_PROFILE || 'workbuddy-cn';"
+    new = "const PROFILE_ID = process.env.WBSWITCH_PROFILE || '%s';" % profile
+    if old not in s:
+        raise SystemExit('%s 缺少 PROFILE_ID 默认值行，无法按 profile 构建' % target)
     s = s.replace(old, new, 1)
-with open(wl, 'w', encoding='utf-8', newline='') as f:
-    f.write(s)
+    # 提权探测里的兜底同样要跟随 profile，否则无环境变量时仍按 CN 目录判断。
+    s = s.replace(
+        "process.env.WBSWITCH_PROFILE || 'workbuddy-cn')",
+        "process.env.WBSWITCH_PROFILE || '%s')" % profile,
+    )
+    with open(path_target, 'w', encoding='utf-8', newline='') as f:
+        f.write(s)
 
 # 每个产物都强制同步 daemon 版本，避免 app 壳残留旧 daemon（例如 1.0.6）导致
 # 文件名/Info.plist 是新版本但实际运行代码仍报告旧版本。
@@ -282,13 +316,17 @@ if build_version and os.path.exists(package_json):
 # 三个 ps1：只替换 param 默认值（[string]$Profile = '__WBS_DEFAULT_PROFILE__'）。
 # 写回必须用 utf-8-sig（保留 UTF-8 BOM）：源 ps1 带 BOM，Windows PowerShell/ISE 依赖
 # BOM 识别 UTF-8；一旦写成无 BOM 的 UTF-8，会被按 ANSI 代码页解析中文 → 乱码语法报错。
+# 任一文件缺少占位符都硬失败，禁止静默生成带 CN 默认值的 AI/CodeDaddy 产物。
 for name in ('install-win.ps1', 'uninstall-win.ps1', 'apply-update.ps1'):
     p = os.path.join(scripts, name)
     with open(p, encoding='utf-8-sig') as f:
         s = f.read()
     pat = "[string]$Profile = '__WBS_DEFAULT_PROFILE__'"
-    if pat in s:
-        s = s.replace(pat, "[string]$Profile = '%s'" % profile, 1)
+    if s.count(pat) != 1:
+        raise SystemExit('%s 必须且只能包含一个 %s' % (name, pat))
+    s = s.replace(pat, "[string]$Profile = '%s'" % profile, 1)
+    if "__WBS_DEFAULT_PROFILE__'" not in s or s.count("[string]$Profile = '%s'" % profile) != 1:
+        raise SystemExit('%s profile 默认值替换校验失败' % name)
     with open(p, 'w', encoding='utf-8-sig', newline='') as f:
         f.write(s)
 PY

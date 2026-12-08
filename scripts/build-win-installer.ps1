@@ -16,6 +16,11 @@ $versionMatch = [regex]::Match($versionSource, "const DAEMON_VERSION = '([^']+)'
 if (-not $versionMatch.Success) { throw 'daemon.js does not contain DAEMON_VERSION.' }
 $version = if ([string]::IsNullOrWhiteSpace($Version)) { $versionMatch.Groups[1].Value } else { $Version.Trim() }
 if ($version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { throw "Invalid daemon version: $version" }
+$nodeCommand = Get-Command node.exe -ErrorAction SilentlyContinue
+if (-not $nodeCommand) { $nodeCommand = Get-Command node -ErrorAction SilentlyContinue }
+if (-not $nodeCommand) { throw 'Node.js is required for release version validation.' }
+& $nodeCommand.Source (Join-Path $scriptsRoot 'check-release-config.js') '--version' $version
+if ($LASTEXITCODE -ne 0) { throw 'Release version validation failed.' }
 
 $productName = (@{'workbuddy-cn'='WorkDaddy'; 'workbuddy-ai'='WorkDaddy AI'; 'codebuddy-cn'='CodeDaddy CN'; 'codebuddy-intl'='CodeDaddy'})[$Profile]
 $packageName = (@{'workbuddy-cn'='WorkDaddy'; 'workbuddy-ai'='WorkDaddy-AI'; 'codebuddy-cn'='CodeDaddy-CN'; 'codebuddy-intl'='CodeDaddy'})[$Profile]

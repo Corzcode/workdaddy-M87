@@ -41,27 +41,36 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Check tracked JavaScript syntax
+        shell: pwsh
+        run: |
+          $files = @(git ls-files -- '*.js')
+          if ($files.Count -eq 0) { throw '未找到任何 tracked JavaScript，拒绝零检查发布' }
+          foreach ($file in $files) {
+            node --check $file
+            if ($LASTEXITCODE -ne 0) { throw "JavaScript 语法检查失败: $file" }
+          }
+
+      - name: Validate release version consistency
+        shell: pwsh
+        run: |
+          $source = Get-Content -LiteralPath scripts/daemon.js -Raw -Encoding UTF8
+          $match = [regex]::Match($source, "const DAEMON_VERSION = '([^']+)'")
+          if (-not $match.Success) { throw 'daemon.js 中找不到 DAEMON_VERSION' }
+          $versionArgs = @('scripts/check-release-config.js', '--version', $match.Groups[1].Value)
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $versionArgs += @('--tag', $env:GITHUB_REF_NAME)
+          }
+          node @versionArgs
+          if ($LASTEXITCODE -ne 0) { throw 'tag/daemon/README/build ID 版本一致性检查失败' }
+
       - name: Run tests
         shell: pwsh
         run: |
-          # 测试文件不入库（.gitignore 排除 scripts/test/），发布流水线只做语法门禁；
-          # 若分支里确实带了测试文件，再顺带跑一遍。
-          node --check scripts/daemon.js
-          if ($LASTEXITCODE -ne 0) { throw "daemon.js 语法检查失败" }
-          node --check scripts/inject.js
-          if ($LASTEXITCODE -ne 0) { throw "inject.js 语法检查失败" }
-          $testDir = Join-Path $PWD 'scripts/test'
-          if (-not (Test-Path -LiteralPath $testDir -PathType Container)) {
-            Write-Host '未找到 scripts/test（测试文件不入库），跳过单元测试'
-            exit 0
-          }
-          $files = Get-ChildItem -LiteralPath $testDir -Filter *.test.js |
-            ForEach-Object { $_.FullName }
-          if (-not $files) {
-            Write-Host 'scripts/test 为空，跳过单元测试'
-            exit 0
-          }
-          node --test $files
+          $files = @(Get-ChildItem -LiteralPath scripts/test -Filter '*.test.js' -File |
+            ForEach-Object { $_.FullName })
+          if ($files.Count -eq 0) { throw '未找到 scripts/test/*.test.js，拒绝零测试发布' }
+          node --test @files
           if ($LASTEXITCODE -ne 0) { throw "测试失败（退出码 $LASTEXITCODE）" }
 
       - name: Run launcher (Go) unit tests
@@ -89,12 +98,6 @@ jobs:
           $match = [regex]::Match($source, "const DAEMON_VERSION = '([^']+)'")
           if (-not $match.Success) { throw 'daemon.js 中找不到 DAEMON_VERSION' }
           $version = $match.Groups[1].Value
-          if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            $expected = 'v' + $version
-            if ($env:GITHUB_REF_NAME -ne $expected) {
-              throw "Tag $($env:GITHUB_REF_NAME) 与 daemon.js 版本 $version 不一致（应为 $expected）"
-            }
-          }
           "version=$version" >> $env:GITHUB_OUTPUT
           Write-Host "Release version: $version"
 

@@ -8,6 +8,7 @@
 //
 // 本模块不做数据库写入，方便单元测试；真正的删除与迁移由 daemon 执行。
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -17,6 +18,21 @@ function text(value) {
 
 function memberKey(uid, id) {
   return text(uid) + '\u0000' + text(id);
+}
+
+// 使用 session-sync 的语义哈希（忽略账号/会话 id 与 session-meta 激活事件），
+// 同时覆盖正文和附件。只有完整快照才能生成指纹；缺文件、读取出错都不能删副本。
+function sessionSnapshotFingerprint(snapshot) {
+  if (!snapshot || !(snapshot.files instanceof Map) || snapshot.files.size === 0) return null;
+  const entries = [];
+  for (const [logicalPath, entry] of snapshot.files) {
+    const relative = text(logicalPath);
+    const hash = text(entry && (entry.semantic || entry.hash));
+    if (!relative || !hash) return null;
+    entries.push([relative, hash]);
+  }
+  entries.sort((left, right) => left[0].localeCompare(right[0]));
+  return crypto.createHash('sha256').update(JSON.stringify(entries)).digest('hex');
 }
 
 // 选择 canonical 时的优先级：
@@ -65,14 +81,16 @@ function pickCanonical(candidates, context) {
  * rows: [{ id, user_id, updated_at, deleted_at }]，只传未删除的会话。
  * sizeById: Map<sessionId, bytes>
  * messageIds: Set<sessionId>，有正文消息文件的会话
+ * messageFingerprintById: Map<sessionId, fingerprint>，消息内容语义指纹
  * currentUid: 当前登录账号
  * keepSessionId: 用户当前打开的会话
  *
  * 返回：
- *   keep     — 每个多副本会话组保留的成员
- *   remove   — 需要删除数据库行与文件的成员
- *   branches — branchCopy 成员：保留文件，但从 lineage 中脱离
- *   detach   — remove + branches，交给 lib 一次性清理 lineage
+ *   keep      — 每个多副本会话组保留的成员
+ *   remove    — 需要删除数据库行与文件的成员
+ *   branches  — branchCopy 或无法证明同源的成员：保留文件，但从 lineage 中脱离
+ *   conflicts — 因指纹缺失或不同而保留的整个非 branchCopy 组
+ *   detach    — remove + branches，交给 lib 一次性清理 lineage
  */
 function planSharedPoolDedupe(options = {}) {
   const config = options.config || {};
@@ -80,11 +98,18 @@ function planSharedPoolDedupe(options = {}) {
   const sessions = config.sessions && typeof config.sessions === 'object' ? config.sessions : {};
   const currentUid = text(options.currentUid);
   const keepSessionId = text(options.keepSessionId);
+  const messageFingerprintById = options.messageFingerprintById instanceof Map
+    ? options.messageFingerprintById : null;
   const context = {
     currentUid,
     keepSessionId,
     sizeById: options.sizeById instanceof Map ? options.sizeById : new Map(),
     messageIds: options.messageIds instanceof Set ? options.messageIds : null,
+  };
+  const fingerprintFor = (id) => {
+    if (!messageFingerprintById || !messageFingerprintById.has(id)) return null;
+    const value = messageFingerprintById.get(id);
+    return typeof value === 'string' && value.trim() ? value : null;
   };
 
   const rowById = new Map();
@@ -102,6 +127,7 @@ function planSharedPoolDedupe(options = {}) {
   const keep = [];
   const remove = [];
   const branches = [];
+  const conflicts = [];
   const detach = [];
 
   for (const lineageId of Object.keys(sessions)) {
@@ -129,6 +155,22 @@ function planSharedPoolDedupe(options = {}) {
       detach.push(item);
     }
     if (candidates.length < 2) continue;
+    const fingerprints = candidates.map((item) => fingerprintFor(item.id));
+    const missingFingerprint = fingerprints.some((fingerprint) => fingerprint === null);
+    const differentContent = !missingFingerprint && new Set(fingerprints).size > 1;
+    if (missingFingerprint || differentContent) {
+      // 没有内容指纹，或指纹不同，都无法证明这些物理副本只是同源冗余。
+      // 整个组保留并脱离 lineage；remove 为空，旧 daemon 即使忽略 conflicts 也不会删除。
+      const conflict = {
+        lineageId,
+        members: candidates.slice(),
+        reason: missingFingerprint ? 'missing-message-fingerprint' : 'different-message-content',
+      };
+      conflicts.push(conflict);
+      branches.push(...candidates);
+      detach.push(...candidates);
+      continue;
+    }
     const canonical = pickCanonical(candidates, context);
     if (!canonical) continue;
     keep.push(canonical);
@@ -139,7 +181,7 @@ function planSharedPoolDedupe(options = {}) {
     }
   }
 
-  return { keep, remove, branches, detach, lineages: keep.length };
+  return { keep, remove, branches, conflicts, detach, lineages: keep.length };
 }
 
 const BACKUP_DIR_NAME = 'shared-pool-backup';
@@ -368,11 +410,21 @@ function removeFileWithRetry(file, attempts = 3) {
 }
 
 // 备份库自身先过一遍 quick_check：半写/损坏的备份覆盖上去，比不恢复更糟。
-// 没有 SQLite 文件头的备份（老格式、或测试用的占位文件）跳过这项检查。
+// WorkBuddy 会话库始终是 SQLite；文件头缺失同样视为不可恢复，不能用占位文件覆盖现库。
 function assertBackupDbUsable(backupDbPath) {
-  if (!looksLikeSqlite(backupDbPath)) return;
+  if (!looksLikeSqlite(backupDbPath)) {
+    throw Object.assign(
+      new Error('共享池备份数据库缺少有效 SQLite 文件头，已停止恢复以免覆盖现有数据：' + backupDbPath),
+      { code: 'EBADBACKUP', backupDir: path.dirname(backupDbPath), backupDbPath }
+    );
+  }
   const db = openSqliteReadOnly(backupDbPath);
-  if (!db) return;
+  if (!db) {
+    throw Object.assign(
+      new Error('共享池备份数据库无法打开，已停止恢复以免覆盖现有数据：' + backupDbPath),
+      { code: 'EBADBACKUP', backupDir: path.dirname(backupDbPath), backupDbPath }
+    );
+  }
   let verdict = '';
   try {
     const row = db.prepare('PRAGMA quick_check').get();
@@ -385,7 +437,7 @@ function assertBackupDbUsable(backupDbPath) {
   if (verdict.trim().toLowerCase() !== 'ok') {
     throw Object.assign(
       new Error('共享池备份数据库未通过完整性校验，已停止恢复以免覆盖现有数据：' + (verdict || '未知结果')),
-      { code: 'EBADBACKUP', backupDir: path.dirname(backupDbPath) }
+      { code: 'EBADBACKUP', backupDir: path.dirname(backupDbPath), backupDbPath }
     );
   }
 }
@@ -632,7 +684,9 @@ function spaceGroupKey(projectPath, userId, isWindows) {
 }
 
 module.exports = {
+  sessionSnapshotFingerprint,
   planSharedPoolDedupe,
+  assertBackupDbUsable,
   backupSharedPoolState,
   restoreSharedPoolState,
   mergeRestoredSharedPoolMeta,
