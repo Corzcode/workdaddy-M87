@@ -13,6 +13,7 @@ const net = require('net');
 const path = require('path');
 const { spawn } = require('child_process');
 const { getProfile, profileDataDir } = require('./profiles.js');
+const exitIntent = require('./daemon-exit.js');
 
 const PROFILE_ID = process.env.WBSWITCH_PROFILE || 'workbuddy-cn';
 const PROFILE = getProfile(PROFILE_ID);
@@ -57,9 +58,21 @@ function startDaemon() {
   child = spawn(process.execPath, args, { stdio: 'ignore', windowsHide: true, env: process.env });
   child.on('error', (error) => log('daemon 启动错误: ' + error.message));
   child.on('exit', (code, signal) => {
+    const exitedPid = child && child.pid;
     child = null;
     if (stopping) {
       log('daemon 已退出（watchdog 停止中）');
+      return;
+    }
+    // 正常退出（客户端已关闭 / 用户点「停止后台服务」/ 已有实例在跑）与崩溃
+    // 必须区别对待：以前一律重启，导致用户结束一次进程后 3 秒又冒出来。
+    const intent = exitIntent.readIntent(DATA_DIR);
+    if (!exitIntent.shouldRestart(intent, exitedPid, Date.now())) {
+      log('daemon 已按请求退出 reason=' + intent.reason + '，watchdog 一并停止');
+      exitIntent.clearIntent(DATA_DIR);
+      removePidFile();
+      try { lockServer.close(); } catch (_) {}
+      process.exit(0);
       return;
     }
     const delay = restartDelay;

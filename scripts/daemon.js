@@ -83,6 +83,7 @@ const { readClientLaunchSettings, setClientLaunchSettings, getClientLaunchArgs }
 const { getWorkBuddyLaunchEnv } = require('./workbuddy-launch-env.js');
 const { inspectClientTemp, requestClientTempCleanup, runPendingClientTempCleanup } = require('./client-temp.js');
 const PROBE_CLIENT_RUNNING = process.argv.includes('--probe-client-running');
+const daemonExitIntent = require('./daemon-exit.js');
 const {
   INCOMPLETE_PROCESS_ENUMERATION_MESSAGE,
   assertProcessEnumerationComplete,
@@ -609,8 +610,8 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // #507: explicit cleanup of old Windows client temp files, only before a verified cold launch.
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
-const DAEMON_VERSION = '5.2.0.5';
-const DAEMON_BUILD_ID = 'release-5.2.0.5-update-progress-resume';
+const DAEMON_VERSION = '5.2.0.6';
+const DAEMON_BUILD_ID = 'release-5.2.0.6-lifecycle-and-install-progress';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
@@ -868,6 +869,7 @@ const updateState = {
   error: null,
   checkedAt: 0,
   attemptId: null,
+  applyStage: null,
   source: null, // 本次/上次检查成功的更新源（github | gitee），用于粘性优先与面板展示
 };
 let updateTimer = null;
@@ -1790,8 +1792,21 @@ function watchApplyOutcome(attemptId, applyLogPath) {
       updateDebug('apply-script-failed', { attemptId, error: reason });
       return;
     }
+    // 安装阶段回执：apply-update.ps1 每进入一步就写一行 STAGE <name>，
+    // 面板据此把「安装中…」变成有百分比的进度，而不是一直停在 100% 的旧下载条。
+    const stageLines = tail.split(/\r?\n/);
+    for (let i = stageLines.length - 1; i >= 0; i -= 1) {
+      const match = /\bSTAGE\s+([a-z][a-z-]*)/.exec(stageLines[i]);
+      if (!match) continue;
+      if (updateState.applyStage !== match[1]) {
+        updateState.applyStage = match[1];
+        updateDebug('apply-stage', { attemptId, stage: match[1] });
+      }
+      break;
+    }
     if (tail.includes('done attempt=' + attemptId)) {
       clearInterval(timer);
+      updateState.applyStage = 'done';
       updateDebug('apply-script-done', { attemptId });
     }
   }, 2000);
@@ -1897,6 +1912,7 @@ async function applyUpdateWindowsInternal() {
     debugLog: UPDATE_DEBUG_LOG,
   };
   updateState.attemptId = attempt.id;
+  updateState.applyStage = null;
   writeUpdateAttempt(attempt);
   updateState.status = 'installing';
   updateState.message = '正在安装新版本…';
@@ -2612,6 +2628,7 @@ function applyUpdateOnce() {
     debugLog: UPDATE_DEBUG_LOG,
   };
   updateState.attemptId = attempt.id;
+  updateState.applyStage = null;
   writeUpdateAttempt(attempt);
   updateDebug('apply-start', { attemptId: attempt.id, fromVersion: DAEMON_VERSION, targetVersion: updateState.latest, platform: process.platform });
   const applyLog = path.join(UPDATE_DIR, 'apply.log');
@@ -2938,6 +2955,66 @@ function releaseDaemonLock() {
     const owner = JSON.parse(fs.readFileSync(daemonLockPath, 'utf8'));
     if (Number(owner.pid) === process.pid) fs.unlinkSync(daemonLockPath);
   } catch (_) {}
+}
+
+// 客户端关闭后 daemon/watchdog 一直常驻，任务管理器里始终有 node.exe。默认在
+// 客户端退出 2 分钟后自动收尾；可设 WORKDADDY_CLIENT_EXIT_STOP_MS=0 关闭，
+// 或设成其它毫秒数调整宽限（客户端官方更新重启的几秒空档不会被误判）。
+const CLIENT_EXIT_STOP_MS = (() => {
+  const raw = Number(process.env.WORKDADDY_CLIENT_EXIT_STOP_MS);
+  if (Number.isFinite(raw) && raw >= 0) return raw;
+  return 120000;
+})();
+let daemonStopRequested = false;
+
+function daemonHasActiveWork() {
+  try {
+    if (batchState && batchState.running) return true;
+    if (updateState && ['downloading', 'verifying', 'installing'].includes(updateState.status)) return true;
+    if (typeof automationRuns !== 'undefined' && automationRuns) {
+      for (const run of automationRuns.values()) {
+        if (run && run.status === 'running') return true;
+      }
+    }
+    if (accountSwitchInProgress) return true;
+    if (autoCopyWorkerRunning) return true;
+    if (autoCopyQueue && autoCopyQueue.length) return true;
+    if (sessionCopyLocks && sessionCopyLocks.size) return true;
+  } catch (_) {}
+  return false;
+}
+
+// 退出前写意图文件：watchdog 据此区分「按请求停止」与「崩溃」，前者不再拉起。
+function requestDaemonStop(reason, detail) {
+  if (daemonStopRequested) return;
+  daemonStopRequested = true;
+  try { daemonExitIntent.writeIntent(DATA_DIR, reason, detail); } catch (_) {}
+  try { log('[lifecycle] 准备退出 reason=' + reason); } catch (_) {}
+  try { releaseDaemonLock(); } catch (_) {}
+  try { stopCaffeinate(); } catch (_) {}
+  try { if (AUTH_FILE) fs.unwatchFile(AUTH_FILE); } catch (_) {}
+  // 留一点时间让日志落盘和 HTTP 响应写出，再退出。
+  setTimeout(() => process.exit(0), 120);
+}
+
+let clientExitStopTimer = null;
+function watchClientExitForShutdown() {
+  if (!(CLIENT_EXIT_STOP_MS > 0)) return;
+  if (clientExitStopTimer) return;
+  let state = { sawClient: false, absentSince: 0 };
+  clientExitStopTimer = setInterval(() => {
+    if (daemonStopRequested) return;
+    // 客户端是否活着：CDP 连着最可信；进程探测在不同版本/安装器下名字会变，
+    // 只作为补充。探测不可信（从没见过客户端）时永不自停。
+    const clientAlive = cdp.connected || cdp.endpointReachable
+      || (clientDebugState && clientDebugState.needsDebugRelaunch)
+      || clientRunningState.value === true;
+    // 正在批量/更新/自动化时不开始计时，等任务结束再算 2 分钟。
+    state = daemonExitIntent.nextClientAbsence(state, { clientAlive: clientAlive || daemonHasActiveWork() }, Date.now());
+    if (!daemonExitIntent.shouldStopForClientExit(state, Date.now(), CLIENT_EXIT_STOP_MS)) return;
+    requestDaemonStop('client-exit', { absentMs: Date.now() - state.absentSince });
+  }, 15000);
+  if (clientExitStopTimer.unref) clientExitStopTimer.unref();
 }
 
 /* ================= 自动备份（双层触发：CDP 事件 + 文件监听兜底） ================= */
@@ -16055,6 +16132,9 @@ function handleApi(req, res) {
       totalBytes: updateState.totalBytes,
       downloadRate: updateState.downloadRate,
       etaSeconds: updateState.etaSeconds,
+      // 安装阶段（apply-update.ps1 的 STAGE 回执）：面板据此在「安装中」也画出真实进度，
+      // 不再只有一句没有百分比的文案。
+      applyStage: updateState.applyStage || null,
       attemptId: updateState.attemptId,
     };
     if (hasApiToken(req)) {
@@ -16096,6 +16176,17 @@ function handleApi(req, res) {
         applyLog: path.join(UPDATE_DIR, 'apply.log'),
         debugLog: UPDATE_DEBUG_LOG,
       }));
+  }
+  // 显式停止后台服务：同时结束 daemon 与 watchdog，任务管理器里不再残留 node.exe。
+  // 需要当前 profile token（不在 PUBLIC_API_PATHS 中），避免任意网页停掉服务。
+  if (req.method === 'POST' && p === '/api/shutdown') {
+    req.resume();
+    if (updateState.status === 'downloading' || updateState.status === 'verifying' || updateState.status === 'installing') {
+      return json(res, 409, { ok: false, error: '更新正在进行中，请等待完成后再停止后台服务' });
+    }
+    json(res, 202, { ok: true, stopping: true, message: '后台服务正在停止' });
+    setTimeout(() => requestDaemonStop('stop', { source: 'api' }), 200);
+    return;
   }
 
   // 暂存卡死诊断：注入脚本上报的面包屑/错误栈，仅写 daemon 日志（崩溃排查用）
@@ -16481,7 +16572,9 @@ function startCaffeinate(displaySleep) {
     // Windows：常驻 powershell 循环调用 SetThreadExecutionState。
     // 0x80000000 ES_CONTINUOUS | 0x1 ES_SYSTEM_REQUIRED | 0x2 ES_DISPLAY_REQUIRED
     const flags = displaySleep ? '0x80000001' : '0x80000003';
-    const ps = "Add-Type -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint e);' -Name WSleep -Namespace WB -PassThru | Out-Null; while($true){ [WB.WSleep]::SetThreadExecutionState(" + flags + "); Start-Sleep -Seconds 90 }";
+    // 循环条件带上 daemon 的 PID：daemon 被强杀时脚本自己退出，不会再留下一个
+    // 永久阻止休眠的 powershell.exe（它不随父进程结束）。
+    const ps = "Add-Type -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint e);' -Name WSleep -Namespace WB -PassThru | Out-Null; while(Get-Process -Id " + process.pid + " -ErrorAction SilentlyContinue){ [WB.WSleep]::SetThreadExecutionState(" + flags + "); Start-Sleep -Seconds 90 }";
     const child = spawn('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps], { stdio: 'ignore', windowsHide: true });
     child.on('error', (e) => { log('[sleep] 防休眠进程启动失败: ' + e.message); if (sleepPowershell === child) sleepPowershell = null; });
     child.on('exit', () => { if (sleepPowershell === child) sleepPowershell = null; });
@@ -16786,7 +16879,12 @@ if (PROBE_CLIENT_RUNNING) {
 }
 
 ensureDirs(DATA_DIR, log);
-if (!acquireDaemonLock()) process.exit(0);
+if (!acquireDaemonLock()) {
+  // 已有 daemon 在跑：这是正常退出，不是崩溃。留下意图让 watchdog 停止重试，
+  // 否则两个 launcher 会形成「启动-退出-再启动」的 3 秒死循环。
+  try { daemonExitIntent.writeIntentIfAbsent(DATA_DIR, 'duplicate-lock'); } catch (_) {}
+  process.exit(0);
+}
 // 只记录告警，不阻塞启动：面板/状态接口会继续暴露 recoveryRequired 并引导恢复。
 try {
   const journalInspection = inspectJournal(DATA_DIR);
@@ -16796,6 +16894,7 @@ try {
   }
 } catch (_) {}
 startClientRunningMonitor();
+watchClientExitForShutdown();
 const sessionBackupCleanup = sessionSync.pruneSyncBackups(path.join(DATA_DIR, 'session-sync-backups'));
 if (sessionBackupCleanup.removed || sessionBackupCleanup.retainedRecovery) {
   log(`[session-sync-backups] 启动清理 ${sessionBackupCleanup.removed} 个无用备份，保留 ${sessionBackupCleanup.retainedRecovery} 个 recovery-needed 备份`);
@@ -16901,6 +17000,7 @@ if (watchdogAvailable()) {
     pendingCodeSignature = '';
     codeSignature = next;
     log('[reload] 检测到 scripts/*.js 代码变化，退出以重新加载');
+    try { daemonExitIntent.writeIntent(DATA_DIR, 'reload'); } catch (_) {}
     setTimeout(() => process.exit(0), 200);
   }, 5000);
   codeReloadTimer.unref && codeReloadTimer.unref();
@@ -16965,6 +17065,7 @@ updateTimer = setInterval(() => { checkUpdate(false).catch(() => {}); }, UPDATE_
 updateTimer.unref && updateTimer.unref();
 
 process.on('SIGTERM', () => {
+  try { daemonExitIntent.writeIntent(DATA_DIR, 'stop', { signal: 'SIGTERM' }); } catch (_) {}
   try { SESSION_SEARCH.close(); } catch (_) {}
   log('收到 SIGTERM，退出');
   releaseDaemonLock();
@@ -16975,8 +17076,10 @@ process.on('SIGTERM', () => {
   process.exit(0);
 });
 process.on('SIGINT', () => {
+  try { daemonExitIntent.writeIntent(DATA_DIR, 'stop', { signal: 'SIGINT' }); } catch (_) {}
   try { SESSION_SEARCH.close(); } catch (_) {}
   releaseDaemonLock();
+  try { stopCaffeinate(); } catch (_) {}
   process.exit(0);
 });
 process.on('exit', releaseDaemonLock);

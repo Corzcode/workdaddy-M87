@@ -148,6 +148,7 @@ try {
   Stop-WatchdogAndPort
   Stop-WorkBuddyForUpdate
   $lifecycleValidated = $true
+  Write-ApplyLog "STAGE stop attempt=$AttemptId"
 
   foreach ($launcherPath in @((Join-Path $AppDir 'scripts\launcher.cmd'), (Join-Path $oldDir 'scripts\launcher.cmd'))) {
     if (-not (Release-VerifiedLauncherLock -LauncherPath $launcherPath)) { throw "无法释放 launcher.cmd 文件锁: $launcherPath" }
@@ -168,7 +169,9 @@ try {
       if ($LASTEXITCODE -ge 8) { throw "备份安装目录失败 (robocopy code=$LASTEXITCODE)" }
       $backupMade = $true
       Write-ApplyLog "已备份旧安装目录到 $oldDir"
+      Write-ApplyLog "STAGE backup attempt=$AttemptId"
     }
+    Write-ApplyLog "STAGE install attempt=$AttemptId"
     $installerArgs = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="' + $AppDir + '"'
     $installer = Start-Process -FilePath $SrcPackage -ArgumentList $installerArgs -WorkingDirectory (Split-Path $SrcPackage) -PassThru -WindowStyle Hidden -ErrorAction Stop
     # -Wait 没有上限：安装器被 UAC/安全软件卡住时会永久挂起，这里给 10 分钟硬上限。
@@ -178,6 +181,7 @@ try {
     }
     Write-ApplyLog "Setup.exe 已退出 code=$($installer.ExitCode)"
     if ($installer.ExitCode -ne 0) { throw "Setup.exe 安装失败 (code=$($installer.ExitCode))" }
+    Write-ApplyLog "STAGE copy attempt=$AttemptId"
     $sourceDaemonVersion = $packageVersion
     $sourceBuildId = ''
   } else {
@@ -209,9 +213,11 @@ try {
     if (-not $moved) { throw "无法移动安装目录（可能仍被进程占用）: $AppDir" }
     $backupMade = $true
   }
+  Write-ApplyLog "STAGE backup attempt=$AttemptId"
 
   New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
   Expand-Archive -LiteralPath $SrcPackage -DestinationPath $tmpDir -Force
+  Write-ApplyLog "STAGE extract attempt=$AttemptId"
   $srcRoot = $tmpDir
   if (-not (Test-Path (Join-Path $tmpDir 'scripts\daemon.js'))) {
     $hit = Get-ChildItem -LiteralPath $tmpDir -Recurse -Filter 'daemon.js' -File | Select-Object -First 1
@@ -239,6 +245,7 @@ try {
   # 绝对不用 /MIR：镜像会删掉「包内没有」的文件——用户的 .git 仓库、.workbuddy
   # 记忆目录、docs、自己下载的安装包全都属于这一类，一次便携更新就会全没了。
   # /E 只覆盖包内文件，目录里的其它内容原样保留。
+  Write-ApplyLog "STAGE copy attempt=$AttemptId"
   & robocopy $srcRoot $AppDir /E /NFL /NDL /NJH /NJS /NP | Out-Null
   $rc = $LASTEXITCODE
   Write-ApplyLog "robocopy code=$rc"
@@ -247,12 +254,14 @@ try {
 
   $launcher = Join-Path $AppDir 'scripts\launcher.cmd'
   $launcherVbs = Join-Path $AppDir 'scripts\launcher-hidden.vbs'
+  Write-ApplyLog "STAGE restart attempt=$AttemptId"
   if (Test-Path -LiteralPath $launcherVbs) {
     $started = Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('//nologo "' + $launcherVbs + '"') -WorkingDirectory (Split-Path $launcher) -PassThru -ErrorAction Stop
   } else {
     $started = Start-Process -FilePath $launcher -WorkingDirectory (Split-Path $launcher) -PassThru -ErrorAction Stop
   }
   Write-ApplyLog "已启动新版 launcher pid=$($started.Id)，等待 daemon"
+  Write-ApplyLog "STAGE verify attempt=$AttemptId"
   $ready = $false
   $readyPort = [int]$Port
   $lastProbeError = ''

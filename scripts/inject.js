@@ -13233,6 +13233,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           '<div class="wbs-update-progress" id="wbs-update-progress" style="display:none" role="status" aria-live="polite"></div>' +
           '<div class="wbs-update-bar" id="wbs-update-bar" style="display:none;height:6px;border-radius:3px;background:color-mix(in srgb,var(--wb-button-primary-bg,#1f1f1f) 22%,transparent);overflow:hidden;margin-top:8px"><i id="wbs-update-bar-fill" style="display:block;height:100%;width:0;border-radius:3px;background:var(--wb-button-primary-bg,#1f1f1f);transition:width .6s ease"></i></div>' +
         '</div>' +
+        '<div class="wbs-pcard wbs-settings-card" id="wbs-service-card">' +
+          '<div class="wbs-settings-row">' +
+            '<span class="wbs-pcard-title">后台服务</span>' +
+            '<button type="button" class="wbs-modal-btn" id="wbs-service-stop-btn">停止后台服务</button>' +
+          '</div>' +
+          '<div class="wbs-pcard-sub" id="wbs-service-status">客户端完全退出 2 分钟后自动停止，也可在此立即停止；下次双击 ' + esc(WBS_BRAND) + ' 快捷方式会重新启动。</div>' +
+        '</div>' +
         '<div class="wbs-pcard wbs-about-hero">' +
           '<div class="wbs-about-name-row"><span class="wbs-about-brand"><img class="wbs-about-logo" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMDI0IiBoZWlnaHQ9IjEwMjQiIHZpZXdCb3g9IjAgMCAxMDI0IDEwMjQiIGZpbGw9Im5vbmUiPgogIDwhLS0gU3F1YXJlIG1hc3RlciwgYmFzZWQgb24gdGhlIHdlYnNpdGUncyBvcmlnaW5hbCBmbG9hdGluZyByb2JvdC4gLS0+CiAgPGRlZnM+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImJhY2tncm91bmQiIHgxPSIxNjAiIHkxPSIwIiB4Mj0iODkwIiB5Mj0iMTEwMCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjMzQzNjNkIi8+PHN0b3Agb2Zmc2V0PSIuNSIgc3RvcC1jb2xvcj0iIzE3MTgxZCIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzA1MDUwNiIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0ic2hlbGwtc2lkZSIgeDE9IjQ5MCIgeTE9IjMxNSIgeDI9Ijg4NSIgeTI9IjkxMCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjZTNlNmRhIi8+PHN0b3Agb2Zmc2V0PSIuNDgiIHN0b3AtY29sb3I9IiNiNWJkYWUiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiM4Yjk3ODUiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgICA8cmFkaWFsR3JhZGllbnQgaWQ9InNoZWxsIiBjeD0iMCIgY3k9IjAiIHI9IjEiIGdyYWRpZW50VHJhbnNmb3JtPSJ0cmFuc2xhdGUoMzAxIDM5MSkgcm90YXRlKDQ4KSBzY2FsZSg3NjIgOTA5KSIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjZmZmZWY3Ii8+PHN0b3Agb2Zmc2V0PSIuNDgiIHN0b3AtY29sb3I9IiNlZWVlZTkiLz48c3RvcCBvZmZzZXQ9Ii44MyIgc3RvcC1jb2xvcj0iI2RjZTBkNCIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iI2I3YzBhYyIvPgogICAgPC9yYWRpYWxHcmFkaWVudD4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iYW50ZW5uYSIgeDE9IjQ2MSIgeTE9IjE1NyIgeDI9IjUwNiIgeTI9IjMxMiIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjZmZmZWY3Ii8+PHN0b3Agb2Zmc2V0PSIuNiIgc3RvcC1jb2xvcj0iI2VlZWVlOSIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iI2JhYzNiMCIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iZXllcyIgeDE9IjI4MCIgeTE9IjQyMCIgeDI9IjU1OCIgeTI9IjYxMCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjNDY1NDQzIi8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjNjg3MjY3Ii8+CiAgICA8L2xpbmVhckdyYWRpZW50PgogICAgPGxpbmVhckdyYWRpZW50IGlkPSJyaW0iIHgxPSIzMTEiIHkxPSIyOTUiIHgyPSI3OTYiIHkyPSI4NzgiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj4KICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iI2ZmZiIgc3RvcC1vcGFjaXR5PSIuODUiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNmZmYiIHN0b3Atb3BhY2l0eT0iLjA0Ii8+CiAgICA8L2xpbmVhckdyYWRpZW50PgogICAgPGZpbHRlciBpZD0icm9ib3Qtc2hhZG93IiB4PSItMzAlIiB5PSItMzAlIiB3aWR0aD0iMTcwJSIgaGVpZ2h0PSIxODAlIj4KICAgICAgPGZlRHJvcFNoYWRvdyBkeD0iOCIgZHk9IjI3IiBzdGREZXZpYXRpb249IjIyIiBmbG9vZC1jb2xvcj0iIzI0MzMxZiIgZmxvb2Qtb3BhY2l0eT0iLjI1Ii8+CiAgICA8L2ZpbHRlcj4KICA8L2RlZnM+CiAgPGRlZnM+PGNsaXBQYXRoIGlkPSJhcHAtbWFzayI+PHBhdGggZD0iTTM2MCAwSDY2NEM3OTAgMCA4NTMgMCA5MDEgMjRDOTQ0IDQ2IDk3OCA4MCAxMDAwIDEyM0MxMDI0IDE3MSAxMDI0IDIzNCAxMDI0IDM2MFY2NjRDMTAyNCA3OTAgMTAyNCA4NTMgMTAwMCA5MDFDOTc4IDk0NCA5NDQgOTc4IDkwMSAxMDAwQzg1MyAxMDI0IDc5MCAxMDI0IDY2NCAxMDI0SDM2MEMyMzQgMTAyNCAxNzEgMTAyNCAxMjMgMTAwMEM4MCA5NzggNDYgOTQ0IDI0IDkwMUMwIDg1MyAwIDc5MCAwIDY2NFYzNjBDMCAyMzQgMCAxNzEgMjQgMTIzQzQ2IDgwIDgwIDQ2IDEyMyAyNEMxNzEgMCAyMzQgMCAzNjAgMFoiLz48L2NsaXBQYXRoPjwvZGVmcz4KICA8ZyBjbGlwLXBhdGg9InVybCgjYXBwLW1hc2spIj4KICA8cmVjdCB3aWR0aD0iMTAyNCIgaGVpZ2h0PSIxMDI0IiBmaWxsPSJ1cmwoI2JhY2tncm91bmQpIi8+CiAgPCEtLSBLZWVwIHRoZSBjb21wYWN0IHJvdW5kZWQtc3F1YXJlIHNoZWxsLCBzaW5nbGUgYW50ZW5uYSwgYW5kIHR3byB1cHJpZ2h0IGV5ZXMuIC0tPgogIDxnIHRyYW5zZm9ybT0icm90YXRlKDggNTEyIDU0MCkiIGZpbHRlcj0idXJsKCNyb2JvdC1zaGFkb3cpIj4KICAgIDxyZWN0IHg9IjQ0OCIgeT0iMjAxIiB3aWR0aD0iNDciIGhlaWdodD0iMTI0IiByeD0iMjMuNSIgZmlsbD0idXJsKCNhbnRlbm5hKSIvPgogICAgPGNpcmNsZSBjeD0iNDcxLjUiIGN5PSIxODgiIHI9IjQyIiBmaWxsPSJ1cmwoI2FudGVubmEpIi8+CiAgICA8cmVjdCB4PSIxNTUiIHk9IjMxNCIgd2lkdGg9IjcyNSIgaGVpZ2h0PSI2MDQiIHJ4PSIxNTUiIGZpbGw9InVybCgjc2hlbGwtc2lkZSkiLz4KICAgIDxyZWN0IHg9IjExNiIgeT0iMjkyIiB3aWR0aD0iNzIwIiBoZWlnaHQ9IjYwNCIgcng9IjE1NCIgZmlsbD0idXJsKCNzaGVsbCkiLz4KICAgIDxyZWN0IHg9IjEyMCIgeT0iMjk2IiB3aWR0aD0iNzEyIiBoZWlnaHQ9IjU5NiIgcng9IjE1MCIgc3Ryb2tlPSJ1cmwoI3JpbSkiIHN0cm9rZS13aWR0aD0iOCIvPgogICAgPCEtLSBTaGlmdCB0aGUgb3JpZ2luYWwgZXllcyB1cCBhbmQgbGVmdCBpbnN0ZWFkIG9mIGNoYW5naW5nIHRoZSBjaGFyYWN0ZXIuIC0tPgogICAgPHJlY3QgeD0iMjU5IiB5PSI0MzAiIHdpZHRoPSI5OSIgaGVpZ2h0PSIxNTgiIHJ4PSI0OS41IiBmaWxsPSIjZmZmIiBmaWxsLW9wYWNpdHk9Ii42Ii8+CiAgICA8cmVjdCB4PSIyNTkiIHk9IjQyNSIgd2lkdGg9Ijk5IiBoZWlnaHQ9IjE1OCIgcng9IjQ5LjUiIGZpbGw9InVybCgjZXllcykiLz4KICAgIDxyZWN0IHg9IjQ2OSIgeT0iNDMwIiB3aWR0aD0iMTA4IiBoZWlnaHQ9IjE2MiIgcng9IjU0IiBmaWxsPSIjZmZmIiBmaWxsLW9wYWNpdHk9Ii42Ii8+CiAgICA8cmVjdCB4PSI0NjkiIHk9IjQyNSIgd2lkdGg9IjEwOCIgaGVpZ2h0PSIxNjIiIHJ4PSI1NCIgZmlsbD0idXJsKCNleWVzKSIvPgogIDwvZz4KICA8L2c+Cjwvc3ZnPgo=" alt="" width="32" height="32"><span class="wbs-about-name" id="wbs-about-name">' + WBS_BRAND + '</span></span><span class="wbs-about-ver" id="wbs-about-ver">' + esc('') + '</span></div>' +
           '<span class="wbs-about-badge" id="wbs-about-badge">本机回环 CDP 注入 · 不改官方安装包</span>' +
@@ -13332,8 +13339,33 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       acRenderMonitorLogModal();
       var updateCheckBtn = aboutPane.querySelector('#wbs-update-check-btn');
       if (updateCheckBtn) updateCheckBtn.addEventListener('click', function () { checkForUpdate(true); });
+      wireServiceStop();
       // 打开关于页时强制刷新一次，确保启动检查后构建的卡片能显示结果。
       checkForUpdate(true);
+    }
+
+    function wireServiceStop() {
+      var btn = aboutPane.querySelector('#wbs-service-stop-btn');
+      var status = aboutPane.querySelector('#wbs-service-status');
+      if (!btn) return;
+      btn.addEventListener('click', function () {
+        if (btn.disabled) return;
+        var ok = window.confirm('停止后台服务会结束 ' + WBS_BRAND + ' 的注入与账号切换，面板随客户端刷新后失效。\n\n之后双击 ' + WBS_BRAND + ' 快捷方式即可重新启动。确定停止？');
+        if (!ok) return;
+        btn.disabled = true;
+        btn.textContent = '正在停止…';
+        if (status) status.textContent = '正在结束后台服务…';
+        api('/api/shutdown', { method: 'POST' }).then(function (d) {
+          if (!d || !d.ok) throw new Error((d && d.error) || '停止失败');
+          btn.textContent = '已停止';
+          if (status) status.textContent = '后台服务已停止。客户端仍可继续使用，但本面板的账号切换/自动化会暂停；双击快捷方式可恢复。';
+        }).catch(function (e) {
+          btn.disabled = false;
+          btn.textContent = '停止后台服务';
+          if (status) status.textContent = '停止失败：' + ((e && e.message) || e);
+          try { toast('停止后台服务失败：' + ((e && e.message) || e), true, root); } catch (_) {}
+        });
+      });
     }
 
     function wireClientTempCleanup() {
@@ -13610,6 +13642,26 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       return parts.length ? ' · ' + parts.join(' · ') : '';
     }
+    // 安装阶段 → 进度百分比。apply-update.ps1 每进入一步写一行 STAGE，
+    // daemon 通过 /api/update-status 的 applyStage 透传，安装过程也有真实进度。
+    var APPLY_STAGE_PCT = { stop: 8, backup: 18, install: 30, extract: 38, copy: 65, restart: 85, verify: 95, done: 100 };
+    var APPLY_STAGE_TEXT = {
+      stop: '停止旧服务…', backup: '备份旧版本…', install: '运行安装程序…', extract: '展开更新包…',
+      copy: '写入新文件…', restart: '启动新版本…', verify: '校验新版本…', done: '安装完成',
+    };
+    function renderUpdateBar(bar, barFill, pct, indeterminate) {
+      if (bar) {
+        bar.style.display = '';
+        if (bar.classList) bar.classList.toggle('wbs-update-bar-indeterminate', !!indeterminate);
+      }
+      if (!barFill) return;
+      if (indeterminate) {
+        barFill.style.width = '100%';
+      } else {
+        var n = Math.max(0, Math.min(100, Number(pct) || 0));
+        barFill.style.width = n + '%';
+      }
+    }
     function formatUpdateFailure(value, fallback) {
       var payload = value && value.payload ? value.payload : (value && typeof value === 'object' ? value : null);
       var detail = payload && (payload.error || payload.message) || (value && value.message) || fallback || '未知错误';
@@ -13634,6 +13686,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       updateInProgress = true;
       btn.disabled = true;
       btn.textContent = '下载中…';
+      var startBar = card.querySelector('#wbs-update-bar');
+      var startBarFill = card.querySelector('#wbs-update-bar-fill');
+      renderUpdateBar(startBar, startBarFill, 0, false);
       if (prog) { prog.innerHTML = ''; prog._wbsLastLog = ''; prog._wbsInstallReadyShown = false; appendUpdateLog(prog, '正在准备更新…'); }
       api('/api/update-download', { method: 'POST' }).then(function (d) {
         if (!d.ok) throw new Error(d.error || '下载失败');
@@ -13658,8 +13713,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       appendUpdateLog(prog, '更新包已校验，点击「安装新版本」继续。');
       var bar = card ? card.querySelector('#wbs-update-bar') : null;
       var barFill = bar ? bar.querySelector('#wbs-update-bar-fill') : null;
-      if (bar) bar.style.display = '';
-      if (barFill) barFill.style.width = '100%';
+      renderUpdateBar(bar, barFill, 100, false);
       if (btn) {
         btn.disabled = false;
         btn.textContent = '安装新版本';
@@ -13715,8 +13769,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           }
           if (rebootElapsed > 45000) { text = '启动较慢，请稍候…'; pct = 99; }
           appendUpdateLog(prog, text);
-          if (bar) bar.style.display = '';
-          if (barFill) barFill.style.width = pct + '%';
+          renderUpdateBar(bar, barFill, pct, false);
         }
         function checkRebootTimeout() {
           if (rebootElapsed <= 120000) return false;
@@ -13783,8 +13836,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               // 重启等待阶段：新 daemon 已就绪且有版本 → 完成
               var newVer = s.version;
               if (newVer && (!WBS_VERSION || WBS_VERSION.indexOf('__WBS_') === 0 || newVer !== WBS_VERSION)) {
-                if (bar) bar.style.display = '';
-                if (barFill) barFill.style.width = '100%';
+                renderUpdateBar(bar, barFill, 100, false);
                 appendUpdateLog(prog, '已升级到 v' + newVer + '，更新完成');
                 if (btn) btn.textContent = '已完成';
                 settle(resolve, true);
@@ -13799,23 +13851,24 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             if (st === 'downloading' || st === 'verifying') {
               updateInProgress = true;
               var pct = Number(s.progress) || 0;
-              if (bar) bar.style.display = '';
+              var totalBytes = Number(s.totalBytes) || 0;
               if (st === 'verifying') {
-                if (barFill) barFill.style.width = '100%';
+                renderUpdateBar(bar, barFill, 100, false);
                 appendUpdateLog(prog, s.message || '校验安装包…');
                 if (btn) { btn.disabled = true; btn.textContent = '校验中…'; }
               } else {
                 // 进度条必须在这里真正驱动：之前只有「重启等待」和「下载完成」两处
                 // 改过 bar，下载全程进度条一直隐藏，用户看到的只有一行「正在下载…」。
-                if (barFill) barFill.style.width = pct + '%';
+                // 服务端没给总大小时走不确定动画，至少能看出在动。
+                renderUpdateBar(bar, barFill, pct, totalBytes <= 0);
                 var line = s.message || '正在下载安装包…';
-                if (Number(s.totalBytes) > 0) line += ' ' + pct + '%';
+                if (totalBytes > 0) line += ' ' + pct + '%';
                 var transfer = formatDownloadTransfer(s);
                 if (transfer) line += transfer;
                 appendUpdateLog(prog, line);
                 if (btn) {
                   btn.disabled = true;
-                  btn.textContent = Number(s.totalBytes) > 0 ? '下载中 ' + pct + '%' : '下载中…';
+                  btn.textContent = totalBytes > 0 ? '下载中 ' + pct + '%' : '下载中…';
                 }
               }
             } else if (st === 'installing') {
@@ -13830,7 +13883,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                   settle(reject, installTimeout);
                   return;
                 }
-                appendUpdateLog(prog, s.message || '正在安装新版本…');
+                var stage = s.applyStage || '';
+                var stagePct = APPLY_STAGE_PCT[stage];
+                if (typeof stagePct === 'number') {
+                  renderUpdateBar(bar, barFill, stagePct, false);
+                  appendUpdateLog(prog, (APPLY_STAGE_TEXT[stage] || '正在安装新版本…') + ' ' + stagePct + '%');
+                } else {
+                  // 还没有收到阶段回执：保持不确定动画，别停在下载结束的 100%。
+                  renderUpdateBar(bar, barFill, 99, true);
+                  appendUpdateLog(prog, s.message || '正在安装新版本…');
+                }
                 if (btn) { btn.disabled = true; btn.textContent = '安装中…'; }
               } else {
                 appendUpdateLog(prog, '正在安装新版本…');
@@ -21380,6 +21442,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-update-btn:hover{opacity:.85}',
     '.wbs-update-btn:disabled{opacity:.5;cursor:default}',
     '.wbs-update-progress{display:block;box-sizing:border-box;margin-top:8px;max-height:126px;overflow-y:auto;padding:7px 8px;border:1px solid rgba(226,75,74,.2);border-radius:8px;background:rgba(226,75,74,.045);font-size:10.5px;color:var(--wb-icon-tertiary,#888);line-height:1.5;overflow-wrap:anywhere;scrollbar-width:thin}',
+    // 总大小未知（服务端没给 content-length）时不能用 0% 的静止条假装有进度，
+    // 改成一个来回移动的色块，至少能证明传输还在继续。
+    '.wbs-update-bar.wbs-update-bar-indeterminate>i{width:32%!important;animation:wbs-update-indeterminate 1.2s ease-in-out infinite}',
+    '@keyframes wbs-update-indeterminate{0%{transform:translateX(-110%)}100%{transform:translateX(330%)}}',
     '.wbs-update-log-line{white-space:normal;word-break:break-word;padding:1px 0}',
     '.wbs-wallpaper-mode{display:flex;flex-wrap:wrap;gap:8px 18px;margin:10px 0;font-size:12px;color:var(--wb-color-text-primary)}',
     '.wbs-wallpaper-mode label{display:flex;align-items:center;gap:5px;cursor:pointer}.wbs-wallpaper-mode input{margin:0;accent-color:var(--wb-color-text-primary)}',

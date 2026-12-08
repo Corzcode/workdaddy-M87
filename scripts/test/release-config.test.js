@@ -138,8 +138,10 @@ test('Node version resolves one immutable URL/SHA pair and rejects mismatches', 
 test('repository release versions and build IDs agree', () => {
   const result = checkReleaseConfig();
   assert.deepEqual(result.errors, []);
-  assert.equal(result.version, '5.2.0.5');
-  assert.equal(result.buildId, 'release-5.2.0.5-update-progress-resume');
+  // 不写死具体版本：版本号由 daemon.js 决定，写死会让每次发版都误报；
+  // 一致性由上面的 errors 断言保证（README / build ID 漂移都会命中）。
+  assert.match(result.version, /^\d+\.\d+\.\d+(?:\.\d+)?$/);
+  assert.match(result.buildId, new RegExp('^release-' + result.version.replace(/\./g, '\\.') + '-'));
   assert.equal(checkReleaseConfig({ tag: `v${result.version}` }).ok, true);
   assert.equal(checkReleaseConfig({ tag: 'v0.0.0' }).ok, false);
   assert.equal(checkReleaseConfig({ version: '0.0.0' }).ok, false);

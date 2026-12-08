@@ -61,6 +61,9 @@ const PROFILES = {
   'workbuddy-cn': {
     id: 'workbuddy-cn', name: 'WorkBuddy', appName: 'WorkDaddy', packageName: 'WorkDaddy', region: 'cn', kind: 'workbuddy', mode: 'agents',
     appPath: appPath('WorkBuddy'),
+    // Electron 真正的进程是可执行目录里的 WorkBuddy-app.exe（启动桩不响应 CDP）；
+    // 只探测 workbuddy.exe 会把「客户端正在运行」误判成 false。
+    binaryNames: ['WorkBuddy.exe', 'WorkBuddy-app.exe'],
     dataRoot: path.join(home, '.workbuddy'),
     authFile: path.join(extensionAuth, 'workbuddy-desktop.info'),
     sessionDb: path.join(home, '.workbuddy', 'workbuddy.db'),
@@ -74,6 +77,9 @@ const PROFILES = {
     id: 'workbuddy-ai', name: 'WorkBuddy AI', appName: 'WorkDaddy AI', packageName: 'WorkDaddy-AI', region: 'intl', kind: 'workbuddy', mode: 'agents',
     // Windows 安装目录无空格：%LOCALAPPDATA%\Programs\WorkBuddyAI\WorkBuddyAI.exe（PR#8 实机确认）
     appPath: appPath('WorkBuddy AI', 'WorkBuddyAI.exe', 'WorkBuddyAI'),
+    // 国际版安装器进程名可能是 WorkBuddyAI.exe，Electron 实体进程是 WorkBuddyAI-app.exe；
+    // 部分预览版会复用 WorkBuddy-app.exe，一并探测，避免运行状态误判。
+    binaryNames: ['WorkBuddyAI.exe', 'WorkBuddyAI-app.exe', 'WorkBuddy-app.exe'],
     dataRoot: path.join(home, '.workbuddy-ai'),
     authFile: path.join(extensionAuth, 'workbuddy-desktop-ai.info'),
     sessionDb: path.join(home, '.workbuddy-ai', 'workbuddy.db'),
@@ -119,10 +125,18 @@ const PROFILES = {
 function applyWorkBuddyTarget(profile, target) {
   if (!target || !target.configured || !target.binary) return profile;
   if (target.clientType === 'official') {
+    // target.processNames 只列了启动桩（WorkBuddy.exe），真正持有 CDP 与窗口的是
+    // Electron 的 WorkBuddy-app.exe。把 profile 自带的实体进程名并进来，
+    // 否则 client.running 永远是 false（还会连带影响「客户端退出后自停」判断）。
+    const processNames = Array.from(new Set([
+      ...(target.processNames || []),
+      path.basename(target.binary),
+      ...(profile.binaryNames || []),
+    ].filter(Boolean)));
     return {
       ...profile,
       appPath: target.binary,
-      binaryNames: target.processNames || [path.basename(target.binary)],
+      binaryNames: processNames,
       cdp: target.cdp || { mode: 'argument' },
       configuredTarget: true,
       customTarget: false,

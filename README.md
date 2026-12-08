@@ -6,7 +6,7 @@ WorkBuddy 桌面端增强助手 workdaddy 修复更新分支：多账号独立�
 
 - 项目仓库：https://github.com/M87shaonv/workdaddy-M87
 - 上游状态：原上游仓库已不可用，本仓库为独立维护分支。
-- 当前版本：`5.2.0.5`（`DAEMON_BUILD_ID = release-5.2.0.5-update-progress-resume`）
+- 当前版本：`5.2.0.6`（`DAEMON_BUILD_ID = release-5.2.0.6-lifecycle-and-install-progress`）
 - 源码目录：`scripts/`（纯 Node.js / 浏览器 JavaScript，无构建期打包）
 - 平台：Windows 10/11（当前维护重点）；macOS / Linux 脚本保留
 
@@ -35,6 +35,9 @@ WorkBuddy 桌面端增强助手 workdaddy 修复更新分支：多账号独立�
 - 修复更新包选择与校验：按安装形态严格匹配 `Setup.exe` / `Portable.zip`，版本号支持四段（如 `5.2.0.5`）；所有更新源都必须提供可信 SHA-256，缺哈希时停止更新
 - 修复安装失败后界面长期停在「安装中…」：按安装脚本日志回执判定结果，失败立即提示原因，超时给出上限
 - 本地 API 认证收紧：重启客户端同样需要本地 token
+- 修复退出客户端后 `node.exe` 长期驻留：daemon 现在记录退出意图，watchdog 不再无条件拉起；客户端完全退出 2 分钟后自动收尾（`WORKDADDY_CLIENT_EXIT_STOP_MS` 可调，设为 0 关闭），面板「关于」页也提供「停止后台服务」
+- 修复客户端实际在运行时被误判为未运行：Electron 实体进程 `WorkBuddy-app.exe` / `WorkBuddyAI-app.exe` 未纳入进程探测，导致 `client.running` 恒为 false
+- 更新进度补齐：下载阶段按磁盘字节真实推进，服务端未给总大小时使用不确定动画；安装阶段按 `apply-update.ps1` 的 `STAGE` 回执显示停止/备份/写入/启动/校验各步百分比；PowerShell 防休眠进程随 daemon 退出，不再残留阻止休眠
 
 ## 开发与构建
 
@@ -49,7 +52,7 @@ node --check scripts/win-launcher.js
 powershell -File scripts/build-windows-native.ps1
 
 # Windows 安装包（需要 Git Bash、Inno Setup、Python，详见脚本参数）
-powershell -File scripts/build-win-release.ps1 -Version 5.2.0.5
+powershell -File scripts/build-win-release.ps1 -Version 5.2.0.6
 ```
 
 运行数据默认位于 `%APPDATA%\WorkDaddy`，账号备份位于其 `accounts/` 子目录；这些数据不属于源码，已被 `.gitignore` 排除。
