@@ -609,7 +609,7 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
 const DAEMON_VERSION = '5.2.0.4';
-const DAEMON_BUILD_ID = 'release-5.2.0.4-shared-pool-hardening';
+const DAEMON_BUILD_ID = 'release-5.2.0.4-update-apply-guard';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
@@ -1482,6 +1482,45 @@ function applyUpdateWindows() {
   return updateApplyPromise;
 }
 
+// apply-update.ps1 在独立进程树里跑，daemon 拿不到它的退出码（脚本成功时会直接把
+// daemon 杀掉）。所以用安装日志做回执：出现 `FAILED attempt=<id>` 就立刻把状态
+// 置为 error，避免面板永远停在「安装中…」；出现 `done attempt=<id>` 说明替换完成，
+// 此时 daemon 正在被结束，不再改状态。
+function watchApplyOutcome(attemptId, applyLogPath) {
+  if (!attemptId) return;
+  let ticks = 0;
+  const timer = setInterval(() => {
+    ticks += 1;
+    if (ticks > 90 || updateState.status !== 'installing' || updateState.attemptId !== attemptId) {
+      clearInterval(timer);
+      return;
+    }
+    let tail = '';
+    try {
+      const text = fs.readFileSync(applyLogPath, 'utf8');
+      tail = text.slice(-8192);
+    } catch (_) {
+      return;
+    }
+    if (tail.includes('FAILED attempt=' + attemptId)) {
+      clearInterval(timer);
+      const line = tail.split(/\r?\n/).reverse().find((item) => item.includes('FAILED attempt=' + attemptId)) || '';
+      const reason = (line.split('error=')[1] || '').trim() || '安装脚本执行失败';
+      updateState.status = 'error';
+      updateState.error = reason;
+      updateState.message = '安装失败：' + reason;
+      log('[update] apply-update.ps1 报告失败 attempt=' + attemptId + ': ' + reason);
+      updateDebug('apply-script-failed', { attemptId, error: reason });
+      return;
+    }
+    if (tail.includes('done attempt=' + attemptId)) {
+      clearInterval(timer);
+      updateDebug('apply-script-done', { attemptId });
+    }
+  }, 2000);
+  if (timer.unref) timer.unref();
+}
+
 async function applyUpdateWindowsInternal() {
   if (!updateState.downloaded || !updateState.verified || !updateState.packagePath) {
     updateState.status = 'error';
@@ -1496,11 +1535,29 @@ async function applyUpdateWindowsInternal() {
     updateState.message = '更新包不存在';
     throw new Error(updateState.error);
   }
-  if (!updateState.assetSha256 || !verifySha256(packagePath, updateState.assetSha256)) {
-    updateState.status = 'error';
-    updateState.error = '安装前复核 SHA-256 失败，已停止安装';
-    updateState.message = '更新包校验失败';
-    throw new Error(updateState.error);
+  // 安装前复核哈希：只有发布确实给了哈希时才要求一致。Gitee 镜像 / 未附带
+  // SHA256SUMS 的发布在下载阶段已按「无哈希则放行」处理，这里如果继续用
+  // 空哈希否决，就会出现「下载成功、校验通过、却永远装不上」的死循环。
+  const expectedSha = /\b[a-f0-9]{64}\b/i.test(String(updateState.assetSha256 || ''))
+    ? String(updateState.assetSha256).trim().toLowerCase()
+    : null;
+  if (expectedSha) {
+    if (!verifySha256(packagePath, expectedSha)) {
+      updateState.status = 'error';
+      updateState.error = '安装前复核 SHA-256 失败，已停止安装';
+      updateState.message = '更新包校验失败';
+      throw new Error(updateState.error);
+    }
+  } else {
+    let packageSize = 0;
+    try { packageSize = fs.statSync(packagePath).size; } catch (_) {}
+    if (!packageSize) {
+      updateState.status = 'error';
+      updateState.error = '已校验的更新包为空文件，已停止安装';
+      updateState.message = '更新包内容异常';
+      throw new Error(updateState.error);
+    }
+    log('[update] 发布未提供 SHA-256，安装前跳过哈希复核 pack=' + path.basename(packagePath));
   }
   // 复用安装目录内已有的 apply-update.ps1：停止 watchdog/客户端、替换文件、
   // 启动新版并验证，失败时回滚。daemon 不直接剪切安装目录。
@@ -1597,6 +1654,9 @@ async function applyUpdateWindowsInternal() {
         packagePath,
         appDir: WORKDADDY_DIR_WIN,
       });
+      // 脚本失败时不会替换 daemon，必须靠安装日志回执把状态切成 error，
+      // 否则面板会一直显示「安装中…」，用户只能反复点、看不到任何原因。
+      watchApplyOutcome(attempt.id, path.join(UPDATE_DIR, 'apply.log'));
       resolve();
     });
   });
@@ -1626,12 +1686,22 @@ function selectUpdateAsset(source, rel) {
   );
   const packageName = PROFILE.packageName || ({'workbuddy-cn':'WorkDaddy','workbuddy-ai':'WorkDaddy-AI','codebuddy-cn':'CodeDaddy-CN','codebuddy-intl':'CodeDaddy'})[PROFILE.id];
   if (!packageName) return null;
-  const matches = (asset, suffix) => asset.name.startsWith(packageName + '-') &&
-    new RegExp('^' + packageName + '-' + suffix + '$', 'i').test(asset.name);
-  return IS_WIN
-    ? (assets.find(a=>matches(a, 'Setup-\\d+\\.\\d+\\.\\d+\\.exe')) ||
-       assets.find(a=>matches(a, '\\d+\\.\\d+\\.\\d+-win64\\.zip')) || null)
-    : (assets.find(a=>matches(a, '\\d+\\.\\d+\\.\\d+\\.dmg')) || null);
+  const escape = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // 版本号可能是 x.y.z 也可能是 x.y.z.w（本项目长期是四段），`\d+\.\d+\.\d+\.exe`
+  // 这类三段的写法会匹配不到 Setup-5.2.0.4.exe，直接表现为「发现新版本但没有适用
+  // 的安装包」。这里统一用 (?:\d+){2,4} 覆盖三/四段版本。
+  const assetPattern = (suffix, ext) => new RegExp(
+    '^' + escape(packageName) + '-' + suffix + '\\d+(?:\\.\\d+){2,3}\\.' + ext + '$', 'i'
+  );
+  const setupRe = assetPattern('Setup-', 'exe');
+  const portableRe = assetPattern('Portable-', 'zip');
+  const dmgRe = assetPattern('', 'dmg');
+  // 安装版只吃 Setup.exe，便携版只吃 Portable.zip：两者互换都会把安装形态改掉
+  // （安装版被换成便携目录、便携版被再装一份），宁可提示「没有适用的安装包」。
+  if (!IS_WIN) return assets.find((a) => dmgRe.test(a.name)) || null;
+  return IS_PORTABLE_WIN
+    ? (assets.find((a) => portableRe.test(a.name)) || null)
+    : (assets.find((a) => setupRe.test(a.name)) || null);
 }
 
 function makeUpdateCandidate(source, rel, order) {

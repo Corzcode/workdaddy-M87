@@ -13582,7 +13582,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!btn || !card) return;
       btn.disabled = true;
       btn.textContent = '下载中…';
-      if (prog) { prog.innerHTML = ''; prog._wbsLastLog = ''; appendUpdateLog(prog, '正在准备更新…'); }
+      if (prog) { prog.innerHTML = ''; prog._wbsLastLog = ''; prog._wbsInstallReadyShown = false; appendUpdateLog(prog, '正在准备更新…'); }
       api('/api/update-download', { method: 'POST' }).then(function (d) {
         if (!d.ok) throw new Error(d.error || '下载失败');
         return pollUpdateProgress(prog, btn, card);
@@ -13597,6 +13597,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 下载并校验完成后不自动安装：需用户再点一次「安装新版本」，
     // 由 /api/update-apply 调用 apply-update.ps1 完成替换。
     function showWindowsInstallReady(prog, btn, card, onInstall) {
+      // 每个下载结果只提示一次：否则每秒一次的状态轮询会不断重置按钮并重复刷日志，
+      // 用户看到的就成了「已校验 → 启动安装 → 已校验」的死循环。
+      if (prog) {
+        if (prog._wbsInstallReadyShown) return;
+        prog._wbsInstallReadyShown = true;
+      }
       appendUpdateLog(prog, '更新包已校验，点击「安装新版本」继续。');
       var bar = card ? card.querySelector('#wbs-update-bar') : null;
       var barFill = bar ? bar.querySelector('#wbs-update-bar-fill') : null;
@@ -13627,6 +13633,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var rebooting = false;
         var rebootElapsed = 0;
         var applyStarted = false;
+        var applyRequestedAt = 0;
         var lastStatus = null;
         var bar = card ? card.querySelector('#wbs-update-bar') : null;
         var barFill = bar ? bar.querySelector('#wbs-update-bar-fill') : null;
@@ -13641,10 +13648,35 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (bar) bar.style.display = '';
           if (barFill) barFill.style.width = pct + '%';
         }
+        // fireApply / enterRebootWait 必须定义在这里（Promise 作用域）而不是轮询回调内部：
+        // 按钮 onclick 走的是 startConfirmedInstall，它在轮询回调作用域之外，
+        // 一旦把这两个函数写在 setInterval 回调里，点击安装就会抛
+        // ReferenceError: fireApply is not defined——面板看起来毫无反应、反复提示
+        // 「更新包已校验」，安装流程一次都不会真正启动（apply.log 也不会生成）。
+        function fireApply() {
+          if (rebooting || applyStarted) return;
+          applyStarted = true;
+          api('/api/update-apply', { method: 'POST' }).then(function (r) {
+            if (r && r.ok) { enterRebootWait(); }
+            else { clearInterval(timer); reject(new Error(formatUpdateFailure(r, '安装失败'))); }
+          }).catch(function (e2) {
+            var msg = String((e2 && e2.message) || e2);
+            if (/ECONNREFUSED|Failed to fetch|NetworkError|load failed/i.test(msg)) { enterRebootWait(); }
+            else { clearInterval(timer); reject(new Error(formatUpdateFailure(e2, '安装失败'))); }
+          });
+        }
+        function enterRebootWait() {
+          if (rebooting) return;
+          rebooting = true;
+          rebootElapsed = 0;
+          renderRebootUi();
+          if (btn) btn.textContent = '重启中…';
+        }
         function startConfirmedInstall() {
           if (applyStarted || rebooting) return;
           if (btn) { btn.disabled = true; btn.textContent = '安装中…'; }
           appendUpdateLog(prog, '正在启动安装程序…');
+          applyRequestedAt = Date.now();
           fireApply();
         }
         var timer = setInterval(function () {
@@ -13654,6 +13686,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             if (!s) throw new Error('status-empty');
             lastStatus = s;
             if (rebooting) {
+              // 安装脚本失败时 daemon 不会重启，只会把状态切成 error（daemon 侧按
+              // apply.log 回执判定）。这里必须立刻收尾，否则要干等到 120 秒超时。
+              if (s.status === 'error' && s.error) {
+                clearInterval(timer);
+                var installFailed = new Error(formatUpdateFailure(s, '安装失败'));
+                installFailed.payload = s;
+                if (btn) { btn.disabled = true; btn.textContent = '安装未生效'; }
+                reject(installFailed);
+                return;
+              }
               if (rebootElapsed > 120000) {
                 clearInterval(timer);
                 var timeoutError = new Error('新版本服务在 120 秒内未恢复');
@@ -13687,6 +13729,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               // Windows 安装由 apply-update.ps1 接管；继续轮询，daemon 被替换后
               // 连接失败会进入重启等待，新版本就绪后以实际版本收尾。
               if (WBS_PLATFORM === 'win32') {
+                // 安装脚本接管但长时间不退出：给出上限，避免面板一直「安装中…」。
+                if (applyRequestedAt && Date.now() - applyRequestedAt > 180000) {
+                  clearInterval(timer);
+                  var installTimeout = new Error('安装超过 180 秒仍未完成，请查看安装日志或手动运行安装包');
+                  installTimeout.payload = s;
+                  if (btn) { btn.disabled = true; btn.textContent = '安装超时'; }
+                  reject(installTimeout);
+                  return;
+                }
                 appendUpdateLog(prog, s.message || '正在安装新版本…');
                 if (btn) { btn.disabled = true; btn.textContent = '安装中…'; }
               } else {
@@ -13701,8 +13752,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               reject(statusError);
             } else if (st === 'idle' && s.downloaded) {
               if (WBS_PLATFORM === 'win32') {
+                // 已经点过安装、状态却回到「已下载」：说明 apply-update.ps1 没有接管
+                // （常见于脚本被安全软件拦截、安装目录无写权限、更新包缺少必要文件）。
+                // 此时必须先报错，否则按钮会被反复重建，用户点一次刷一次日志，形成死循环。
+                if (applyStarted) {
+                  if (!applyRequestedAt || Date.now() - applyRequestedAt < 8000) return;
+                  clearInterval(timer);
+                  var staleError = new Error('安装脚本未接管更新：服务仍在旧版本上运行，请查看安装日志后重试');
+                  staleError.payload = s;
+                  if (btn) { btn.disabled = true; btn.textContent = '安装未生效'; }
+                  reject(staleError);
+                  return;
+                }
                 // 不自动安装：下载校验成功后等用户确认，再调用 apply-update.ps1。
-                if (!applyStarted) showWindowsInstallReady(prog, btn, card, startConfirmedInstall);
+                showWindowsInstallReady(prog, btn, card, startConfirmedInstall);
               } else {
                 appendUpdateLog(prog, '下载完成，准备安装…');
                 fireApply();
@@ -13716,27 +13779,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             if (rebooting) { rebootElapsed += 1000; renderRebootUi(); return; }
             clearInterval(timer); reject(new Error(formatUpdateFailure(e, '更新失败')));
           });
-
-          function fireApply() {
-            if (rebooting || applyStarted) return;
-            applyStarted = true;
-            api('/api/update-apply', { method: 'POST' }).then(function (r) {
-              if (r && r.ok) { enterRebootWait(); }
-              else { clearInterval(timer); reject(new Error(formatUpdateFailure(r, '安装失败'))); }
-            }).catch(function (e2) {
-              var msg = String((e2 && e2.message) || e2);
-              if (/ECONNREFUSED|Failed to fetch|NetworkError|load failed/i.test(msg)) { enterRebootWait(); }
-              else { clearInterval(timer); reject(new Error(formatUpdateFailure(e2, '安装失败'))); }
-            });
-          }
-
-          function enterRebootWait() {
-            if (rebooting) return;
-            rebooting = true;
-            rebootElapsed = 0;
-            renderRebootUi();
-            if (btn) btn.textContent = '重启中…';
-          }
         }, 1000);
       });
     }
