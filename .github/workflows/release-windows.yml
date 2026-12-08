@@ -2,22 +2,31 @@ name: Windows Release
 
 on:
   push:
+    branches:
+      - '**'
     tags:
       - 'v*'
+  pull_request:
   workflow_dispatch:
+    inputs:
+      force_release:
+        description: '即使该版本已发布，也重新构建并覆盖 Release 资产'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: windows-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build Setup.exe and Portable ZIP
+  verify:
+    name: Verify syntax, version and tests
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
@@ -35,11 +44,6 @@ jobs:
         with:
           go-version: '1.24.x'
           cache: false
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
 
       - name: Check tracked JavaScript syntax
         shell: pwsh
@@ -64,7 +68,7 @@ jobs:
           node @versionArgs
           if ($LASTEXITCODE -ne 0) { throw 'tag/daemon/README/build ID 版本一致性检查失败' }
 
-      - name: Run tests
+      - name: Run unit tests
         shell: pwsh
         run: |
           $files = @(Get-ChildItem -LiteralPath scripts/test -Filter '*.test.js' -File |
@@ -76,10 +80,8 @@ jobs:
       - name: Run launcher (Go) unit tests
         shell: pwsh
         run: |
-          # 仓库没有 go.mod，必须用 GOPATH 模式，否则 go 直接报 cannot find main module。
           if (-not (Test-Path -LiteralPath scripts/windows-native/main_test.go -PathType Leaf)) {
-            Write-Host '未找到 Go 测试，跳过'
-            exit 0
+            throw '未找到 Go 启动器测试，拒绝零测试发布'
           }
           $env:GO111MODULE = 'off'
           Push-Location -LiteralPath scripts/windows-native
@@ -90,18 +92,96 @@ jobs:
             Pop-Location
           }
 
-      - name: Resolve release version
-        id: version
+  release:
+    name: Build and publish
+    needs: verify
+    if: |
+      (github.event_name == 'push' && github.ref == 'refs/heads/master') ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master')
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    concurrency:
+      group: windows-release-publish
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Decide whether this push publishes a release
+        id: plan
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $source = Get-Content -LiteralPath scripts/daemon.js -Raw -Encoding UTF8
           $match = [regex]::Match($source, "const DAEMON_VERSION = '([^']+)'")
           if (-not $match.Success) { throw 'daemon.js 中找不到 DAEMON_VERSION' }
           $version = $match.Groups[1].Value
+          $tag = "v$version"
+
+          $versionArgs = @('scripts/check-release-config.js', '--version', $version)
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -ne $tag) {
+              throw "推送的 tag 与 daemon 版本不一致: $env:GITHUB_REF_NAME != $tag"
+            }
+            $versionArgs += @('--tag', $env:GITHUB_REF_NAME)
+          }
+          node @versionArgs
+          if ($LASTEXITCODE -ne 0) { throw '版本一致性检查失败' }
+
+          git fetch --tags --force --quiet
+          $tagExists = [bool](git tag --list $tag)
+          $assetCount = -1
+          if ($tagExists) {
+            $json = & gh release view $tag --json assets 2>&1
+            if ($LASTEXITCODE -eq 0) {
+              $assetCount = @(($json | Out-String | ConvertFrom-Json).assets).Count
+            } else {
+              Write-Host "tag $tag 存在但没有可用 Release，将重新构建: $json"
+            }
+          }
+
+          $force = '${{ inputs.force_release }}' -eq 'true'
+          $plan = node scripts/release-plan.js `
+            --version $version `
+            --tag-exists $tagExists.ToString().ToLowerInvariant() `
+            --asset-count $assetCount `
+            --force $force.ToString().ToLowerInvariant()
+          if ($LASTEXITCODE -ne 0) { throw '发布判定失败' }
+          $map = @{}
+          foreach ($line in $plan) {
+            $pair = $line -split '=', 2
+            if ($pair.Count -eq 2) { $map[$pair[0]] = $pair[1] }
+          }
           "version=$version" >> $env:GITHUB_OUTPUT
-          Write-Host "Release version: $version"
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "release=$($map['release'])" >> $env:GITHUB_OUTPUT
+          Write-Host "版本 $version；tag 存在=$tagExists；Release 资产=$assetCount；判定=$($map['release'])（$($map['reason'])）"
 
       - name: Ensure Inno Setup 6
+        if: steps.plan.outputs.release == 'true'
         shell: pwsh
         run: |
           $candidates = @(
@@ -119,6 +199,7 @@ jobs:
           Write-Host "ISCC: $iscc"
 
       - name: Build installer and portable ZIP
+        if: steps.plan.outputs.release == 'true'
         shell: pwsh
         run: |
           $python = (Get-Command python.exe -ErrorAction Stop).Source
@@ -136,7 +217,7 @@ jobs:
           if (-not $iscc) { throw '未找到 Inno Setup 6 的 ISCC.exe' }
 
           ./scripts/build-win-release.ps1 `
-            -Version '${{ steps.version.outputs.version }}' `
+            -Version '${{ steps.plan.outputs.version }}' `
             -GitBashPath $bash `
             -PythonPath $python `
             -GoPath $go `
@@ -144,10 +225,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "构建失败（退出码 $LASTEXITCODE）" }
 
       - name: Generate SHA256SUMS.txt
+        if: steps.plan.outputs.release == 'true'
         shell: pwsh
         run: |
           $dir = Join-Path $env:GITHUB_WORKSPACE 'release\windows'
-          $version = '${{ steps.version.outputs.version }}'
+          $version = '${{ steps.plan.outputs.version }}'
           $packages = @(
             Get-ChildItem -LiteralPath $dir -File -Filter "*-Setup-$version.exe"
             Get-ChildItem -LiteralPath $dir -File -Filter "*-Portable-$version.zip"
@@ -164,9 +246,10 @@ jobs:
           Get-Content -LiteralPath $out
 
       - name: Upload build artifacts
+        if: steps.plan.outputs.release == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: WorkDaddy-Windows-${{ steps.version.outputs.version }}
+          name: WorkDaddy-Windows-${{ steps.plan.outputs.version }}
           if-no-files-found: error
           retention-days: 14
           path: |
@@ -175,11 +258,15 @@ jobs:
             release/windows/SHA256SUMS.txt
 
       - name: Publish GitHub Release
-        if: github.ref_type == 'tag'
+        if: steps.plan.outputs.release == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.plan.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: WorkDaddy ${{ steps.plan.outputs.version }}
           generate_release_notes: true
           fail_on_unmatched_files: true
+          overwrite_files: true
           files: |
             release/windows/*-Setup-*.exe
             release/windows/*-Portable-*.zip

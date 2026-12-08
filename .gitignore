@@ -33,3 +33,7 @@ scripts/WorkDaddy.ico
 # GitHub Actions 工作流需要纳入版本控制
 !.github/
 !.github/**
+
+# 推送前钩子（pre-push 执行版本检查与单元测试）
+!.githooks/
+!.githooks/**

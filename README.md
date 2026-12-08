@@ -56,12 +56,26 @@ powershell -File scripts/build-win-release.ps1 -Version 5.2.0.5
 
 `scripts/node_modules/ws` 是运行时唯一内置依赖（MIT），为保持仓库可直接运行而保留；新增依赖时请同时提交 `package.json` 与锁文件。
 
-测试文件（`scripts/test/*.test.js`）纳入版本控制。发布前运行版本一致性检查与单元测试；任一检查失败都会阻断发布：
+测试文件（`scripts/test/*.test.js`）纳入版本控制。每次推送与 PR 都会执行版本一致性检查、全部单元测试和 Go 启动器测试；任一失败都不会构建新包：
 
 ```bash
 node scripts/check-release-config.js
 node --test scripts/test/*.test.js
 ```
+
+推送前可在本地启用同一套门禁，测试不通过会直接中止 `git push`：
+
+```bash
+git config core.hooksPath .githooks
+```
+
+### 发布流程
+
+- 推送任意分支或发起 PR：只做校验，不产出安装包。
+- 推送到 `master` 时，若 `scripts/daemon.js` 的 `DAEMON_VERSION` 对应的 `v<版本>` 标签尚不存在，自动构建 4 个产品 × Setup/Portable 共 8 个包与 `SHA256SUMS.txt`，并发布 GitHub Release。
+- 同一版本重复推送：Release 已完整（9 个资产）时跳过构建，只跑校验。
+- 需要重建同一版本：手动运行 `Windows Release` 工作流并勾选 `force_release`。
+- 版本号必须与 README、`DAEMON_BUILD_ID` 同步，否则校验阶段直接失败。
 
 ## 许可
 

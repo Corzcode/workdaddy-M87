@@ -1,0 +1,28 @@
+#!/bin/sh
+# 推送前门禁：版本一致性 + 全部单元测试，任一失败即中止推送。
+# 启用：git config core.hooksPath .githooks
+# 紧急绕过：git push --no-verify（会跳过本检查，不建议）。
+set -u
+
+root=$(git rev-parse --show-toplevel) || exit 1
+cd "$root" || exit 1
+
+echo '[pre-push] 版本一致性检查…'
+if ! node scripts/check-release-config.js; then
+  echo '[pre-push] 版本检查失败，已阻止推送。' >&2
+  exit 1
+fi
+
+set -- scripts/test/*.test.js
+if [ ! -f "$1" ]; then
+  echo '[pre-push] 未找到 scripts/test/*.test.js，拒绝零测试推送。' >&2
+  exit 1
+fi
+
+echo "[pre-push] 运行 $# 个测试文件…"
+if ! node --test --test-reporter=dot "$@"; then
+  echo '[pre-push] 单元测试失败，已阻止推送。' >&2
+  exit 1
+fi
+
+echo '[pre-push] 全部检查通过。'

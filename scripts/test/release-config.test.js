@@ -7,6 +7,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const test = require('node:test');
 const { checkReleaseConfig } = require('../check-release-config.js');
+const { planRelease, EXPECTED_ASSETS } = require('../release-plan.js');
 
 const ROOT = path.resolve(__dirname, '../..');
 const PROFILES = ['workbuddy-cn', 'workbuddy-ai', 'codebuddy-cn', 'codebuddy-intl'];
@@ -163,6 +164,62 @@ test('workflow and ignore rules enforce non-empty tests and tracked JS syntax ch
   assert.doesNotMatch(ignore, /^scripts\/test\/$/m);
   assert.match(ignore, /^!\.github\/$/m);
   assert.match(ignore, /^!\.github\/\*\*$/m);
+});
+
+test('release plan builds on a version bump and skips an already published version', () => {
+  assert.equal(EXPECTED_ASSETS, 9);
+  assert.deepEqual(planRelease({ version: '5.2.0.5', tagExists: false, assetCount: -1 }), {
+    release: true,
+    reason: 'version-changed',
+  });
+  assert.deepEqual(planRelease({ version: '5.2.0.5', tagExists: true, assetCount: 8 }), {
+    release: true,
+    reason: 'incomplete-assets',
+  });
+  assert.deepEqual(planRelease({ version: '5.2.0.5', tagExists: true, assetCount: 9 }), {
+    release: false,
+    reason: 'already-released',
+  });
+  assert.deepEqual(planRelease({ version: '5.2.0.5', tagExists: true, assetCount: 9, force: true }), {
+    release: true,
+    reason: 'forced',
+  });
+  assert.throws(() => planRelease({ version: '', tagExists: true, assetCount: 9 }), /版本号无效/);
+});
+
+test('release plan CLI emits a machine-readable decision', () => {
+  const result = spawnSync(process.execPath, [
+    'scripts/release-plan.js',
+    '--version', '5.2.0.5',
+    '--tag-exists', 'false',
+    '--asset-count', '-1',
+  ], { cwd: ROOT, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^release=true$/m);
+  assert.match(result.stdout, /^reason=version-changed$/m);
+});
+
+test('workflow verifies every push and publishes only version changes', () => {
+  const workflow = source('.github/workflows/release-windows.yml');
+  assert.match(workflow, /^  push:\r?\n    branches:\r?\n      - '\*\*'/m);
+  assert.match(workflow, /^  pull_request:/m);
+  assert.match(workflow, /^  verify:/m);
+  assert.match(workflow, /needs: verify/);
+  assert.match(workflow, /github\.ref == 'refs\/heads\/master'/);
+  assert.match(workflow, /node scripts\/release-plan\.js/);
+  assert.match(workflow, /gh release view \$tag --json assets/);
+  assert.match(workflow, /tag_name: \$\{\{ steps\.plan\.outputs\.tag \}\}/);
+  assert.match(workflow, /if: steps\.plan\.outputs\.release == 'true'/);
+});
+
+test('pre-push hook blocks pushes when version or tests fail', () => {
+  const hook = source('.githooks/pre-push');
+  assert.match(hook, /node scripts\/check-release-config\.js/);
+  assert.match(hook, /node --test --test-reporter=dot/);
+  assert.match(hook, /exit 1/);
+  const ignore = source('.gitignore');
+  assert.match(ignore, /^!\.githooks\/$/m);
+  assert.match(ignore, /^!\.githooks\/\*\*$/m);
 });
 
 test('build entry points run the release version checker', () => {
