@@ -157,4 +157,12 @@ test('manual Setup keeps a pre-install backup and restores it on incomplete inst
   assert.match(installer, /RenameFile\(AppDir, FailedDir\)/);
   assert.match(installer, /PruneSetupBackups\(\)/);
   assert.equal((installer.match(/procedure CurStepChanged\(/g) || []).length, 1);
+  // Inno Pascal Script 的 FindFirst 只有 (FileName, var FindRec) 两个参数，
+  // 目录属性常量是 FILE_ATTRIBUTE_DIRECTORY；写成 Delphi 的 faDirectory 会编译失败。
+  assert.doesNotMatch(installer, /faDirectory/);
+  assert.match(installer, /FindFirst\(ParentDir \+ '\\' \+ Prefix, FindRec\)/);
+  assert.match(installer, /FILE_ATTRIBUTE_DIRECTORY/);
+  // GetDateTimeString 的分隔符是 Char，空字符串会在编译期报类型错误，必须用 #0。
+  assert.doesNotMatch(installer, /GetDateTimeString\('yyyymmddhhnnss', '', ''\)/);
+  assert.equal((installer.match(/procedure DeinitializeSetup\(/g) || []).length, 1);
 });

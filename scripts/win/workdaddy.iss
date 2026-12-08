@@ -700,11 +700,11 @@ begin
   ParentDir := ExtractFileDir(SetupBackupDir);
   Prefix := ExtractFileName(ExpandConstant('{app}')) + '.setup-backup-*';
   CurrentName := ExtractFileName(SetupBackupDir);
-  if FindFirst(ParentDir + '\' + Prefix, faDirectory, FindRec) then
+  if FindFirst(ParentDir + '\' + Prefix, FindRec) then
   begin
     try
       repeat
-        if (FindRec.Name <> CurrentName) and ((FindRec.Attributes and faDirectory) <> 0) then
+        if (FindRec.Name <> CurrentName) and ((FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) then
           DelTree(ParentDir + '\' + FindRec.Name, True, True, True);
       until not FindNext(FindRec);
     finally
@@ -1025,7 +1025,7 @@ begin
   AppDir := ExpandConstant('{app}');
   if DirExists(AppDir) then
   begin
-    BackupStamp := GetDateTimeString('yyyymmddhhnnss', '', '');
+    BackupStamp := GetDateTimeString('yyyymmddhhnnss', #0, #0);
     SetupBackupDir := AppDir + '.setup-backup-' + BackupStamp;
     while DirExists(SetupBackupDir) do
       SetupBackupDir := SetupBackupDir + '-new';
@@ -1079,7 +1079,7 @@ begin
     AppDir := ExpandConstant('{app}');
     if DirExists(AppDir) then
     begin
-      BackupStamp := GetDateTimeString('yyyymmddhhnnss', '', '');
+      BackupStamp := GetDateTimeString('yyyymmddhhnnss', #0, #0);
       FailedDir := AppDir + '.setup-failed-' + BackupStamp;
       while DirExists(FailedDir) do
         FailedDir := FailedDir + '-new';
