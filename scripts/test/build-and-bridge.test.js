@@ -144,7 +144,17 @@ test('原生启动器用目录模式编译并带图标资源，便携版 EXE 不
   assert.ok(syso.includes(Buffer.from('.rsrc')), 'rsrc.syso 必须包含 .rsrc 段');
 
   // 图标换过但 syso 忘了重新生成时，EXE 会显示旧图标：用最大一帧做指纹比对。
-  const ico = fs.readFileSync(path.join(root, 'WorkDaddy.ico'));
+  // scripts/WorkDaddy.ico 是构建产物（.gitignore 已排除），干净 clone / CI 只有
+  // 仓库内置的版本图标，必须按 build-win-zip.sh 的顺序回退，否则 CI 直接 ENOENT。
+  const iconCandidates = [
+    path.join(root, '..', 'release', 'WorkDaddy.ico'),
+    path.join(root, 'WorkDaddy.ico'),
+    path.join(root, 'WorkDaddy-1.2.23.ico'),
+  ];
+  const iconPath = iconCandidates.find((file) => fs.existsSync(file));
+  assert.ok(iconPath, '找不到图标源：release/WorkDaddy.ico、scripts/WorkDaddy.ico、scripts/WorkDaddy-1.2.23.ico 均不存在');
+  const iconLabel = path.relative(path.join(root, '..'), iconPath).split(path.sep).join('/');
+  const ico = fs.readFileSync(iconPath);
   const frames = ico.readUInt16LE(4);
   let best = null;
   for (let i = 0; i < frames; i += 1) {
@@ -153,9 +163,9 @@ test('原生启动器用目录模式编译并带图标资源，便携版 EXE 不
     const offset = ico.readUInt32LE(at + 12);
     if (!best || size > best.size) best = { size, offset };
   }
-  assert.ok(best && best.size > 0, 'WorkDaddy.ico 里没有可用帧');
+  assert.ok(best && best.size > 0, iconLabel + ' 里没有可用帧');
   assert.ok(
     syso.includes(ico.subarray(best.offset, best.offset + best.size)),
-    'rsrc.syso 与 WorkDaddy.ico 不一致：换图标后要重新生成（rsrc -ico WorkDaddy.ico -o windows-native/rsrc.syso）'
+    'rsrc.syso 与 ' + iconLabel + ' 不一致：换图标后要重新生成（rsrc -ico <icon> -o windows-native/rsrc.syso）'
   );
 });
