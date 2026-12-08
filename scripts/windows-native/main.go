@@ -805,6 +805,28 @@ func inspectExactProcess(pid int, expectedPath string, label string) (bool, int,
 	}
 	actual := queryProcessPath(uint32(pid))
 	if actual == "" {
+		// A privileged/protected process keeps its handle openable but its image path
+		// unreadable: QueryFullProcessImageName fails with ERROR_ACCESS_DENIED, so an
+		// elevated launcher never reaches openProcess's access-denied branch while a
+		// standard user always does. Both callers must reach the same verdict for the
+		// same stale PID file, hence one shared snapshot check: a different process name
+		// proves a recycled PID (ignore it), a matching or unknown name stays fail-closed.
+		unverifiable := func(cause error) (bool, int, error) {
+			records, snapshotErr := enumerateProcesses()
+			if snapshotErr != nil {
+				return false, exitFailure, fmt.Errorf("PID %d process snapshot failed: %w", pid, snapshotErr)
+			}
+			for _, record := range records {
+				if record.PID != uint32(pid) {
+					continue
+				}
+				if processNameDiffers(record.Name, expectedPath) {
+					return false, 0, nil
+				}
+				return false, exitAccessDenied, fmt.Errorf("PID %d %s cannot be inspected with the current launcher permissions: %v", pid, label, cause)
+			}
+			return false, 0, nil
+		}
 		// A process can exit between reading the PID file and querying it.
 		handle, err := openProcess(uint32(pid), synchronize)
 		if err != nil {
@@ -812,24 +834,7 @@ func inspectExactProcess(pid int, expectedPath string, label string) (bool, int,
 				return false, 0, nil
 			}
 			if errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
-				records, snapshotErr := enumerateProcesses()
-				if snapshotErr != nil {
-					return false, exitFailure, fmt.Errorf("PID %d process snapshot failed: %w", pid, snapshotErr)
-				}
-				present := false
-				for _, record := range records {
-					if record.PID == uint32(pid) {
-						if processNameDiffers(record.Name, expectedPath) {
-							return false, 0, nil
-						}
-						present = true
-						break
-					}
-				}
-				if !present {
-					return false, 0, nil
-				}
-				return false, exitAccessDenied, fmt.Errorf("PID %d cannot be inspected with the current launcher permissions: %w", pid, err)
+				return unverifiable(err)
 			}
 			return false, exitFailure, err
 		}
@@ -838,7 +843,7 @@ func inspectExactProcess(pid int, expectedPath string, label string) (bool, int,
 		if waitResult == waitObject0 {
 			return false, 0, nil
 		}
-		return false, exitIdentityMismatch, fmt.Errorf("PID %d %s executable path is unavailable", pid, label)
+		return unverifiable(fmt.Errorf("%s executable path is unavailable", label))
 	}
 	if !samePath(actual, expectedPath) {
 		if processNameDiffers(filepath.Base(actual), expectedPath) {
