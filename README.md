@@ -69,6 +69,8 @@ node --test scripts/test/*.test.js
 git config core.hooksPath .githooks
 ```
 
+钩子只依赖 Node；其中构建 staging 测试需要可用的 Python，缺失时会明确跳过，并在 CI 上完整执行。
+
 ### 发布流程
 
 - 推送任意分支或发起 PR：只做校验，不产出安装包。

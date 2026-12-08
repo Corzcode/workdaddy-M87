@@ -12,7 +12,21 @@ const { planRelease, EXPECTED_ASSETS } = require('../release-plan.js');
 const ROOT = path.resolve(__dirname, '../..');
 const PROFILES = ['workbuddy-cn', 'workbuddy-ai', 'codebuddy-cn', 'codebuddy-intl'];
 const PS1_FILES = ['install-win.ps1', 'uninstall-win.ps1', 'apply-update.ps1'];
-const PYTHON = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+// 不同终端的 PATH 差异很大：Windows 上 python 可能是商店占位符，
+// py 启动器反而可用；这里逐个探测，避免钩子因工具缺失误报测试失败。
+function resolvePython() {
+  const candidates = process.env.PYTHON
+    ? [process.env.PYTHON]
+    : (process.platform === 'win32' ? ['python', 'py', 'python3'] : ['python3', 'python']);
+  for (const candidate of candidates) {
+    const probe = spawnSync(candidate, ['-c', 'import sys; sys.exit(0)'], { encoding: 'utf8' });
+    if (probe.status === 0) return candidate;
+  }
+  return null;
+}
+
+const PYTHON = resolvePython();
+const SKIP_NO_PYTHON = '未找到可用的 Python，跳过构建 staging 测试（CI 会执行）';
 
 function source(name) {
   return fs.readFileSync(path.join(ROOT, name), 'utf8');
@@ -61,6 +75,7 @@ test('install/uninstall source defaults use only the build placeholder', () => {
 
 for (const profile of PROFILES) {
   test(`staging replaces the placeholder for ${profile} without changing source`, t => {
+    if (!PYTHON) { t.skip(SKIP_NO_PYTHON); return; }
     const root = temporaryRoot(t);
     const { version } = checkReleaseConfig();
     const { scripts } = seedStaging(root, version);
@@ -84,6 +99,7 @@ for (const profile of PROFILES) {
 }
 
 test('staging rejects a missing placeholder instead of shipping a CN default', t => {
+  if (!PYTHON) { t.skip(SKIP_NO_PYTHON); return; }
   const root = temporaryRoot(t);
   const { version } = checkReleaseConfig();
   const { scripts } = seedStaging(root, version);
@@ -215,7 +231,8 @@ test('workflow verifies every push and publishes only version changes', () => {
 test('pre-push hook blocks pushes when version or tests fail', () => {
   const hook = source('.githooks/pre-push');
   assert.match(hook, /node scripts\/check-release-config\.js/);
-  assert.match(hook, /node --test --test-reporter=dot/);
+  assert.match(hook, /--test-reporter=dot/);
+  assert.match(hook, /node --test \$reporter/);
   assert.match(hook, /exit 1/);
   const ignore = source('.gitignore');
   assert.match(ignore, /^!\.githooks\/$/m);

@@ -7,6 +7,25 @@ set -u
 root=$(git rev-parse --show-toplevel) || exit 1
 cd "$root" || exit 1
 
+# 固定使用 Git 自带的 sh/工具，避免终端里的 PATH 把 bash 解析到 WSL 或其它实现。
+git_exec=$(git --exec-path 2>/dev/null || true)
+if [ -n "$git_exec" ]; then
+  git_root=$(cd "$git_exec/../../.." 2>/dev/null && pwd || true)
+  if [ -n "$git_root" ] && [ -d "$git_root/usr/bin" ]; then
+    PATH="$git_root/usr/bin:$git_root/mingw64/bin:$PATH"
+    export PATH
+  fi
+fi
+
+echo "[pre-push] Node $(node --version 2>/dev/null || echo '未找到')"
+if command -v python >/dev/null 2>&1 && python -c 'import sys' >/dev/null 2>&1; then
+  echo "[pre-push] Python $(python --version 2>&1 | head -n 1)"
+elif command -v py >/dev/null 2>&1 && py -c 'import sys' >/dev/null 2>&1; then
+  echo "[pre-push] Python $(py --version 2>&1 | head -n 1)"
+else
+  echo '[pre-push] 警告：未找到可用的 Python，构建 staging 测试将跳过（CI 仍会完整执行）。' >&2
+fi
+
 echo '[pre-push] 版本一致性检查…'
 if ! node scripts/check-release-config.js; then
   echo '[pre-push] 版本检查失败，已阻止推送。' >&2
@@ -19,10 +38,19 @@ if [ ! -f "$1" ]; then
   exit 1
 fi
 
-echo "[pre-push] 运行 $# 个测试文件…"
-if ! node --test --test-reporter=dot "$@"; then
-  echo '[pre-push] 单元测试失败，已阻止推送。' >&2
-  exit 1
+log="$root/.git/pre-push-tests.log"
+reporter=''
+if node --help 2>&1 | grep -q -- '--test-reporter'; then
+  reporter='--test-reporter=dot'
 fi
 
-echo '[pre-push] 全部检查通过。'
+echo "[pre-push] 运行 $# 个测试文件…"
+# shellcheck disable=SC2086
+if node --test $reporter "$@" >"$log" 2>&1; then
+  tail -n 5 "$log"
+  echo '[pre-push] 全部检查通过。'
+else
+  cat "$log"
+  echo "[pre-push] 单元测试失败，已阻止推送。完整日志: $log" >&2
+  exit 1
+fi
