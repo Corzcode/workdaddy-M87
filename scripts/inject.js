@@ -21449,8 +21449,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     var modelRateLimitObserver = createModelRateLimitObserver({
       discover: function () {
-        return CAPS.accounts && WBS_COMPAT && typeof WBS_COMPAT.findConversationControllers === 'function'
-          ? WBS_COMPAT.findConversationControllers(document) : [];
+        if (!CAPS.accounts || !WBS_COMPAT || typeof WBS_COMPAT.findConversationControllers !== 'function') return [];
+        // CodeDaddy 注入在 IDE workbench，聊天界面是它的 webview（跨进程不可见）。
+        // 没有会话宿主节点时直接返回，避免每 5 秒对整页做一次 fiber 遍历；
+        // IDE 下的限速由 daemon 读取宿主日志补上（capabilities.modelRateLimitSource=ide-log）。
+        if (CAPS.modelRateLimitSource === 'ide-log' &&
+            !document.querySelector('.cr-message-list,.conversation-shell,[data-slate-editor]')) return [];
+        return WBS_COMPAT.findConversationControllers(document);
       },
       record: acRecordModelRateLimit,
       setInterval: setBuildInterval,

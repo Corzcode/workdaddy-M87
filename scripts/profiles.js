@@ -176,6 +176,11 @@ const CAPABILITY_MATRIX = {
       overrides: { 'codebuddy-intl': false },
       reason: 'CodeBuddy 国际版官方未提供签到活动，不能伪造签到入口或成功状态。',
     },
+    modelRateLimitSource: {
+      defaultValue: 'renderer',
+      overrides: { 'codebuddy-cn': 'ide-log', 'codebuddy-intl': 'ide-log' },
+      reason: 'WorkBuddy 的聊天在 renderer 内，限速可以直接从会话 controller 读取；CodeBuddy 的聊天是 IDE 的 vscode-webview，注入页（workbench）发现不到 controller，只能读宿主扩展写在 dataRoot/logs 里的 429 日志。两种来源都写同一张模型限流表，面板展示与刷新行为完全一致。',
+    },
     growthDaily: {
       defaultValue: true,
       overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },
@@ -255,7 +260,7 @@ const BUILD_RUNTIME_FILES = [
   'session-search.js', 'account-identity.js', 'session-copy-error.js',
   'persona.js', 'markdown-preview.js', 'renderer-api-bridge.js', 'account-bridge.js',
   'codebuddy-native.js', 'codebuddy-native-recovery.js', 'codebuddy-session-store.js',
-  'codebuddy-files.js', 'toast-runtime.js', 'toast-options.js', 'primary-account.js',
+  'codebuddy-files.js', 'codebuddy-rate-limit-log.js', 'toast-runtime.js', 'toast-options.js', 'primary-account.js',
   'account-credit-cache.js', 'completion-report.js', 'automation-runtime.js',
   'automation-model.js', 'automation-packages.js', 'automation-compatibility.js',
   'automation-transfer.js', 'automation-discovery.js', 'automation-likes.js',

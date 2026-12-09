@@ -213,6 +213,7 @@ const { buildCreditResourceBody } = require('./credit-resource-queries.js');
 const { fetchUsageSinceAnchor, startOfLocalDay } = require('./credit-request-usage.js');
 const { createCreditHistorySync, historyRange } = require('./credit-history-sync.js');
 const { createCreditUsageStore } = require('./credit-usage-store.js');
+const { createCodeBuddyRateLimitLogWatcher, RATE_LIMIT_REASON_CODE } = require('./codebuddy-rate-limit-log.js');
 const { scanTokenStatsCached, tokenStatsCacheReady } = require('./token-stats.js');
 const { classifyCheckinResult, checkinEndpointsForToken, resolveCheckinIdentity } = require('./checkin-result.js');
 const {
@@ -3754,6 +3755,19 @@ function activeIdePage() {
   return activeIdePages()[0] || null;
 }
 
+// 账号数据（积分/签到/模型限流）变化后主动通知面板。
+// CodeDaddy 的主 CDP 常未连接，完整面板挂在 workbench（idePages）；
+// 只发主连接会让 IDE 里的面板一直停在旧快照，所以两条通道都要覆盖。
+function notifyAccountsUpdated() {
+  const expression = "window.dispatchEvent(new CustomEvent('workdaddy:accounts-updated'))";
+  const jobs = [];
+  if (cdp.connected) jobs.push(cdpSend('Runtime.evaluate', { expression }).catch(() => {}));
+  for (const entry of activeIdePages()) {
+    jobs.push(ideSend(entry, 'Runtime.evaluate', { expression }).catch(() => {}));
+  }
+  return Promise.allSettled(jobs);
+}
+
 // 主 CDP 断线时允许回落到 IDE 窗口的方法白名单。主题注入是 Runtime.evaluate，
 // 必须覆盖所有已挂载窗口；Input.*（真实点击/输入）和 Page.reload/navigate
 // 一旦误发到 IDE 窗口会点错按钮或刷新错页面，必须显式失败而不是「找个窗口就发」。
@@ -6012,7 +6026,7 @@ function startAutomationRun(task, event = null) {
     if (!account || !account.uid) throw new Error('没有可用账号');
     const result = await claimDailyForUid(account.uid);
     appendRunLog('account:checkin:' + (result.skipped ? 'skipped' : result.ok ? 'success' : 'failed'));
-    if (cdp.connected) cdpSend('Runtime.evaluate', { expression: "window.dispatchEvent(new CustomEvent('workdaddy:accounts-updated'))" }).catch(() => {});
+    notifyAccountsUpdated();
     return result;
   }, httpRequest: automationHttpRequest, domAction: (op, locator, detail) => ['dom.click','dom.type','dom.clear','dom.press'].includes(op) ? withInput(() => automationDomAction(op, locator, { ...detail, isCancelled })) : automationDomAction(op, locator, { ...detail, isCancelled }), sessionSendCurrent, sessionWaitReply, getState: runScopedState, setState: setRunState, isCancelled, notifyToast: async (level, message, detail) => { const result = await runNotifier.show(level, message, detail); appendRunLog('notify:toast:' + level); return result; }, notifySession: async () => { throw new Error('主账号会话通知尚未启用，请先验证 WorkBuddy 会话 API'); }, log: appendRunLog };
   // 等「收起面板」完成后才开始执行任务（executeTask 内部第一步就点新建任务/聚焦 composer，
@@ -6024,9 +6038,7 @@ function startAutomationRun(task, event = null) {
     .finally(async () => {
       // Include cached/skipped results and refresh once after the whole run so an
       // earlier account snapshot cannot leave the open panel with stale badges.
-      if (task.id === 'daily-account-checkin' && cdp.connected) {
-        cdpSend('Runtime.evaluate', { expression: "window.dispatchEvent(new CustomEvent('workdaddy:accounts-updated'))" }).catch(() => {});
-      }
+      if (task.id === 'daily-account-checkin') notifyAccountsUpdated();
       try { await runNotifier.cleanup(); } finally { releaseRenderer(); resumeAutomationAfterNavigation(run); }
     });
   return run;
@@ -14542,9 +14554,7 @@ function handleApi(req, res) {
         }
         const result = await claimDailyForUid(uid);
         // 签到成功后主动通知面板刷新，避免账号卡片等下一轮长轮询才更新。
-        if (result && result.ok && cdp.connected) {
-          cdpSend('Runtime.evaluate', { expression: "window.dispatchEvent(new CustomEvent('workdaddy:accounts-updated'))" }).catch(() => {});
-        }
+        if (result && result.ok) notifyAccountsUpdated();
         return json(res, 200, { ok: true, result });
       } catch (error) {
         return json(res, 400, { ok: false, error: error.message });
@@ -17833,6 +17843,38 @@ try {
 const automationAgentInboxTimer = setInterval(scanAutomationAgentInbox, 30000);
 automationAgentInboxTimer.unref && automationAgentInboxTimer.unref();
 CREDIT_USAGE_STORE.initialize().catch((error) => log('[credits-usage] 初始化数据库失败: ' + error.message));
+// CodeDaddy 在 IDE 里运行时，聊天界面是 workbench 的 webview，注入脚本运行在 workbench，
+// 发现不到聊天会话的 controller，renderer 侧限速观察器不会触发，面板会一直显示「健康」。
+// 宿主扩展会把每次 429 写进 <dataRoot>/logs/<日期>/<窗口>.log；这里增量读取日志尾部，
+// 把模型与重置时间落进限流记录，再通知面板刷新。只读官方诊断日志，不发任何请求。
+// 来源差异登记在 CAPABILITY_MATRIX.differences.modelRateLimitSource。
+let codeBuddyRateLimitWatcher = null;
+if (PROFILE.capabilities.modelRateLimitSource === 'ide-log') {
+  codeBuddyRateLimitWatcher = createCodeBuddyRateLimitLogWatcher({
+    logsRoot: path.join(PROFILE.dataRoot, 'logs'),
+    log,
+    onRateLimit: async (event) => {
+      const account = currentAccount();
+      const uid = String(account && account.uid || '').trim();
+      if (!uid) return;
+      await CREDIT_USAGE_STORE.saveModelRateLimit({
+        uid,
+        modelId: event.modelId,
+        modelName: event.modelName || event.modelId,
+        resetAt: Number.isFinite(event.resetAt) ? event.resetAt : null,
+        observedAt: Number.isFinite(event.observedAt) ? event.observedAt : Date.now(),
+        source: 'ide-log',
+        reasonCode: RATE_LIMIT_REASON_CODE,
+      });
+      log('[model-rate-limit] IDE 日志记录限速: uid=' + uid.slice(0, 8) +
+        ' model=' + event.modelId +
+        ' reset=' + (Number.isFinite(event.resetAt) ? new Date(event.resetAt).toISOString() : 'unknown'));
+      notifyAccountsUpdated();
+    },
+  });
+  codeBuddyRateLimitWatcher.start();
+  log('[model-rate-limit] IDE 日志观察已启动: ' + path.join(PROFILE.dataRoot, 'logs'));
+}
 // 账号凭据每日保活：启动 20 秒后检查一次，此后每 6 小时检查；当天已刷新过的账号会自动跳过。
 setTimeout(() => { runAccountTokenKeepalive('startup').catch(() => {}); }, 20000).unref?.();
 const accountTokenKeepaliveTimer = setInterval(() => {
@@ -17979,6 +18021,7 @@ updateTimer.unref && updateTimer.unref();
 
 process.on('SIGTERM', () => {
   try { daemonExitIntent.writeIntent(DATA_DIR, 'stop', { signal: 'SIGTERM' }); } catch (_) {}
+  try { if (codeBuddyRateLimitWatcher) codeBuddyRateLimitWatcher.stop(); } catch (_) {}
   try { SESSION_SEARCH.close(); } catch (_) {}
   log('收到 SIGTERM，退出');
   releaseDaemonLock();
@@ -17990,6 +18033,7 @@ process.on('SIGTERM', () => {
 });
 process.on('SIGINT', () => {
   try { daemonExitIntent.writeIntent(DATA_DIR, 'stop', { signal: 'SIGINT' }); } catch (_) {}
+  try { if (codeBuddyRateLimitWatcher) codeBuddyRateLimitWatcher.stop(); } catch (_) {}
   try { SESSION_SEARCH.close(); } catch (_) {}
   releaseDaemonLock();
   try { stopCaffeinate(); } catch (_) {}
