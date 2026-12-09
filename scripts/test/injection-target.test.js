@@ -159,3 +159,16 @@ test('inject.js runtime guard rejects subframes and untrusted locations before t
   assert.equal(runtimeGuard('', true, config), false);
   assert.equal(runtimeGuard('file:///Applications/WorkBuddy.app/Contents/Resources/app.asar/agentManager.html', true, config), true);
 });
+
+// 版本化安装（versions/<版本>/）把渲染页面整体移进版本目录，安装根是安装目录
+// 还是版本目录都必须仍然成立。四个产品的更新节奏不同，这里只用通配版本号。
+test('版本化安装目录下的页面仍然可信，且不放宽到兄弟目录', () => {
+  const versioned = 'file:///C:/Program%20Files/WorkBuddyAI/versions/9.9.9/resources/app.asar/agentManager.html';
+  assert.equal(context.isTrustedInjectionUrl(versioned, profiles.ai), true);
+  // appPath 直接落在版本目录时，安装根下沉一层，判定必须仍然成立。
+  const versionedProfile = { ...profiles.ai, appPath: 'C:\\Program Files\\WorkBuddyAI\\versions\\9.9.9\\WorkBuddyAI-app.exe' };
+  assert.equal(context.isTrustedInjectionUrl(versioned, versionedProfile), true);
+  // 兄弟目录 / 伪装目录不得因此被信任。
+  assert.equal(context.isTrustedInjectionUrl('file:///C:/Program%20Files/WorkBuddyAI-evil/versions/9.9.9/resources/app.asar/agentManager.html', profiles.ai), false);
+  assert.equal(context.isTrustedInjectionUrl('file:///C:/Program%20Files/Other/versions/9.9.9/resources/app.asar/agentManager.html', profiles.ai), false);
+});

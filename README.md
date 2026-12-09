@@ -6,7 +6,7 @@ WorkBuddy / CodeBuddy 桌面端增强助手修复更新分支，一套运行时�
 
 - 项目仓库：https://github.com/M87shaonv/workdaddy-M87
 - 上游状态：原上游仓库已不可用，本仓库为独立维护分支。
-- 当前版本：`5.2.0.7`（`DAEMON_BUILD_ID = release-5.2.0.7-codedaddy-parity-and-update-recovery`）
+- 当前版本：`5.2.0.8`（`DAEMON_BUILD_ID = release-5.2.0.8-official-space-groups`）
 - 产品矩阵（`scripts/profiles.js` 的 `BUILD_PRODUCTS`，四项固定）：`workbuddy-cn` → WorkDaddy、`workbuddy-ai` → WorkDaddy AI、`codebuddy-cn` → CodeDaddy CN、`codebuddy-intl` → CodeDaddy
 - 源码目录：`scripts/`（纯 Node.js / 浏览器 JavaScript，无构建期打包）
 - 平台：Windows 10/11（当前维护重点）；macOS / Linux 脚本保留
@@ -15,34 +15,41 @@ WorkBuddy / CodeBuddy 桌面端增强助手修复更新分支，一套运行时�
 
 ### 新功能
 
-- 一套运行时四个产品：同一份 `scripts/` 构建 WorkDaddy / WorkDaddy AI / CodeDaddy CN / CodeDaddy，共用 8 个面板能力。宿主机差异集中登记在 `CAPABILITY_MATRIX` 并注明原因，不再各维护一套代码
-- 账号池互通：账号页可从其他三个产品导入已登录账号，只读扫描 `accounts/<uid>.info`，按字节复制、已存在不覆盖。导入后立即以本产品身份刷新一次凭据，完成续期并当场验证；服务端允许多份凭据并存，不会把源产品踢下线。支持一键全量导入，只处理本产品没有的账号，上限 50 个，单个失败不中断
-- 低负载模式：手动开启后停用毛玻璃、注入层动画与视频壁纸解码，并降低后台轮询频率，保留宿主动画与 5 秒心跳；设置跨窗口共享，开关即时生效、删属性即还原
-- 面板性能：侧边栏分组接口 15 秒缓存，写操作立即失效；页面用 FNV 指纹跳过无变化的侧边栏重建；页面隐藏时暂停轮询
-- 账号与会话：低于 100 积分时任务完成自动切到积分最高账号；所有账号共用一套会话与工作区，切换只转移归属，固定备份、一键恢复
-- 会话工具：跨账号复制/迁移与自动同步、会话 Fork、跨账号全局搜索、置顶同步、导入导出与加密传输
-- 客户端全盘发现，支持非系统盘与新电脑；Windows 一键恢复丢失的调试端口
-- Windows 自动检查更新，按安装形态匹配包型并校验 SHA-256（源为本仓库 Releases）
+- 一套运行时四个产品：同一份 `scripts/` 构建 WorkDaddy / WorkDaddy AI / CodeDaddy CN / CodeDaddy，八项面板能力共用
+- 账号池互通：账号页只读扫描其它三个产品的已登录账号并可一键导入，已存在的不覆盖
+- 低负载模式：手动开启后停用毛玻璃、注入层动画与视频壁纸，并降低后台轮询频率
+- 面板性能：侧边栏分组接口 15 秒缓存，写操作立即失效，页面隐藏时暂停轮询
+- 账号与会话：所有账号共用一套会话，切换只转移归属；积分低于 100 时任务完成自动切到积分最高账号
+- 会话工具：跨账号复制与迁移、自动同步、Fork、全局搜索、置顶同步、导入导出
+- 客户端全盘发现，支持非系统盘与新电脑，可一键恢复丢失的调试端口
+- Windows 自动检查更新，按安装形态匹配包型并校验 SHA-256
 
 ### 修复
 
-- CodeDaddy 切号后右上角仍是旧账号：切号只替换了登录态，刷新却只发到 `agentManager.html`，IDE 窗口与 CodeBuddy 扩展宿主从未重载。现在切号后刷新所有 `workbench.html`（与会话同步同一机制，重载会重建扩展宿主与聊天 webview），没有已连接窗口时先补一次扫描再刷新；WorkDaddy 仍走账号快照导航
-- CodeDaddy 滚动条与 WorkDaddy 不一致：侧边栏、右侧面板与注入面板统一为 6px 圆角、悬停才显色；VS Code 自绘的 `.monaco-scrollable-element` 滑块同步收窄并改为悬停显色，根网格那条常显的宽灰条单独隐藏（1px 溢出产物）
-- 低负载模式开关一点就报 `ReferenceError`：处理函数引用了 `build()` 内的局部变量，状态既不生效也不落盘，改为按 DOM 查询控件与容器；说明文字删掉标题右侧提示小字，四产品统一为「关闭毛玻璃，动画与视频壁纸，后台轮询降低频率」
-- CodeDaddy 面板静默缺少整块 UI：共用卡片曾被放进只有 WorkDaddy 会走的能力分支；`pane-parity` 测试现在用真实拼接逻辑分别渲染两类能力，并校验 8 个 Tab 与 pane/builder 成对登记
-- CodeDaddy 主题与页面操作不同步：注入面板跟随宿主原生深浅色，页面操作走 IDE CDP 回落，并覆盖所有已挂载窗口
-- 新增界面文案冗余：账号导入弹窗去掉机制解释句、按钮括号计数、引号与句末句号，结果只标「已导入 / 需重新登录 / 导入失败」；标签与来源行字号提到 12px，弹窗宽度对齐账号设置弹窗
-- 便携包启动器没有图标：`go build main.go` 的文件列表模式会静默忽略同目录 `.syso`，改为目录模式构建并提交 `rsrc.syso`；安装包图标改用 `{#IconFile}` 按产品探测，不再写死导致其余三个产品构建失败
-- 挂到 `.wbs-root` 外的浮层背景透明：持久浮层统一带 `data-wbs-panel-overlay`，积分到期分布等弹层不再丢 CSS 变量
-- 构建不清场导致「测到的其实是旧包」：全量构建先由 `clean-release.js` 删除 `release/` 旧产物（保留 `.cache/` 工具链），安全校验改为白名单，只允许清理 `release/` 与系统临时目录
-- 账号与会话：修复版本化安装导致的账号读取失败与自动登录失效；附件过多的会话不再无法 Fork
-- 共享会话池：备份改用一致性快照（`VACUUM INTO`），恢复失败自动回滚并保留现场；去重改为隔离区搬运，消息与附件不再丢失；开关/去重/恢复互斥，冲突返回 `409`，工作区按「项目路径 + 账号」分组
+- 会话同步覆盖删除：开启自动同步后，官方删除也会按来源关系删掉其它账号的同源副本，不再复活
+- 删除前两级确认：先预览会话数与涉及账号，再单独说明不可恢复与跨账号影响，危险按钮冷却后才可点
+- 修复点「删除」没有任何反应：面板内改用本地 `tr()`，并补一条真实驱动删除流程的运行时测试
+- 会话分组对齐官方空间：按 `space_id` 分组、标题用 `spaces.name`，排序沿用置顶与 `sort_order`，目录只作兜底
+- 空空间也列出：官方空间即使没有会话也显示成分组，并区分「该空间还没有会话」与「当前筛选下没有会话」
+- 空间边界：目录反查按账号分域，空间写入后立即作废缓存，读取失败保留最近索引最多 5 分钟
+- 版本化安装导致注入目标被拒：判定统一容忍一层 `versions/<版本>`，不写死版本号
+- CodeDaddy 切号后右上角仍是旧账号：切号后刷新所有 `workbench.html`
+- CodeDaddy 滚动条与 WorkDaddy 不一致：统一为 6px 圆角、悬停显色
+- 低负载模式开关报 `ReferenceError`：改为按 DOM 查询控件，状态正常落盘
+- CodeDaddy 面板静默缺少整块 UI：共用卡片不再放进只有 WorkDaddy 会走的分支，`pane-parity` 用真实拼接校验
+- CodeDaddy 主题与页面操作不同步：面板跟随宿主深浅色，页面操作走 IDE CDP 回落
+- 新增界面文案冗余：去掉机制解释、括号计数与句末句号，只保留状态
+- 便携包启动器没有图标：Go 改目录模式构建并提交 `rsrc.syso`，安装包图标按产品探测
+- 挂到 `.wbs-root` 外的浮层背景透明：持久浮层统一带 `data-wbs-panel-overlay`
+- 构建不清场导致测到旧包：全量构建先清理 `release/`，只保留 `.cache/`
+- 账号与会话：修复版本化安装导致的账号读取失败与自动登录失效，附件过多的会话不再无法 Fork
+- 共享会话池：备份改用一致性快照，恢复失败自动回滚；去重改为隔离区搬运，冲突返回 `409`
 - 客户端发现：修复新电脑或非系统盘安装找不到客户端
-- 进程探测：Electron 实体进程 `WorkBuddy-app.exe` / `WorkBuddyAI-app.exe` 此前未纳入探测，`client.running` 恒为 false；状态无法确认时也不再误判为未运行
-- 退出收尾：daemon 记录退出意图，watchdog 不再无条件拉起，客户端完全退出后数秒内自动收尾（默认 5 秒宽限，`WORKDADDY_CLIENT_EXIT_STOP_MS` 可调），不再等 2 分钟
-- 过期 `watchdog.pid`：提权后读不到进程镜像路径曾被误判为身份不符，现与标准用户一致按进程快照判定
-- 更新链路：点「安装新版本」抛 `ReferenceError` 已修；包型按安装形态匹配 `Setup.exe` / `Portable.zip`，版本号支持四段；所有源必须提供可信 SHA-256，缺哈希即停止；单源故障时 GitHub / Gitee 跨源回退，证书错误一并修复
-- 更新进度：下载按磁盘字节真实推进，安装按 `apply-update.ps1` 的 `STAGE` 回执显示各步百分比，失败立即提示原因；PowerShell 防休眠进程随 daemon 退出
+- 进程探测：补入 `WorkBuddy-app.exe` / `WorkBuddyAI-app.exe`，状态未知时不再误判未运行
+- 退出收尾：客户端完全退出后数秒内自动收尾，不再等 2 分钟
+- 过期 `watchdog.pid`：提权后与标准用户一致按进程快照判定
+- 更新链路：修复点「安装新版本」抛 `ReferenceError`，包型按安装形态匹配，缺可信 SHA-256 即停止
+- 更新进度：下载按磁盘字节推进，安装按 `STAGE` 回执显示百分比
 - 本地 API 认证：重启客户端同样需要本地 token
 
 ## 开发与构建
@@ -63,7 +70,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-powershell.ps1
 powershell -File scripts/build-windows-native.ps1
 
 # 四个产品全量构建（需要 Git Bash、Inno Setup 6、Python、Go）
-powershell -File scripts/build-win-release.ps1 -Version 5.2.0.7
+powershell -File scripts/build-win-release.ps1 -Version 5.2.0.8
 
 # 只打一个产品的便携包（不清理 release/，避免删掉其它产品的产物）
 WORKDADDY_BUILD_PROFILE=codedaddycn bash scripts/build-win-zip.sh
@@ -86,7 +93,7 @@ node scripts/check-test-inventory.js
 node --test --test-timeout=120000 scripts/test/*.test.js
 ```
 
-当前基线：**202 项测试 / 23 个测试文件全绿**。只有 `scripts/test/` 顶层的 `*.test.js` 会被流水线收集，子目录或其它位置的测试视为未覆盖；`check-test-inventory.js` 会直接拦下这类孤岛测试。
+当前基线：**249 项测试 / 28 个测试文件**。只有 `scripts/test/` 顶层的 `*.test.js` 会被流水线收集，子目录或其它位置的测试视为未覆盖；`check-test-inventory.js` 会直接拦下这类孤岛测试。
 
 推送前可在本地启用同一套门禁，测试不通过会直接中止 `git push`：
 

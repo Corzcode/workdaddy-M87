@@ -30,9 +30,24 @@ const APP_CBINTL = /\/CodeBuddy\.app(?:\/|$)/i;
 const APP_AI_LINUX = /\/workbuddy-ai\//i;
 const APP_CN_LINUX = /\/opt\/WorkBuddy\//i;
 // Windows 没有 .app 包，renderer URL 直接落在安装目录的 resources/app.asar 下。
-// AI 安装目录名可区分；通用 WorkBuddy 目录可能被 CN/AI 共用，不作强信号。
-const APP_AI_WIN = /\/WorkBuddy(?:%20| )?AI\/resources\/app\.asar(?:\/|$)/i;
-const APP_AI_WIN_COMPACT = /\/WorkBuddyAI\/resources\/app\.asar(?:\/|$)/i;
+// 四个产品的安装目录名各自唯一，都可以作强信号；但 CN 的通用目录名历史上被 AI
+// 预览版共用过，因此它只用于「认领 CN」，不用来否定 AI。
+//
+// 客户端自更新后会把整份安装内容放进 versions/<版本>/，页面地址因此变成
+// file:///…/Programs/WorkBuddyAI/versions/<版本>/resources/app.asar/…。版本号每次
+// 更新都会变（四个产品的更新节奏也各不相同），绝不能写进归属判定，只要求中间
+// 那层是 versions/<任意一段>。安装目录名里的空格可能编码为 %20，同样可选。
+const WIN_APP_PATH_ASAR = String.raw`(?:\/versions\/[^/]+)?\/resources\/app\.asar(?:\/|$)`;
+// 四个产品的 Windows 安装目录名互不相同，都是强信号。判定顺序保证互斥：
+// `/WorkBuddy/…` 与 `/WorkBuddyAI/…`、`/CodeBuddy CN/…` 与 `/CodeBuddy/…` 因为
+// 目录名后面必须紧跟 `/resources`，不会互相吞掉对方的页面。
+const APP_CN_WIN = new RegExp(String.raw`\/WorkBuddy${WIN_APP_PATH_ASAR}`, 'i');
+const APP_AI_WIN = new RegExp(String.raw`\/WorkBuddy(?:%20| )?AI${WIN_APP_PATH_ASAR}`, 'i');
+// CodeBuddy IDE 是 VS Code 系，安装内容是解包后的 resources/app/，不是 app.asar；
+// 两个产品的目录名同样唯一，版本层同样可选。
+const WIN_APP_PATH_RESOURCES = String.raw`(?:\/versions\/[^/]+)?\/resources\/app(?:\/|$)`;
+const APP_CBCN_WIN = new RegExp(String.raw`\/CodeBuddy(?:%20| )?CN${WIN_APP_PATH_RESOURCES}`, 'i');
+const APP_CBINTL_WIN = new RegExp(String.raw`\/CodeBuddy${WIN_APP_PATH_RESOURCES}`, 'i');
 const DOMAIN_WB_AI = /https?:\/\/(?:[^/]+\.)?workbuddy\.ai(?:\/|$)/i;
 const DOMAIN_WB_CN = /https?:\/\/(?:[^/]+\.)?workbuddy\.cn(?:\/|$)/i;
 const DOMAIN_CB_CN = /https?:\/\/(?:[^/]+\.)?codebuddy\.cn(?:\/|$)/i;
@@ -48,10 +63,16 @@ function classifyTarget(url, title, description) {
   const u = normalizeTargetUrl(url);
   if (APP_AI.test(u)) return 'workbuddy-ai';
   if (APP_AI_LINUX.test(u)) return 'workbuddy-ai';
-  if (APP_AI_WIN.test(u) || APP_AI_WIN_COMPACT.test(u)) return 'workbuddy-ai';
+  if (APP_AI_WIN.test(u)) return 'workbuddy-ai';
   if (APP_CN.test(u)) return 'workbuddy-cn';
   if (APP_CN_LINUX.test(u)) return 'workbuddy-cn';
-  // The generic Windows WorkBuddy install path may be shared by CN and AI.
+  // Windows 版本化安装：四个产品各自的目录名 + resources 组合，版本层已由
+  // WIN_APP_PATH_ASAR / WIN_APP_PATH_RESOURCES 吸收，这里不出现任何版本号。
+  // CodeBuddy CN 必须先判，避免被国际版规则（同样以 /CodeBuddy 开头）抢先。
+  if (APP_CBCN_WIN.test(u)) return 'codebuddy-cn';
+  if (APP_CBINTL_WIN.test(u)) return 'codebuddy-intl';
+  // CN 的 Windows 目录名历史上可能与 AI 预览版共用，只作 CN 的正向认领，
+  // 不在这里返回，交由 isTargetForProfile 按 profile 判断，避免把 AI 判成 CN。
   if (APP_CBCN.test(u)) return 'codebuddy-cn';
   if (APP_CBINTL.test(u)) return 'codebuddy-intl';
   if (DOMAIN_WB_AI.test(u)) return 'workbuddy-ai';
@@ -77,6 +98,7 @@ function looksLikeWbFamilyTarget(target) {
   return (
     /\/CodeBuddy(?: CN)?\.app(?:\/|$)/i.test(u) ||
     APP_CN_LINUX.test(u) ||
+    APP_CN_WIN.test(u) ||
     APP_AI_LINUX.test(u) ||
     /^vscode-/i.test(url) ||
     /codebuddy/i.test(haystack) ||
@@ -112,15 +134,16 @@ function isTargetForProfile(target, profile) {
     }
   }
 
-  // Windows AI 专属目录是可靠归属证据，必须先于标题兜底判断；通用 WorkBuddy
-  // 目录可能被 CN / AI 共用，由下方已绑定的 profile 判断。自定义目标先按所选目录判断。
+  // Windows 官方安装目录（含 versions/<版本> 这一层）是可靠归属证据，必须先于
+  // 标题兜底判断。AI 的专属目录名可以正反判定；CN 的通用目录名可能被 AI 预览版
+  // 共用，因此只用于「认领 CN」，不会把 AI 判成 CN 或反过来拒掉 AI。
   const cls = classifyTarget(url, title, desc);
   const normalizedUrl = normalizeTargetUrl(url);
-  const windowsOfficialPath = /^file:\/\/\/[A-Za-z]:\//i.test(normalizedUrl) && (
-    APP_AI_WIN.test(normalizedUrl)
-    || APP_AI_WIN_COMPACT.test(normalizeTargetUrl(url))
-  );
-  if (windowsOfficialPath) return cls === profile.id;
+  const windowsFilePage = /^file:\/\/\/[A-Za-z]:\//i.test(normalizedUrl);
+  if (windowsFilePage && APP_AI_WIN.test(normalizedUrl)) return cls === profile.id;
+  // CN 的目录名只用于「认领 CN」：AI 预览版历史上也可能装进同一个通用目录，
+  // 所以对 AI 一侧不在这里直接否定，继续走下方已绑定 profile 的标题兜底。
+  if (windowsFilePage && APP_CN_WIN.test(normalizedUrl) && profile.id === 'workbuddy-cn') return true;
 
   // 企业专享版沿用 CN/AI 的 UI 能力，但应用路径和登录域均由用户选择后生成。
   // 企业模式只接受它自己的精确信号，不再回落到官方域名或通用标题。

@@ -160,6 +160,9 @@ const {
   backupPath,
   updateMeta,
   canonicalWorkspace,
+  buildSpaceIndex,
+  emptySpaceIndex,
+  resolveSessionSpace,
   readAutoCopyConfig,
   getAutoCopyConfigStats,
   getAutoCopyRules,
@@ -185,6 +188,7 @@ const {
   removeAutoCopyAccount,
   collectLineageMembersForDelete,
   recordSessionDeletion,
+  clearAutoCopyDeletionExclusions,
   isAutoCopyTargetExcluded,
   getAutoCopyMapping,
   getAutoCopyMappings,
@@ -622,8 +626,8 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // #507: explicit cleanup of old Windows client temp files, only before a verified cold launch.
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
-const DAEMON_VERSION = '5.2.0.7';
-const DAEMON_BUILD_ID = 'release-5.2.0.7-codedaddy-parity-and-update-recovery';
+const DAEMON_VERSION = '5.2.0.8';
+const DAEMON_BUILD_ID = 'release-5.2.0.8-official-space-groups';
 // 进程启动时刻：面板重启等待用它和 pid 一起判断「服务确实换了一个进程」。
 // 只比版本号会在同版本重建包（版本号不变）时永远判不出结果。
 const DAEMON_STARTED_AT = Date.now();
@@ -6862,8 +6866,19 @@ function sessionDatabaseParams(sql, params) {
 // 会重复扫描同一份数据并重复序列化。短 TTL 缓存 + 会话写入即失效，既保证切换
 // 账号/改名后立刻可见，又避免空闲时反复查询。
 const SIDEBAR_MAPS_CACHE_MS = 15 * 1000;
+// 官方空间索引：数据库被临时占用 / 账号身份暂时无法确认时保留最近一次可用值，
+// 最多 5 分钟。立刻退化成空索引会让所有分组标题跳回目录名、空分组整批消失，
+// 15 秒后又跳回来，用户看到的是面板在闪。
+const SPACE_INDEX_STALE_MAX_MS = 5 * 60 * 1000;
+let spaceIndexCache = { at: 0, value: null };
+let spaceIndexStaleSince = 0;
+let sessionSpaceColumnCache = null;
 let sidebarMapsCache = null;
 function invalidateSidebarMapsCache() { sidebarMapsCache = null; }
+// spaces 表被改写（合并重复工作区、账号归属迁移）后空间 id / user_id / 排序 /
+// 关联目录都会变，任何按旧索引下发的 spaces 都会是错的（例如当前账号的组被
+// 滤掉）。写入事务成功后必须显式作废，不能等 15 秒 TTL。
+function invalidateSpaceIndexCache() { spaceIndexCache = { at: 0, value: null }; spaceIndexStaleSince = 0; }
 
 function sqliteRun(sql, params = []) {
   const result = (CODEBUDDY_SESSIONS || SESSION_DB).run(sql, sessionDatabaseParams(sql, params));
@@ -8382,6 +8397,18 @@ async function buildAutoCopyPlanInner(sourceUid, targetUid, requestedSessionIds 
   const dirtyIndex = typeof getSessionDirtyIndex === 'function'
     ? getSessionDirtyIndex()
     : { shouldSync: () => true };
+  // 目标账号已删除（excludedUids）的同源会话不进入自动复制计划：官方删除之后
+  // 又在目标账号重建副本，正是「删掉后切回来又被同步一次」的来源。手动同步
+  // （options.auto=false）仍然允许恢复，保留用户显式补救的通道。
+  const targetExcludedLineages = new Set();
+  try {
+    const config = readAutoCopyConfig(DATA_DIR);
+    for (const [lineageId, lineage] of Object.entries(config.sessions || {})) {
+      if (lineage && Array.isArray(lineage.excludedUids) && lineage.excludedUids.includes(target)) {
+        targetExcludedLineages.add(lineageId);
+      }
+    }
+  } catch (_) { /* 元数据不可读时按未排除处理，复制前的排除检查仍然生效 */ }
   const clearStableDirtyMarker = (row, mapping, provenEqual = false) => {
     if (!mapping || mapping.fingerprintVersion !== 3 || !mapping.targetId ||
         (!provenEqual && !mappingSourceRevisionMatches(mapping, source, row))) return false;
@@ -8545,6 +8572,8 @@ async function buildAutoCopyPlanInner(sourceUid, targetUid, requestedSessionIds 
     }
     const lineageId = rules.allLineages && rules.allLineages[String(row.id)];
     const mapping = lineageId ? mappings.get(String(lineageId)) : null;
+    // 目标账号明确删除过的同源会话不再自动复制回来（含映射已随删除丢失的旧记录）。
+    if (lineageId && targetExcludedLineages.has(String(lineageId))) continue;
     if (mappingSourceTitleChanged(mapping, source, row) || mappingHasUnequalTitles(mapping) ||
           (targetById && mapping && targetById.has(String(mapping.targetId)) &&
            sessionTitlePair(row) !== sessionTitlePair(targetById.get(String(mapping.targetId))))) { dirtyRows.push(row); continue; }
@@ -8752,16 +8781,146 @@ function resolveAutoCopyTargetId(sourceUid, targetUid, sessionId) {
   }
 }
 
+// ── 官方客户端删除的会话：删除要像新增一样跨账号生效 ──────────────────────
+// 用户在官方侧边栏删除会话时，WorkBuddy 只写 sessions.deleted_at，既不会经过
+// WorkDaddy 的删除接口，也不会清理自动同步元数据。开着「切换账号自动同步所有
+// 会话」就代表新增与删除都该同步，所以这里在生成复制计划前核对一次：
+//   1) 官方已软删除且存在同源关系 → 按 lineage 把其它账号的活副本一起真实删除
+//      （与面板删除同一个 deleteSessionCopies），并给 lineage 里每个账号登记
+//      「已删除」排除，防止本次或下一次全量同步把它复制回来；
+//   2) 某个已排除的副本重新变成未删除（官方撤销删除 / 面板恢复）→ 按 lineage
+//      解除排除，让它重新参与同步。
+// 只处理已有同源关系（lineage）的会话：独立会话删除后本来就不会被复制回来，
+// 不存在需要级联的副本。触发删除的那一行（官方自己软删的）保留不动，官方侧的
+// 回收/撤销仍然可用。
+async function reconcileOfficialSessionDeletions() {
+  if (sharedSessionPoolEnabled()) return { deleted: 0, cleared: 0 };
+  let config;
+  try { config = readAutoCopyConfig(DATA_DIR); } catch (_) { return { deleted: 0, cleared: 0 }; }
+  const lineages = config.sessions || {};
+  if (!Object.keys(lineages).length) return { deleted: 0, cleared: 0 };
+  const lineageOf = (uid, id) => {
+    const key = String(uid || '').trim();
+    const physical = String(id || '').trim();
+    const lineageId = key && physical && config.sessionIndex && config.sessionIndex[key] && config.sessionIndex[key][physical];
+    return lineageId && lineages[lineageId] ? { lineageId, lineage: lineages[lineageId] } : null;
+  };
+  const lineageMembers = (lineage) => (Array.isArray(lineage && lineage.members) ? lineage.members : [])
+    .map((member) => ({ id: String(member && member.id || '').trim(), user_id: String(member && member.uid || '').trim() }))
+    .filter((member) => member.id && member.user_id);
+  // 已登记排除的成员：用于判断「是不是又被恢复了」。
+  const excludedMembers = new Map(); // 物理会话 id -> Set(uid)
+  for (const lineage of Object.values(lineages)) {
+    if (!lineage || !Array.isArray(lineage.excludedUids) || !lineage.excludedUids.length) continue;
+    const uids = new Set(lineage.excludedUids.map((uid) => String(uid || '').trim()).filter(Boolean));
+    for (const member of lineageMembers(lineage)) {
+      if (!uids.has(member.user_id)) continue;
+      if (!excludedMembers.has(member.id)) excludedMembers.set(member.id, new Set());
+      excludedMembers.get(member.id).add(member.user_id);
+    }
+  }
+  let deleted = 0;
+  let cleared = 0;
+  try {
+    const deletedRows = await sqliteQuery(
+      'SELECT id, user_id FROM sessions WHERE deleted_at IS NOT NULL AND COALESCE(is_background_automation, 0) = 0 ORDER BY deleted_at DESC LIMIT 5000;',
+      []
+    );
+    const cascadeIds = new Set();
+    const cascadeLineages = new Set();   // 仍需写「已删除」排除的 lineage
+    const cleanupIds = new Set();        // 需要清掉残留活副本的全部成员（含已登记的）
+    for (const row of deletedRows) {
+      const hit = lineageOf(row.user_id, row.id);
+      if (!hit) continue;
+      for (const member of lineageMembers(hit.lineage)) cleanupIds.add(member.id);
+      const uid = String(row.user_id || '').trim();
+      if (Array.isArray(hit.lineage.excludedUids) && hit.lineage.excludedUids.includes(uid)) continue;
+      cascadeLineages.add(hit.lineageId);
+      for (const member of lineageMembers(hit.lineage)) cascadeIds.add(member.id);
+    }
+    if (cleanupIds.size) {
+      const ids = Array.from(cleanupIds);
+      // 只删「仍然活着」的副本：已经软删的行留给官方客户端自己回收。
+      const live = await sqliteQuery(
+        'SELECT id, user_id FROM sessions WHERE deleted_at IS NULL AND COALESCE(is_background_automation, 0) = 0 AND id IN (' + sqlPlaceholders(ids) + ');',
+        ids
+      );
+      if (live.length) {
+        const removed = await deleteSessionCopies(
+          live.map((row) => String(row.id || '')),
+          live.map((row) => ({ id: String(row.id || ''), user_id: String(row.user_id || '') })),
+          { recordDeletion: false }
+        );
+        deleted = removed.deleted;
+        // 搜索索引与体积缓存不经过复制流程，这里补一次，避免已删会话还能被搜到。
+        live.forEach((row) => {
+          const id = String(row.id || '');
+          try { if (typeof invalidateSessionSize === 'function') invalidateSessionSize(id); } catch (_) {}
+          try { SESSION_SEARCH.removeSession(id); } catch (_) {}
+        });
+      }
+      // 触发删除的账号自己不删（保留官方软删行），但同样要登记排除，否则会被
+      // 别的账号当作「目标缺失」再复制回来。已登记过的 lineage 不重复写盘，
+      // 但仍参与上面的残留副本清理：文件删除失败留下的活副本下次会被收掉。
+      const exclusions = [];
+      for (const lineageId of cascadeLineages) {
+        for (const member of lineageMembers(lineages[lineageId])) exclusions.push(member);
+      }
+      if (exclusions.length) recordSessionDeletion(DATA_DIR, exclusions, { preserveMembers: true });
+    }
+    if (excludedMembers.size) {
+      const restoreRows = [];
+      const ids = Array.from(excludedMembers.keys());
+      for (let offset = 0; offset < ids.length; offset += 400) {
+        const batch = ids.slice(offset, offset + 400);
+        const live = await sqliteQuery(
+          'SELECT id, user_id FROM sessions WHERE deleted_at IS NULL AND id IN (' + sqlPlaceholders(batch) + ');',
+          batch
+        );
+        for (const row of live) {
+          const id = String(row.id || '').trim();
+          const uid = String(row.user_id || '').trim();
+          if (!excludedMembers.get(id) || !excludedMembers.get(id).has(uid)) continue;
+          restoreRows.push({ id, user_id: uid });
+        }
+      }
+      // 恢复按 lineage 生效：会话重新出现就该在所有账号重新同步。
+      if (restoreRows.length) cleared = clearAutoCopyDeletionExclusions(DATA_DIR, restoreRows, { lineageWide: true });
+    }
+  } catch (error) {
+    // 会话库被占用或结构不一致时不能影响计划本身：跳过本次核对，下次切换再试。
+    log('[sessions-auto-copy] 官方删除核对跳过: ' + error.message);
+    return { deleted: 0, cleared: 0 };
+  }
+  if (deleted || cleared) {
+    log(`[sessions-auto-copy] 官方删除核对 deleted=${deleted} cleared=${cleared}`);
+  }
+  return { deleted, cleared };
+}
+
 // Thin wrapper so every plan can report how much meta.json parsing it caused.
 // Only counters are logged; conversation titles and account names never appear.
 async function buildAutoCopyPlan(sourceUid, targetUid, requestedSessionIds = []) {
+  // 官方删除必须先级联，否则这一次计划就会把已删除的会话复制回来。
+  const deletionSync = await reconcileOfficialSessionDeletions();
   const before = getAutoCopyConfigStats();
   const plan = await buildAutoCopyPlanInner(sourceUid, targetUid, requestedSessionIds);
   const after = getAutoCopyConfigStats();
   log('[sessions-auto-copy] plan source=' + String(sourceUid || '').trim() +
     ' target=' + String(targetUid || '').trim() +
     ' metaReads=' + (after.calls - before.calls) +
-    ' misses=' + (after.misses - before.misses));
+    ' misses=' + (after.misses - before.misses) +
+    (deletionSync && (deletionSync.deleted || deletionSync.cleared)
+      ? ' deletionSync=' + deletionSync.deleted + '/' + deletionSync.cleared
+      : ''));
+  // 级联删除没有走过复制流程，官方列表不会自己感知：等任务结束后补一次刷新。
+  if (deletionSync && deletionSync.deleted > 0) {
+    const uid = String((currentAccount() || {}).uid || '').trim();
+    const refresh = setTimeout(() => {
+      refreshWorkBuddySessionList(uid, 'sessions-delete-sync').catch(() => {});
+    }, 3000);
+    if (refresh.unref) refresh.unref();
+  }
   return plan;
 }
 
@@ -9272,6 +9431,7 @@ async function dedupeSharedPoolSpaces(reason = 'shared-pool-spaces') {
     });
     try {
       await sqliteTransaction(statements);
+      invalidateSpaceIndexCache();
     } catch (error) {
       throw new Error('合并工作区失败，该组已整组回滚: ' + error.message);
     }
@@ -9397,7 +9557,11 @@ async function migrateSharedPoolOwnership(targetUid, reason = 'shared-pool') {
       params: [target, target],
     });
   }
-  if (statements.length) await sqliteTransaction(statements);
+  if (statements.length) {
+    await sqliteTransaction(statements);
+    // spaces.user_id 已经改成新账号：旧的按账号过滤的索引必须立刻作废。
+    invalidateSpaceIndexCache();
+  }
   adoptAutoCopySessions(DATA_DIR, target, ids);
   if (ids.length) {
     // 索引库里的账号标签也要跟着迁移，否则搜索结果会显示旧账号。
@@ -12276,9 +12440,9 @@ function writeThemeMeta(meta, patch, fallback) {
 async function applyThemeByCdp(id, options = {}) {
   const nativeOnly = options.nativeOnly === true || PROFILE.capabilities.nativeComposer === true;
   if (!PROFILE.capabilities.theme || (PROFILE.capabilities.themeTakeover === false && !nativeOnly)) throw new Error(`${PROFILE.name} 暂不支持毛玻璃主题`);
-  // WorkBuddy's internal nebula transition also uses nativeOnly before
-  // applying its own CSS, so only an explicit non-native profile is rejected.
-  if (nativeOnly && PROFILE.capabilities.nativeComposer === false) throw new Error(`${PROFILE.name} 不支持原生主题切换`);
+  // WorkBuddy 的毛玻璃预置会先用 nativeOnly 切官方深色打底，这条内部调用不能被当成
+  // 「非原生宿主请求原生切换」拒绝，否则点毛玻璃会直接报错。
+  if (nativeOnly && !options.videoPreflight && PROFILE.capabilities.nativeComposer === false) throw new Error(`${PROFILE.name} 不支持原生主题切换`);
   if (nativeOnly && id !== 'default' && id !== 'dark' && id !== 'system') throw new Error(`${PROFILE.name} 仅支持跟随系统、浅色和深色主题`);
   if (options.release && readSessionState().themeTakeoverEnabled !== false) return { applied: false, takeover: true };
   if (options.automatic && !nativeOnly && readSessionState().themeTakeoverEnabled === false) return { applied: false, takeover: false };
@@ -13709,6 +13873,43 @@ function buildAutomationSnapshot(raw = readAutomationRawSnapshot()) {
     })),
     runs: raw.runs,
   };
+}
+
+// 会话删除的唯一实现：面板删除与「官方删除同步核对」共用同一条路径，避免两个
+// 入口对「删哪些、先删什么」出现分歧。顺序固定：文件（可重试）→ 同步排除记录
+// （阻止下一次全量同步复活）→ DB 行（失败时留下的行就是重试锚点）。
+async function deleteSessionCopies(memberIds, matchedRows, options = {}) {
+  const ids = Array.from(new Set((Array.isArray(memberIds) ? memberIds : [])
+    .map((id) => String(id || '').trim())
+    .filter((id) => isValidSessionId(id))));
+  if (!ids.length) return { deleted: 0, filesRemoved: 0, rulesRemoved: 0 };
+  const rows = (Array.isArray(matchedRows) ? matchedRows : [])
+    .filter((row) => row && ids.includes(String(row.id || '').trim()));
+  const wbHome = PROFILE.dataRoot;
+  // 面板删除先写排除再删行（行是重试锚点）；官方删除核对反过来，成功后由调用方
+  // 统一登记，失败时不留半套排除记录，下一次计划会按同样状态再试一次。
+  const record = options.recordDeletion !== false;
+  let filesRemoved = 0;
+  // CodeBuddy 的会话文件与官方存储绑定，删除期间必须确保没有复制/迁移在写。
+  if (codeBuddyFiles) await assertSessionSyncIdle(ids);
+  if (codeBuddyFiles) {
+    const rulesRemoved = record ? recordSessionDeletion(DATA_DIR, rows, { preserveMembers: true }) : 0;
+    const removeRecords = () => sqliteRun(
+      'DELETE FROM sessions WHERE id IN (' + sqlPlaceholders(ids) + ');',
+      ids
+    );
+    filesRemoved = await codeBuddyFiles.deleteSessions(ids, removeRecords);
+    if (record) recordSessionDeletion(DATA_DIR, rows);
+    ids.forEach((id) => invalidateSessionSize(id));
+    return { deleted: ids.length, filesRemoved, rulesRemoved };
+  }
+  for (const id of ids) filesRemoved += deleteSessionFiles(wbHome, id);
+  const rulesRemoved = record ? recordSessionDeletion(DATA_DIR, rows, { preserveMembers: true }) : 0;
+  await sqliteRun('DELETE FROM sessions WHERE id IN (' + sqlPlaceholders(ids) + ');', ids);
+  // 清理并记录家族关系后才能让后续同步看到完整的「已删除」语义。
+  if (record) recordSessionDeletion(DATA_DIR, rows);
+  ids.forEach((id) => invalidateSessionSize(id));
+  return { deleted: ids.length, filesRemoved, rulesRemoved };
 }
 
 function handleApi(req, res) {
@@ -15624,6 +15825,51 @@ function handleApi(req, res) {
   }
 
   // 会话列表：GET /api/sessions?uid=<账号uid>&range=today|7d|30d|all（uid 缺省=当前账号；uid=空=全部账号）
+  // 官方 WorkBuddy 关闭客户端后 spaces 表仍然可读；这里只读，不写任何结构。
+  // 15 秒缓存与侧边栏映射一致：新建/重命名空间不需要立刻反映到面板，但也不能每次
+  // 刷新都查三张表。
+  async function readOfficialSpaceIndex() {
+    if (spaceIndexCache.value && Date.now() - spaceIndexCache.at < SIDEBAR_MAPS_CACHE_MS) return spaceIndexCache.value;
+    try {
+      const tables = await sqliteQuery("SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('spaces', 'space_folders');");
+      if (!tables.some((row) => row.name === 'spaces')) {
+        spaceIndexCache = { at: Date.now(), value: emptySpaceIndex() };
+        return spaceIndexCache.value;
+      }
+      const spaces = await sqliteQuery(
+        'SELECT id, user_id, name, primary_folder_path, create_folder_path, pinned, sort_order FROM spaces WHERE deleted_at IS NULL OR deleted_at < 0;'
+      );
+      let folders = [];
+      if (tables.some((row) => row.name === 'space_folders')) {
+        folders = await sqliteQuery('SELECT space_id, path FROM space_folders ORDER BY space_id, path;').catch(() => []);
+      }
+      spaceIndexCache = { at: Date.now(), value: buildSpaceIndex(spaces, folders) };
+      spaceIndexStaleSince = 0;
+      return spaceIndexCache.value;
+    } catch (error) {
+      log('[sessions] 读取官方空间信息失败，按工作目录分组: ' + error.message);
+      if (!spaceIndexStaleSince) spaceIndexStaleSince = Date.now();
+      const previous = spaceIndexCache.value;
+      const keepPrevious = previous && previous.supported && Date.now() - spaceIndexStaleSince < SPACE_INDEX_STALE_MAX_MS;
+      spaceIndexCache = { at: Date.now(), value: keepPrevious ? previous : emptySpaceIndex() };
+      return spaceIndexCache.value;
+    }
+  }
+
+  // 老版本 WorkBuddy 的 sessions 表没有 space_id；探测一次后缓存，避免每条查询都
+  // 依赖可能不存在的列。
+  async function sessionHasSpaceColumn() {
+    if (sessionSpaceColumnCache !== null) return sessionSpaceColumnCache;
+    try {
+      const columns = await sqliteQuery('PRAGMA table_info(sessions);');
+      sessionSpaceColumnCache = columns.some((column) => column.name === 'space_id');
+      return sessionSpaceColumnCache;
+    } catch (_) {
+      // 数据库被占用时不要缓存失败结果，下一次刷新还要能探测到 space_id。
+      return false;
+    }
+  }
+
   if (req.method === 'GET' && p === '/api/sessions') {
     normalizeAutoCopyLineages(DATA_DIR);
     const sharedPool = (PROFILE.capabilities && PROFILE.capabilities.sharedPool) ? readSharedSessionPool(DATA_DIR) : { enabled: false };
@@ -15635,8 +15881,23 @@ function handleApi(req, res) {
     const params = [];
     if (uid) { clauses.push('user_id = ?'); params.push(uid); }
     // 时间筛选和排序按最近活动/修改时间；旧记录缺字段时回退到创建时间。
-    return sqliteQuery("SELECT id, cwd, user_id, title, custom_title, status, created_at, updated_at, last_activity_at, is_playground, project_id FROM sessions WHERE " + clauses.join(' AND ') + " ORDER BY COALESCE(last_activity_at, updated_at, created_at) DESC, created_at DESC;", params)
+    // 官方空间（spaces）是分组标题的唯一来源：老库没有 space_id 列时仍按 cwd 兜底。
+    return Promise.all([sessionHasSpaceColumn(), readOfficialSpaceIndex()]).then(([hasSpaceColumn, spaceIndex]) => sqliteQuery(
+      "SELECT id, cwd, user_id, title, custom_title, status, created_at, updated_at, last_activity_at, is_playground, project_id" +
+      (hasSpaceColumn ? ", space_id" : "") +
+      " FROM sessions WHERE " + clauses.join(' AND ') + " ORDER BY COALESCE(last_activity_at, updated_at, created_at) DESC, created_at DESC;",
+      params
+    )
       .then(async (rows) => {
+        // 分组元数据只用于展示：空间被删除或会话还没有 space_id 时保留 cwd 兜底。
+        rows.forEach((row) => {
+          const space = resolveSessionSpace(row, spaceIndex);
+          if (!space) return;
+          row.spaceId = space.id;
+          row.spaceName = space.name;
+          row.spaceOrder = space.order;
+          row.spacePinned = space.pinned;
+        });
         const autoCopyAll = getAutoCopyRules(DATA_DIR, uid).allSessions;
         const rulesByUid = {};
         rows.forEach((row) => {
@@ -15662,6 +15923,37 @@ function handleApi(req, res) {
         // Account totals deliberately include sessions hidden by either filter.
         const totalBytes = allSessions.every(row => typeof row.totalBytes === 'number' && Number.isFinite(row.totalBytes))
           ? allSessions.reduce((sum, row) => sum + row.totalBytes, 0) : null;
+        // 官方空间列表（含还没有会话的空空间）：用户需要看到侧边栏里的全部空间，
+        // 否则新建的空间要等第一条会话才出现在面板里。sessionCount 用未按时间筛选
+        // 的 allSessions 统计，前端据此区分「空间本来就是空的」与「当前筛选下没有
+        // 会话」——后者不能给用户「空间不存在」的错觉。
+        const spaceSessionCount = Object.create(null);
+        allSessions.forEach((row) => {
+          // 任务会话（is_playground=1）在面板里单独归入「任务」组，不算空间里的
+          // 会话；否则只有任务会话的空间会被误标成「当前筛选下没有会话」。
+          if (Number(row.is_playground) === 1) return;
+          const spaceId = String(row.spaceId || '').trim();
+          if (spaceId) spaceSessionCount[spaceId] = (spaceSessionCount[spaceId] || 0) + 1;
+        });
+        const spaces = spaceIndex.supported
+          ? Object.keys(spaceIndex.byId)
+            .map((id) => spaceIndex.byId[id])
+            .filter((space) => !uid || !space.uid || space.uid === uid)
+            .map((space) => ({
+              id: space.id,
+              uid: space.uid || '',
+              name: space.name || '',
+              order: space.order || 0,
+              pinned: !!space.pinned,
+              path: space.path || '',
+              sessionCount: spaceSessionCount[space.id] || 0,
+            }))
+            .sort((a, b) => {
+              if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+              if (a.order !== b.order) return a.order - b.order;
+              return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+            })
+          : [];
         const currentRules = uid
           ? (rulesByUid[uid] || (() => {
               const rules = getAutoCopyRules(DATA_DIR, uid);
@@ -15675,6 +15967,7 @@ function handleApi(req, res) {
         return json(res, 200, {
           ok: true,
           sessions,
+          spaces,
           count: sessions.length,
           totalBytes,
           uid,
@@ -15715,7 +16008,7 @@ function handleApi(req, res) {
             ? '客户端调试连接不可用，请在会话页点击「重启客户端并恢复连接」'
             : e.message,
         });
-      });
+      }));
   }
   // 本地跨账号会话检索：GET /api/search?q=&account=&workspace=&from=&to=&limit=&offset=
   // 只读本地索引库；不返回 token、不访问网络。q 为空时返回索引状态供 UI 判断。
@@ -16540,7 +16833,8 @@ function handleApi(req, res) {
       }
     });
   }
-  // 删除会话：默认仅所选物理 ID；显式 lineage 范围须先预览并确认 previewToken。
+  // 删除会话：删除即同步。开启自动同步后，会话在任一账号被删除都要在所有账号
+  // 一起消失，因此这里只有 lineage 一种范围（展开同源副本），且必须预览后再确认。
   if (req.method === 'POST' && p === '/api/sessions/delete') {
     return readBody(req).then(async (body) => {
       let ids;
@@ -16548,8 +16842,8 @@ function handleApi(req, res) {
       catch (e) { return json(res, 400, { ok: false, error: e.message }); }
       if (!ids.length) return json(res, 400, { ok: false, error: '未选择会话' });
       if (!ids.every(isValidSessionId)) return json(res, 400, { ok: false, error: '包含无效的会话 ID' });
-      const scope = body.scope === undefined ? 'selected' : body.scope;
-      if (!['selected', 'lineage'].includes(scope) || (body.preview !== undefined && typeof body.preview !== 'boolean')) {
+      if ((body.scope !== undefined && body.scope !== 'lineage')
+        || (body.preview !== undefined && typeof body.preview !== 'boolean')) {
         return json(res, 400, { ok: false, error: '无效的删除范围' });
       }
       let releaseSessionSync = null;
@@ -16561,9 +16855,8 @@ function handleApi(req, res) {
         if (typeof assertAccountSwitchIdle === 'function') {
           releaseSessionSync = await assertAccountSwitchIdle();
         }
-        // #511: ordinary deletion is strictly local to the selected physical IDs.
         const requestedSet = new Set(ids.map(String));
-        const members = scope === 'lineage' ? collectLineageMembersForDelete(DATA_DIR, ids) : ids.map(id => ({ id }));
+        const members = collectLineageMembersForDelete(DATA_DIR, ids);
         const memberIds = Array.from(new Set(members.map((m) => m.id).filter((id) => isValidSessionId(id))));
         if (!memberIds.length) return json(res, 404, { ok: false, error: '会话不存在或已删除' });
         const placeholders = sqlPlaceholders(memberIds);
@@ -16574,40 +16867,20 @@ function handleApi(req, res) {
         const matchedRows = before.filter((row) => matchedSet.has(String(row.id || '')));
         const cascaded = matchedIds.filter(id => !requestedSet.has(String(id))).length;
         const previewToken = crypto.createHash('sha256').update(JSON.stringify([
-          scope, [...requestedSet].sort(), matchedRows.map(row => [String(row.id), String(row.user_id)]).sort((a, b) => a[0].localeCompare(b[0])),
+          [...requestedSet].sort(), matchedRows.map(row => [String(row.id), String(row.user_id)]).sort((a, b) => a[0].localeCompare(b[0])),
         ])).digest('hex');
         if (body.preview === true) return json(res, 200, {
-          ok: true, scope, total: matchedIds.length, cascaded,
+          ok: true, scope: 'lineage', total: matchedIds.length, cascaded,
           accounts: new Set(matchedRows.map(row => String(row.user_id))).size, previewToken,
         });
-        if ((scope === 'lineage' || body.previewToken !== undefined) && body.previewToken !== previewToken) {
+        if (body.previewToken !== previewToken) {
           return json(res, 409, { ok: false, error: '删除范围已变化，请重新预览并确认' });
         }
-        // 1) 先完成可重试的文件与规则清理；失败时保留 DB 记录作为重试锚点。
-        const wbHome = PROFILE.dataRoot;
-        let filesRemoved = 0;
-        if (codeBuddyFiles) await assertSessionSyncIdle(matchedIds);
-        else for (const id of matchedIds) filesRemoved += deleteSessionFiles(wbHome, id);
-        // Persist the exclusion before removing DB retry anchors. File failures
-        // above leave the original relationship intact; later retries are safe.
-        const rulesRemoved = recordSessionDeletion(DATA_DIR, matchedRows, { preserveMembers: true });
-        // 2) 最后真实删除 DB 记录（非软删）。若此步失败，重复请求可安全重试。
-        if (matchedIds.length) {
-          const removeRecords = () => sqliteRun(
-            "DELETE FROM sessions WHERE id IN (" + sqlPlaceholders(matchedIds) + ");",
-            matchedIds
-          );
-          if (codeBuddyFiles) filesRemoved = await codeBuddyFiles.deleteSessions(matchedIds, removeRecords);
-          else await removeRecords();
-        }
-        // Keep the family graph until DB deletion succeeds so a failed bulk
-        // delete can be previewed and retried with the same linked members.
-        recordSessionDeletion(DATA_DIR, matchedRows);
-        matchedIds.forEach((id) => invalidateSessionSize(id));
+        const result = await deleteSessionCopies(matchedIds, matchedRows);
         await SESSION_SEARCH.initialize().catch(() => {});
         matchedIds.forEach((id) => SESSION_SEARCH.removeSession(id));
-        log(`[sessions-delete] 已真实删除 ${matchedIds.length} 个会话（DB + ${filesRemoved} 项文件，级联副本 ${cascaded}）`);
-        return json(res, 200, { ok: true, deleted: matchedIds.length, requested: ids.length, cascaded, filesRemoved, rulesRemoved });
+        log(`[sessions-delete] 已真实删除 ${result.deleted} 个会话（DB + ${result.filesRemoved} 项文件，同源副本 ${cascaded}）`);
+        return json(res, 200, { ok: true, deleted: result.deleted, requested: ids.length, cascaded, filesRemoved: result.filesRemoved, rulesRemoved: result.rulesRemoved });
       } catch (e) {
         const status = /账号正在切换|会话同步尚未完成/.test(String(e && e.message || '')) ? 409 : 500;
         return json(res, status, { ok: false, error: e.message });
@@ -16675,14 +16948,18 @@ function handleApi(req, res) {
       try { ids = normalizeSessionIdBatch(body && body.ids); }
       catch (e) { return json(res, 400, { ok: false, error: e.message }); }
       if (!ids.length) return json(res, 400, { ok: false, error: '未选择会话' });
-      return sqliteRun(
-        "UPDATE sessions SET deleted_at = NULL, updated_at = ? WHERE id IN (" + sqlPlaceholders(ids) + ");",
-        [Date.now(), ...ids]
-      )
-        .then(() => {
+      // 删除是按 lineage 级联到所有账号的，恢复同样按 lineage 撤销「已删除」
+      // 排除：会话重新出现就会在下次同步时回到其它账号，而不是只在当前账号存在。
+      return sqliteQuery('SELECT id, user_id FROM sessions WHERE id IN (' + sqlPlaceholders(ids) + ');', ids)
+        .then((before) => sqliteRun(
+          "UPDATE sessions SET deleted_at = NULL, updated_at = ? WHERE id IN (" + sqlPlaceholders(ids) + ");",
+          [Date.now(), ...ids]
+        ).then(() => {
+          try { clearAutoCopyDeletionExclusions(DATA_DIR, before, { lineageWide: true }); }
+          catch (error) { log('[sessions-restore] 解除同步排除失败: ' + error.message); }
           ids.forEach((id) => SESSION_SEARCH.scheduleSession(id));
           return json(res, 200, { ok: true, restored: ids.length });
-        })
+        }))
         .catch((e) => json(res, 500, { ok: false, error: e.message }));
     });
   }

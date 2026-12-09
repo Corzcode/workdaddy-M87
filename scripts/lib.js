@@ -1091,6 +1091,88 @@ function canonicalWorkspace(cwd) {
   return value;
 }
 
+// 官方 WorkBuddy 的「空间」（spaces 表）是会话分组的唯一来源：name 是侧边栏
+// 显示名，create_folder_path / space_folders 只是实际目录，不能拿来当分组标题。
+// 这里把空间表整理成「按 id 取元数据 + 按目录反查 id」的索引，供会话列表使用；
+// 旧版本或 CodeDaddy 没有 spaces 表时返回空索引，调用方退回按 cwd 分组。
+// 目录键用 canonicalWorkspace 归一（D:\x 与 D:/x 是同一个空间），Windows 大小写
+// 不敏感，所以查找键统一小写；name 保留原始拼写用于显示。
+function spacePathKey(value) {
+  return canonicalWorkspace(value).toLowerCase();
+}
+
+function emptySpaceIndex() {
+  return { supported: false, byId: Object.create(null), byPath: new Map() };
+}
+
+function buildSpaceIndex(spaces, folders) {
+  const byId = Object.create(null);
+  const byPath = new Map();
+  // 空间没有会话时也要能显示（用户要求「空分组也列出」），所以要保留一个可读的
+  // 实际目录用于悬停提示。优先级：空间自身目录 → 关联目录(space_folders) → 官方
+  // 管理目录，最后这个只是兜底，不能当主标题。
+  const createPathById = Object.create(null);
+  // 同一台机器上多个账号的工作目录可能完全相同（共享项目），同名目录在不同账号
+  // 下可能是不同的空间。路径映射按 uid 分域，另保留一份无 uid 的全局映射给没有
+  // user_id 的历史行兜底。
+  const addPath = (value, id, uid) => {
+    const key = spacePathKey(value);
+    if (!key) return;
+    const scoped = uid + '::' + key;
+    if (!byPath.has(scoped)) byPath.set(scoped, id);
+    if (!byPath.has('::' + key)) byPath.set('::' + key, id);
+  };
+  (Array.isArray(spaces) ? spaces : []).forEach((space) => {
+    const id = String((space && space.id) || '').trim();
+    if (!id) return;
+    const uid = String((space && space.user_id) || '').trim();
+    byId[id] = {
+      id,
+      uid,
+      name: String((space && space.name) || '').trim(),
+      order: Number(space && space.sort_order) || 0,
+      pinned: Number(space && space.pinned) === 1,
+      path: String((space && space.primary_folder_path) || '').trim(),
+    };
+    createPathById[id] = String((space && space.create_folder_path) || '').trim();
+    addPath(space && space.primary_folder_path, id, uid);
+    addPath(space && space.create_folder_path, id, uid);
+  });
+  (Array.isArray(folders) ? folders : []).forEach((folder) => {
+    const id = String((folder && folder.space_id) || '').trim();
+    if (!byId[id]) return;
+    const folderPath = String((folder && folder.path) || '').trim();
+    if (!byId[id].path && folderPath) byId[id].path = folderPath;
+    addPath(folder && folder.path, id, byId[id].uid);
+  });
+  Object.keys(byId).forEach((id) => {
+    if (!byId[id].path) byId[id].path = createPathById[id] || '';
+  });
+  return { supported: true, byId, byPath };
+}
+
+// 优先用官方会话行上的 space_id；老会话没有这个字段时按 cwd 反查空间目录。
+// 反查必须严格按账号分域：本账号没有登记这个目录时不能借用别的账号的空间，
+// 否则 B 账号的会话会显示成 A 账号的空间名（多账号共用项目目录时必然踩到）。
+// 只有完全没有 user_id 的历史行才允许走全局兜底。
+function resolveSessionSpace(row, index) {
+  if (!row || !index) return null;
+  const direct = String(row.space_id || '').trim();
+  if (direct && index.byId[direct]) return index.byId[direct];
+  if (!index.byPath) return null;
+  const key = spacePathKey(row.cwd);
+  if (!key) return null;
+  const uid = String(row.user_id || '').trim();
+  if (uid) {
+    const scoped = index.byPath.get(uid + '::' + key);
+    const hit = scoped && index.byId[scoped];
+    // 映射里可能残留别的账号的空间 id（历史数据 / 迁移），命中后仍要核对归属。
+    return hit && (!hit.uid || hit.uid === uid) ? hit : null;
+  }
+  const fallback = index.byPath.get('::' + key);
+  return fallback && index.byId[fallback] ? index.byId[fallback] : null;
+}
+
 function ensureAutoCopyMeta(meta) {
   const current = meta.autoCopy;
   if (current && current.version === 2 && current.sessions && current.sessionIndex && current.workspaces && current.copies) {
@@ -1664,9 +1746,11 @@ function removeAutoCopySession(dataDir, uid, sessionId) {
   return true;
 }
 
-// #511: a local deletion is a destination exclusion, never permission to erase
-// surviving siblings. Keep provenance so an all/workspace sync cannot recreate
-// the deleted copy. Explicit manual copy can still restore it.
+// 删除即同步（1.1.47 起）：会话在任一账号被删除，就在所有账号一起消失，所以
+// 每次删除都要给涉及账号写「已删除」排除，既挡住下一次全量同步把副本复制回来，
+// 也让 lineage 的成员信息留在元数据里供恢复时使用。真正的副本删除由调用方
+// （daemon 的 deleteSessionCopies / 官方删除核对）按 lineage 执行，本函数只负责
+// 记录与索引维护；preserveMembers 供「删除后仍要能重试/恢复」的路径使用。
 function recordSessionDeletion(dataDir, rows, options = {}) {
   const families = rows.map(row => {
     const lineageIds = new Set();
@@ -1703,8 +1787,43 @@ function isAutoCopyTargetExcluded(dataDir, lineageId, uid) {
   return !!(lineage && Array.isArray(lineage.excludedUids) && lineage.excludedUids.includes(String(uid || '').trim()));
 }
 
-// 仅供显式「所有账号」删除及来源关系检查使用；普通删除不展开。
-// 按 lineage 扩展到全部已关联物理副本；无 lineage 的会话映射回自身。
+// 会话在本账号恢复（官方客户端撤销删除，或 WorkDaddy 恢复接口）后，必须解除
+// 「该账号已删除」的排除标记，否则一次删除会永久挡住这个账号的后续同步。
+// 与 recordSessionDeletion 一样按来源关系（lineage）定位，不按标题推断。
+// 删除已经按 lineage 级联到所有账号，所以恢复也按 lineage 解除：会话重新出现
+// 就该在所有账号重新同步，而不是只在恢复它的那个账号存活。
+function clearAutoCopyDeletionExclusions(dataDir, rows, options = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (!list.length) return 0;
+  const meta = readMeta(dataDir);
+  const previous = meta.autoCopy;
+  const config = ensureAutoCopyMeta(meta);
+  let changed = config !== previous;
+  let cleared = 0;
+  for (const row of list) {
+    const uid = String(row && row.user_id || '').trim();
+    const id = String(row && row.id || '').trim();
+    if (!uid || !id) continue;
+    const lineageIds = new Set();
+    collectLineageMembersForDelete(dataDir, [id], lineageIds);
+    for (const lineageId of lineageIds) {
+      const lineage = config.sessions[lineageId];
+      if (!lineage || !Array.isArray(lineage.excludedUids)) continue;
+      const remaining = options.lineageWide
+        ? []
+        : lineage.excludedUids.filter((value) => String(value || '').trim() !== uid);
+      if (remaining.length === lineage.excludedUids.length) continue;
+      lineage.excludedUids = remaining;
+      cleared++;
+      changed = true;
+    }
+  }
+  if (changed) writeMeta(dataDir, meta);
+  return cleared;
+}
+
+// 删除的唯一范围：按 lineage 扩展到全部已关联物理副本（删除即同步）。
+// 无 lineage 的会话映射回自身，独立会话删除不会波及别的账号。
 // 返回 [{ uid, id, lineageId }]；uid 可能为空（脏索引），id 必有值。
 // Copy guards consult provenance repeatedly. Rebuild its graph only after the
 // meta-file fingerprint changes, rather than scanning every account per guard.
@@ -2536,6 +2655,10 @@ module.exports = {
   readAuthFile,
   updateMeta,
   canonicalWorkspace,
+  buildSpaceIndex,
+  emptySpaceIndex,
+  resolveSessionSpace,
+  spacePathKey,
   readAutoCopyConfig,
   getAutoCopyConfigStats,
   getAutoCopyRules,
@@ -2563,6 +2686,7 @@ module.exports = {
   collectLineageMembersForDelete,
   recordSessionDeletion,
   isAutoCopyTargetExcluded,
+  clearAutoCopyDeletionExclusions,
   getAutoCopyMapping,
   getAutoCopyMappings,
   migrateAutoCopyTargetRevisions,

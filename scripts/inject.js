@@ -2874,7 +2874,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '账号已导入，部分需重新登录': 'Account imported, some need to sign in again',
     '语言': 'Language', '中文': 'Chinese', '英语': 'English', 'English': 'English', '跟随系统': 'Follow system', '设置语言': 'Language', '首次打开时自动跟随系统语言；未匹配时使用英语。': 'The first launch follows your system language. English is used when no match is found.', '语言设置已更新': 'Language updated',
     'CodeBuddy 暂不支持毛玻璃主题': 'Frosted glass theme is not yet supported in CodeBuddy', '默认': 'Default', 'WorkDaddy 主题': 'WorkDaddy theme', '毛玻璃': 'Frosted glass', '护眼绿': 'Eye-care green', '赛博紫': 'Cyber purple', '主题外观': 'Theme appearance', '壁纸': 'Wallpaper', '头像': 'Avatar', '自定义壁纸': 'Custom wallpaper', '背景蒙版': 'Background overlay', '背景毛玻璃': 'Background blur', '恢复默认': 'Restore default', '恢复官方头像': 'Restore official avatar',
-    '加载中…': 'Loading…', '读取中…': 'Reading…', '正在读取设置…': 'Reading settings…', '查询中…': 'Checking…', '暂无快捷短语': 'No quick phrases', '暂无快捷短语，点击「+ 新增」添加': 'No quick phrases. Click “+ Add” to create one.', '当前还未添加模型': 'No models added yet', '还没有模型备份': 'No model backups yet', '当前筛选下没有会话': 'No sessions match the current filter', '暂无进行中的会话': 'No active sessions', '暂无官方壁纸': 'No built-in wallpapers', '还没有自定义壁纸，先上传一张': 'No custom wallpapers yet. Upload one to start.', '壁纸加载中…': 'Loading wallpapers…', '壁纸加载失败（daemon 不可达）': 'Wallpaper loading failed (daemon unavailable)',
+    '加载中…': 'Loading…', '读取中…': 'Reading…', '正在读取设置…': 'Reading settings…', '查询中…': 'Checking…', '暂无快捷短语': 'No quick phrases', '暂无快捷短语，点击「+ 新增」添加': 'No quick phrases. Click “+ Add” to create one.', '当前还未添加模型': 'No models added yet', '还没有模型备份': 'No model backups yet', '当前筛选下没有会话': 'No sessions match the current filter', '该空间还没有会话': 'No sessions in this space yet', '未命名空间': 'Untitled space', '暂无进行中的会话': 'No active sessions', '暂无官方壁纸': 'No built-in wallpapers', '还没有自定义壁纸，先上传一张': 'No custom wallpapers yet. Upload one to start.', '壁纸加载中…': 'Loading wallpapers…', '壁纸加载失败（daemon 不可达）': 'Wallpaper loading failed (daemon unavailable)',
     '发送失败: ': 'Send failed: ', '发送失败': 'Send failed', '打开面板失败: ': 'Could not open panel: ', '设置失败: ': 'Settings failed: ', '设置失败': 'Settings failed', '请求失败': 'Request failed', '操作失败': 'Operation failed', '读取文件失败': 'Could not read file', '复制失败': 'Copy failed', '复制失败: ': 'Copy failed: ', '删除失败: ': 'Delete failed: ', '删除失败': 'Delete failed', '切换失败: ': 'Switch failed: ', '应用主题失败: ': 'Could not apply theme: ', '蒙版设置失败: ': 'Overlay setting failed: ', '毛玻璃设置失败: ': 'Blur setting failed: ', '诊断设置保存失败: ': 'Could not save diagnostics setting: ', '无法连接本地服务: ': 'Cannot connect to local service: ', '请确认守护进程已运行': 'Make sure the daemon is running',
     '执行中': 'Running', '已停用': 'Disabled', '示例': 'Examples', '手动触发': 'Manual trigger', '等待触发': 'Waiting for trigger', '上次已完成': 'Last completed', '上次失败': 'Last failed', '上次已停止': 'Last stopped', '停止本次执行': 'Stop this run', '手动任务无需自动触发': 'Manual tasks do not need automatic triggers', '启用自动触发': 'Enable automatic triggers', '成长计划连续活跃天数': 'Consecutive active days in Growth Plan', '活跃天数读取失败': 'Unable to read active days', '正在读取活跃天数': 'Loading active days', '活跃 ': 'Active ', '此任务由事件或定时自动触发，无需手动运行': 'This task runs automatically on its event or schedule', '当前客户端不支持成长活跃查询': 'Growth activity is unavailable in this client',
     "天": "days", " 日": " day",
@@ -3000,8 +3000,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '时间': 'Time', '自动同步': 'Auto-sync', '模型名': 'Model name', '自定义名称': 'Custom name', '确认操作': 'Confirm operation', '小贴士': 'Tip',
     '解决 WorkBuddy 不支持多个同名模型的问题。': 'Solves WorkBuddy not supporting multiple models with the same name.',
     '清空': 'Clear', '继续': 'Continue', '更换': 'Change',
-    '删除所有账号同步副本': 'Delete synced copies across accounts', '删除选中会话及所有账号的同步副本': 'Delete selected sessions and their synced copies across accounts',
-    '删除所有账号的同源会话？': 'Delete linked sessions across all accounts?', '再次确认永久删除': 'Confirm permanent deletion again',
+    '再次确认永久删除': 'Confirm permanent deletion again',
     '继续确认': 'Continue to confirmation', '永久删除': 'Delete permanently',
     '将永久删除所选会话，以及已关联到其他账号的所有同步副本、消息文件和本地缓存。此操作不可恢复。': 'Permanently deletes the selected sessions and all synced copies, message files and local cache across accounts. This cannot be undone.',
     '消息文字阴影': 'Message text shadow', '增强壁纸上的消息文字辨识度': 'Improve message readability over wallpaper',
@@ -3158,11 +3157,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '已永久清理 ': 'Permanently cleaned ',
     '清理失败: ': 'Cleanup failed: ',
     '当前 daemon 还是旧版本，未加载清理接口。请完全退出并重新打开 WorkDaddy 后重试。': 'The running daemon is outdated and does not provide the cleanup endpoint. Fully quit and reopen WorkDaddy, then try again.',
-    '将删除': 'Delete', ' 个会话，涉及': ' sessions across',
+    '删除 {n} 个会话？': 'Delete {n} session(s)?', '将删除': 'Delete', ' 个会话，涉及': ' sessions across',
     '正在核对删除范围…': 'Checking the deletion scope…',
     '无法核对删除范围，请关闭后重试。': 'Cannot verify the deletion scope. Close this dialog and try again.',
     '将删除 {n} 个会话，涉及 {m} 个账号。': 'Delete {n} sessions across {m} accounts. ',
     '包含所选会话及其所有已关联副本，删除无法撤销。': 'Includes the selected sessions and all linked copies. Deletion cannot be undone.',
+    '其它账号里的同源会话、消息文件和本地缓存会一起删除，之后的同步也不会重新生成。': 'Their synced counterparts in other accounts, along with message files and local caches, are deleted too and will not be regenerated by later syncs.',
+    '如果还要保留其中任一会话，请点「取消」。': 'To keep any of these sessions, choose Cancel.',
     '仅删除所选会话，保留其他副本。自动同步不会在这些账号重新生成已删除的副本；如需恢复，可手动同步。删除无法撤销。': 'Only the selected sessions will be deleted; other copies are kept. Automatic sync will not recreate deleted copies in these accounts. To restore a copy, sync it manually. Deletion cannot be undone.',
     '含关联副本 {n} 个': ' including {n} linked copies',
     '无效的删除范围': 'Invalid deletion scope',
@@ -3252,7 +3253,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '切换到此账号': 'Switch to this account', '今天不再提醒': 'Do not remind me again today', '关闭': 'Close',
     '切换中…': 'Switching…', 'Token 用量统计': 'Token usage statistics', ' 分钟后': ' minutes', ' 小时后': ' hours', ' 天后': ' days',
     '未设置时间': 'no expiry time', '时间': 'Time', '近 7 天': 'Last 7 days', '近 30 天': 'Last 30 days', '近 90 天': 'Last 90 days',
-    '账号': 'Account', '全部账号': 'All accounts', '模型': 'Model', '全部模型': 'All models', '刷新': 'Refresh', '刷新统计': 'Refresh statistics', '开始日期': 'From', '结束日期': 'To',
+    '账号': 'Account', '全部账号': 'All accounts', '全部账号（未识别当前账号）': 'All accounts (current account not detected)', '模型': 'Model', '全部模型': 'All models', '刷新': 'Refresh', '刷新统计': 'Refresh statistics', '开始日期': 'From', '结束日期': 'To',
     '每日趋势': 'Daily trend', '暂无趋势数据': 'No trend data', '模型排行': 'Model ranking', ' 次': ' calls', '暂无模型数据': 'No model data', '暂无账号数据': 'No account data',
     // —— 第十六批：客户端调试端口丢失（官方自动更新后重启）状态页与一键恢复 ——
     '检测到客户端需要恢复': 'Client recovery needed',
@@ -10973,7 +10974,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     // ===== 会话 pane（构建：账号/时间筛选 + 按空间分组[默认2条/展开全部] + 刷新 + 批量操作[迁移/删除]）=====
     var sessionsState = {
-      uid: undefined, currentUid: '', range: 'all', minBytes: 0, totalBytes: null, list: [], selected: {}, wsExpanded: {}, accounts: [],
+      uid: undefined, currentUid: '', range: 'all', minBytes: 0, totalBytes: null, list: [], spaces: [], selected: {}, wsExpanded: {}, accounts: [],
       batchMode: false, autoCopy: null, autoCopyAll: false, autoSyncAutomations: false, autoSyncAutomationsBusy: false, autoCopyJob: null, autoCopyPollTimer: null,
       sharedPool: null, sharedPoolBusy: false, restoreBackupBusy: false, ownership: null,
       searchQuery: '', searchResults: [], searchState: '', searchMode: '', searchIndexed: 0, searchSessions: 0, searchHitTotal: 0, searchTimer: null, searchSerial: 0, searching: false
@@ -10982,6 +10983,26 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // 任务（未选择项目/一次性）会话：以官方 is_playground=1 为准。
       // 普通工作区也用 WorkBuddy\\YYYY-MM-DD-HH-MM-SS 命名，仅凭 cwd 无法区分。
       return !!(s && Number(s.is_playground) === 1);
+    }
+    // 分组键优先用官方空间 id：同一空间下的 D:\x 与 D:/x、以及一个空间的多个
+    // 关联目录都会落进同一组；旧库 / CodeDaddy 没有空间信息时退回 cwd。
+    function sessionGroupKeyUI(s) {
+      var owner = String((s && s.user_id) || sessionsState.uid || '');
+      var spaceId = String((s && s.spaceId) || '').trim();
+      return spaceId ? owner + '::space:' + spaceId : owner + '::' + ((s && s.cwd) || '(未指定空间)');
+    }
+    // 官方空间列表里也包括还没有任何会话的空空间：用户需要完整看到客户端侧边栏
+    // 里的全部空间（新建的空间往往先是空的），不能只显示「有会话的」那几个。
+    // 指定账号时只保留该账号的空间，避免多账号视图串组。
+    function sessionSpacesUI() {
+      var list = Array.isArray(sessionsState.spaces) ? sessionsState.spaces : [];
+      var uid = String(sessionsState.uid || '');
+      return list.filter(function (space) {
+        if (!space || !space.id) return false;
+        var owner = String(space.uid || '');
+        if (uid && owner && owner !== uid) return false;
+        return true;
+      });
     }
     function canonicalWorkspaceUI(cwd) {
       var value = String(cwd || '').trim().replace(/\\/g, '/');
@@ -11097,8 +11118,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<span class="wbs-sess-batch-count" id="wbs-sess-batch-count">已选 0</span>' +
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-copy" title="同步选中到其他账号"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><span>同步</span></button>' +
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-export" title="使用密码导出选中会话">' + EXPORT_ICON + '<span>导出</span></button>' +
-        '<button class="wbs-sess-bbtn wbs-sess-delbtn" type="button" id="wbs-sess-delete" title="删除选中"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg><span>删除</span></button>' +
-        '<button class="wbs-sess-bbtn wbs-sess-delbtn" type="button" id="wbs-sess-delete-all" style="display:none" title="删除选中会话及所有账号的同步副本">' + TRASH_SVG + '<span>删除所有账号同步副本</span></button>' +
+        '<button class="wbs-sess-bbtn wbs-sess-delbtn" type="button" id="wbs-sess-delete" title="删除选中（同步删除所有账号的同源副本）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg><span>删除</span></button>' +
         '<button class="wbs-sess-bbtn wbs-sess-done" type="button" id="wbs-sess-done">取消</button>' +
         '</div>' +
         '</div>' +
@@ -11229,14 +11249,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         sessionsState.accounts = accts;
         var curUid = (d && d.current && d.current.uid) || '';
         sessionsState.currentUid = curUid;
-        var curName = '当前账号';
+        // 识别不出当前账号时（多份登录态无法判定 / 账号能力关闭），不传 uid 拿到
+        // 的其实是全部账号；下拉首项必须如实写明，否则「当前账号」会显示成别人
+        // 的会话与空分组，看起来像串号。
+        var curName = curUid ? '当前账号' : '全部账号（未识别当前账号）';
         for (var i = 0; i < accts.length; i++) if (accts[i].uid === curUid) curName = accts[i].nickname || curName;
         var html = '<option value="">' + esc(curName) + '</option>';
         accts.forEach(function (a) {
           if (a.uid === curUid) return;
           html += '<option value="' + escAttr(a.uid) + '">' + esc(a.nickname || '账号' + a.uid.slice(0, 4)) + '</option>';
         });
-        html += '<option value="*">全部账号</option>';
+        // 识别不出当前账号时首项已经等于「全部账号」，不再重复一个同义选项。
+        if (curUid) html += '<option value="*">全部账号</option>';
         sel.innerHTML = html;
         // 恢复当前筛选：uid=undefined(当前账号,value="") / ''(全部,value="*") / 具体 uid
         sel.value = sessionsState.uid === '' ? '*' : (sessionsState.uid || '');
@@ -11271,7 +11295,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!listEl) return;
       var silent = !!(options && options.silent);
       if (silent && (!canRefreshSessions() || sessionsState.loading)) return;
-      var snapshot = silent ? JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.autoCopyAll, sharedPoolUiStateKey(sessionsState.sharedPool), sessionsState.ownership]) : null;
+      var snapshot = silent ? JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.autoCopyAll, sharedPoolUiStateKey(sessionsState.sharedPool), sessionsState.ownership, sessionsState.spaces]) : null;
       var serial = sessionsState.readSerial = (sessionsState.readSerial || 0) + 1;
       sessionsState.loading = true;
       if (!silent) listEl.innerHTML = '<div class="wbs-empty">加载中…</div>';
@@ -11289,6 +11313,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             sessionsState.autoCopy = null;
             sessionsState.autoCopyAll = false;
             sessionsState.ownership = null;
+            sessionsState.spaces = [];
             sessionsState.selected = {};
             updateSessCount();
             listEl.innerHTML = '<div class="wbs-empty">' +
@@ -11298,14 +11323,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           return;
         }
         // A local rule toggle may finish before this older read returns.
-        if (silent && snapshot !== JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.autoCopyAll, sharedPoolUiStateKey(sessionsState.sharedPool), sessionsState.ownership])) return;
+        if (silent && snapshot !== JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.autoCopyAll, sharedPoolUiStateKey(sessionsState.sharedPool), sessionsState.ownership, sessionsState.spaces])) return;
         var nextList = (d && d.sessions) || [];
         var nextAutoCopy = (d && d.autoCopy) || null;
-        if (silent && snapshot === JSON.stringify([nextList, d && d.totalBytes, nextAutoCopy, !!(d && d.autoCopyAll), sharedPoolUiStateKey(d && d.sharedPool), d && d.ownership])) return;
+        var nextSpaces = (d && d.spaces) || [];
+        if (silent && snapshot === JSON.stringify([nextList, d && d.totalBytes, nextAutoCopy, !!(d && d.autoCopyAll), sharedPoolUiStateKey(d && d.sharedPool), d && d.ownership, nextSpaces])) return;
         // Capture at response time so scrolling during the request is retained.
         var listScroll = listEl.scrollTop, bodyScroll = body.scrollTop;
         // 任务会话（is_playground=1）保留在列表中，由渲染层归入「任务」分组展示与操作。
         sessionsState.list = nextList;
+        sessionsState.spaces = nextSpaces;
         sessionsState.totalBytes = d && d.totalBytes;
         sessionsState.autoCopy = nextAutoCopy;
         sessionsState.autoCopyAll = !!(d && d.autoCopyAll);
@@ -11594,9 +11621,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       updateAutoCopyAllButton();
       if (typeof updateAutomationSyncButton === 'function') updateAutomationSyncButton();
       if (typeof updateSharedPoolButton === 'function') updateSharedPoolButton();
-      if (!filteredSessions().length) {
-        var ownership = sessionsState.ownership;
-        var mismatch = !!(ownership && ownership.mismatch && isSharedPoolEnabledUI());
+      // 没有会话但官方空间不为空时不能显示「当前筛选下没有会话」就结束：空格
+      // 空间本身也是用户要知道的信息（可以在这里新建、重命名、删除）。
+      var spaceList = sessionSpacesUI();
+      // 共享池的「会话归属其他账号」提示优先于空分组：当前账号只要有一个空空间
+      // 就改显示「该空间还没有会话」，会把真正可修复的归属问题盖掉。
+      var ownership = sessionsState.ownership;
+      var mismatch = !!(ownership && ownership.mismatch && isSharedPoolEnabledUI());
+      if (!filteredSessions().length && (mismatch || !spaceList.length)) {
         if (mismatch) {
           listEl.innerHTML = '<div class="wbs-empty">当前账号没有会话，检测到 ' + esc(String(ownership.otherTotal || 0)) +
             ' 个会话归属其他账号。共享会话池可以把它们切回当前账号。<br>' +
@@ -11630,9 +11662,70 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (isTaskSessionRecordUI(s)) { tasks.push(s); return; }
         var cwd = s.cwd || '(未指定空间)';
         var owner = String(s.user_id || sessionsState.uid || '');
-        var groupKey = owner + '::' + cwd;
-        if (!groups[groupKey]) { groups[groupKey] = { cwd: cwd, uid: owner, items: [] }; wsOrder.push(groupKey); }
+        var groupKey = sessionGroupKeyUI(s);
+        if (!groups[groupKey]) {
+          groups[groupKey] = {
+            cwd: cwd,
+            uid: owner,
+            items: [],
+            seen: wsOrder.length,
+            spaceId: String(s.spaceId || '').trim(),
+            spaceName: String(s.spaceName || '').trim(),
+            spaceOrder: Number(s.spaceOrder) || 0,
+            spacePinned: !!s.spacePinned,
+            cwds: Object.create(null),
+          };
+          wsOrder.push(groupKey);
+        }
+        groups[groupKey].cwds[canonicalWorkspaceUI(cwd)] = true;
         groups[groupKey].items.push(s);
+      });
+      // 官方空间里还没有可见会话的也列出来：组头照常显示空间名与排序，正文给出
+      // 「没有会话」的说明。sessionCount 来自未按时间筛选的会话数，用来区分
+      // 「空间本来就是空的」和「有会话但被当前筛选挡住了」。
+      var existingSpaceIds = Object.create(null);
+      Object.keys(groups).forEach(function (key) { existingSpaceIds[String(groups[key].spaceId || '')] = true; });
+      spaceList.forEach(function (space) {
+        var owner = String(space.uid || sessionsState.uid || '');
+        var groupKey = owner + '::space:' + String(space.id);
+        // 空间 id 在全库唯一：已经有同 id 的组就跳过，避免历史空间缺 user_id 时
+        // 与有会话的组用不同的键拼出两个同名空组。
+        if (existingSpaceIds[String(space.id)]) return;
+        groups[groupKey] = {
+          cwd: String(space.path || ''),
+          uid: owner,
+          items: [],
+          seen: wsOrder.length,
+          spaceId: String(space.id),
+          spaceName: String(space.name || '').trim(),
+          spaceOrder: Number(space.order) || 0,
+          spacePinned: !!space.pinned,
+          cwds: Object.create(null),
+          spaceSessionCount: Number(space.sessionCount) || 0,
+        };
+        existingSpaceIds[String(space.id)] = true;
+        wsOrder.push(groupKey);
+      });
+      // 与官方侧边栏一致：置顶空间在前，其余按 spaces.sort_order。排序直接采用
+      // 后端下发的 spaces 顺序（已按置顶 / sort_order / 名称定序），空组和有会话
+      // 组混在同一条序里；没有官方空间归属的会话（旧库 / CodeDaddy）保持首次
+      // 出现顺序排在最后。sort_order 相同时不能退回「谁先出现」。
+      var spaceRank = Object.create(null);
+      spaceList.forEach(function (space, index) { spaceRank[String(space.id)] = index; });
+      wsOrder.sort(function (a, b) {
+        var ga = groups[a];
+        var gb = groups[b];
+        var pa = ga.spaceId ? (ga.spacePinned ? 0 : 1) : 2;
+        var pb = gb.spaceId ? (gb.spacePinned ? 0 : 1) : 2;
+        if (pa !== pb) return pa - pb;
+        if (pa < 2) {
+          var ra = spaceRank[ga.spaceId];
+          var rb = spaceRank[gb.spaceId];
+          if (ra === undefined) ra = 100000 + ga.spaceOrder;
+          if (rb === undefined) rb = 100000 + gb.spaceOrder;
+          if (ra !== rb) return ra - rb;
+        }
+        return ga.seen - gb.seen;
       });
       var html = '';
       var batch = sessionsState.batchMode;
@@ -11673,11 +11766,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var more = arr.length - vis.length;
         var checkedAll = arr.every(function (s) { return sessionsState.selected[s.id]; });
         var workspaceMarked = arr.some(function (s) { return !!s.autoCopyWorkspace; });
-        var autoWorkspace = group.cwd === '(未指定空间)' ? '' : autoCopyButton('workspace', group.cwd, group.uid, workspaceMarked, false);
+        // 空间级自动同步按目录存规则：一个空间关联多个目录时不提供整组开关，
+        // 避免一次点击只改到其中一部分目录。
+        var groupCwds = Object.keys(group.cwds || {});
+        var singleCwd = groupCwds.length === 1 ? groupCwds[0] : '';
+        var autoWorkspace = (singleCwd && singleCwd !== '(未指定空间)')
+          ? autoCopyButton('workspace', singleCwd, group.uid, workspaceMarked, false)
+          : '';
+        // 标题用官方空间名（两边一致）；悬停补充实际目录，方便定位。
+        var groupLabel = group.spaceName || shortWs(group.cwd) || '未命名空间';
+        var groupTitle = group.spaceName
+          ? (group.cwd && group.cwd !== '(未指定空间)' ? group.spaceName + ' · ' + group.cwd : group.spaceName)
+          : group.cwd;
         html += '<div class="wbs-sess-group">' +
           '<div class="wbs-sess-group-head">' +
-          (batch ? '<input type="checkbox" class="wbs-ws-check" data-ws="' + escAttr(groupKey) + '"' + (checkedAll ? ' checked' : '') + '>' : '') +
-          '<span class="wbs-sess-group-name" title="' + escAttr(group.cwd) + '"><span class="wbs-sess-group-type">空间</span>' + esc(shortWs(group.cwd)) + '</span>' +
+          (batch && arr.length ? '<input type="checkbox" class="wbs-ws-check" data-ws="' + escAttr(groupKey) + '"' + (checkedAll ? ' checked' : '') + '>' : '') +
+          '<span class="wbs-sess-group-name" title="' + escAttr(groupTitle) + '"><span class="wbs-sess-group-type">空间</span>' + esc(groupLabel) + '</span>' +
           (batch ? '' : autoWorkspace) +
           '<span class="wbs-sess-group-count">' + arr.length + '</span>' +
           '</div>';
@@ -11694,6 +11798,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             '<span class="wbs-sess-size" title="会话大小（消息和附件）">' + sessionCopySizeText(s.totalBytes) + '</span>' +
             '</div>';
         });
+        if (!arr.length) {
+          // 空空间也保留一行说明：有会话但被时间/大小筛选挡住时不要误导成空空间。
+          var emptyHint = group.spaceSessionCount > 0 ? '当前筛选下没有会话' : '该空间还没有会话';
+          html += '<div class="wbs-sess-row wbs-sess-row-empty"><span class="wbs-sess-main"><span class="wbs-sess-meta">' + esc(emptyHint) + '</span></span></div>';
+        }
         if (more > 0) html += '<button class="wbs-sess-more" type="button" data-action="expand" data-ws="' + escAttr(groupKey) + '">展开</button>';
         if (shown >= arr.length && arr.length > SESS_WS_INIT) html += '<button class="wbs-sess-more" type="button" data-action="collapse" data-ws="' + escAttr(groupKey) + '">收起</button>';
         html += '</div>';
@@ -12078,7 +12187,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           var w = wsCheck.getAttribute('data-ws');
           var arr = filteredSessions().filter(function (s) {
             if (w === '__TASKS__') return isTaskSessionRecordUI(s);
-            return String(s.user_id || sessionsState.uid || '') + '::' + (s.cwd || '(未指定空间)') === w;
+            return sessionGroupKeyUI(s) === w;
           });
           var on = wsCheck.checked;
           arr.forEach(function (s) { sessionsState.selected[s.id] = on; });
@@ -12094,7 +12203,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           else {
             var groupItems = filteredSessions().filter(function (s) {
               if (w2 === '__TASKS__') return isTaskSessionRecordUI(s);
-              return String(s.user_id || sessionsState.uid || '') + '::' + (s.cwd || '(未指定空间)') === w2;
+              return sessionGroupKeyUI(s) === w2;
             });
             sessionsState.wsExpanded[w2] = groupItems.length;
           }
@@ -12185,12 +12294,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var cp = sessionsPane.querySelector('#wbs-sess-copy');
       var ex = sessionsPane.querySelector('#wbs-sess-export');
       var dl = sessionsPane.querySelector('#wbs-sess-delete');
-      var da = sessionsPane.querySelector('#wbs-sess-delete-all');
       var poolEnabled = isSharedPoolEnabledUI();
       if (cp) cp.style.display = n && !poolEnabled ? '' : 'none';
       if (ex) ex.style.display = n ? '' : 'none';
       if (dl) dl.style.display = n ? '' : 'none';
-      if (da) da.style.display = n ? '' : 'none';
+      // 只剩空分组时不要让人进批量模式：进去以后复制/删除/同步都因为「已选 0」
+      // 而隐藏，只剩一个「取消」，看起来像按钮坏了。
+      var batchBtn = sessionsPane.querySelector('#wbs-sess-batch');
+      if (batchBtn) batchBtn.disabled = !sessionsState.batchMode && filteredSessions().length === 0;
       syncCheckAllBtn();
     }
     // 全选按钮：根据当前是否全选切换图标（勾选框 空/勾选 两种状态）与文案
@@ -12484,14 +12595,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           var ids = selectedSessIds();
           if (!ids.length) { toast('请先勾选要删除的会话', true, root); return; }
           openDeleteModal(ids);
-        });
-      }
-      var delAllBtn = sessionsPane.querySelector('#wbs-sess-delete-all');
-      if (delAllBtn) {
-        delAllBtn.addEventListener('click', function () {
-          var ids = selectedSessIds();
-          if (!ids.length) { toast('请先勾选要删除的会话', true, root); return; }
-          openDeleteModal(ids, true);
         });
       }
       // 取消（退出批量模式，恢复工具栏右侧按钮）
@@ -12834,62 +12937,95 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       okBtn.onclick = submit;
       cancelBtn.focus();
     }
-    function openDeleteModal(ids, allAccounts) {
+    // 删除即同步：开启自动同步后，删除和新增一样要在所有账号一起生效，所以这里
+    // 没有「只删当前账号」的选项，一律按同源关系展开全部副本。
+    // 删除前必须走两级提示：第一级只核对范围与账号数；第二级单独说明后果（跨账号、
+    // 不可恢复），把按钮换成红色危险样式并短暂禁用，避免连点两下跳过提示。
+    function openDeleteModal(ids) {
       ids = ids.slice();
-      var scope = allAccounts ? 'lineage' : 'selected';
       var titleEl = sessionsPane.querySelector('#wbs-sess-modal-title');
       var body = sessionsPane.querySelector('#wbs-sess-modal-body');
       var okBtn = sessionsPane.querySelector('#wbs-sess-modal-ok');
       var cancelBtn = sessionsPane.querySelector('#wbs-sess-modal-cancel');
-      var confirmed = !allAccounts;
+      // 会话面板作用域里没有 injectCodeBuddyIdeMode 的 t()，这里自带翻译函数。
+      function tr(value) { return wbsTranslateString(value, WBS_LANGUAGE); }
+      var confirmed = false;
       var pending = false;
       var previewToken = null;
-      titleEl.textContent = allAccounts ? '删除所有账号的同源会话？' : '删除 ' + ids.length + ' 个会话？';
-      okBtn.textContent = allAccounts ? '继续确认' : '确定';
-      okBtn.disabled = true;
-      okBtn.classList.remove('is-loading');
-      okBtn.removeAttribute('aria-busy');
-      showSessModal(true);
+      var previewTotal = 0;
+      var previewAccounts = 0;
+      var armTimer = null;
+      var stepStartedAt = 0;
+      function clearArmTimer() {
+        if (armTimer) { clearTimeout(armTimer); armTimer = null; }
+      }
+      function resetOkButton() {
+        clearArmTimer();
+        okBtn.classList.remove('wbs-modal-danger');
+        okBtn.disabled = false;
+        okBtn.classList.remove('is-loading');
+        okBtn.removeAttribute('aria-busy');
+      }
       function loadDeletePreview() {
         previewToken = null;
-        confirmed = !allAccounts;
-        titleEl.textContent = allAccounts ? '删除所有账号的同源会话？' : '删除 ' + ids.length + ' 个会话？';
+        confirmed = false;
+        previewTotal = 0;
+        previewAccounts = 0;
+        stepStartedAt = 0;
+        resetOkButton();
+        titleEl.textContent = tr('删除 ' + ids.length + ' 个会话？');
+        okBtn.textContent = tr('继续确认');
         okBtn.disabled = true;
-        okBtn.textContent = allAccounts ? '继续确认' : '确定';
-        body.textContent = '正在核对删除范围…';
+        body.textContent = tr('正在核对删除范围…');
         api('/api/sessions/delete', {
           method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ ids: ids, scope: scope, preview: true }),
+          body: JSON.stringify({ ids: ids, scope: 'lineage', preview: true }),
         }).then(function (data) {
           if (okBtn.onclick !== submit) return;
           previewToken = data.previewToken;
-          body.textContent = '将删除 ' + data.total + ' 个会话，涉及 ' + data.accounts + ' 个账号。' +
-            (allAccounts ? '包含所选会话及其所有已关联副本，删除无法撤销。' :
-              '仅删除所选会话，保留其他副本。自动同步不会在这些账号重新生成已删除的副本；如需恢复，可手动同步。删除无法撤销。');
-          okBtn.disabled = !previewToken || !data.total;
+          previewTotal = Number(data.total) || 0;
+          previewAccounts = Number(data.accounts) || 0;
+          body.textContent = tr('将删除 ' + previewTotal + ' 个会话，涉及 ' + previewAccounts + ' 个账号。') +
+            tr('包含所选会话及其所有已关联副本，删除无法撤销。');
+          okBtn.disabled = !previewToken || !previewTotal;
         }).catch(function (error) {
           if (okBtn.onclick !== submit) return;
-          body.textContent = '无法核对删除范围，请关闭后重试。';
+          body.textContent = tr('无法核对删除范围，请关闭后重试。');
           toast('删除失败: ' + (error.message || error), true, root);
         });
       }
+      // 第二级提示：这一屏只讲后果，并让「永久删除」变成红色危险按钮。
+      function showFinalWarning() {
+        confirmed = true;
+        stepStartedAt = Date.now();
+        titleEl.textContent = tr('再次确认永久删除');
+        body.innerHTML =
+          '<div class="wbs-modal-warn">' + tr('删除后无法恢复。') + '</div>' +
+          '<div>' + tr('将删除 ' + previewTotal + ' 个会话，涉及 ' + previewAccounts + ' 个账号。') + '</div>' +
+          '<div class="wbs-modal-sub">' + tr('其它账号里的同源会话、消息文件和本地缓存会一起删除，之后的同步也不会重新生成。') + '</div>' +
+          '<div class="wbs-modal-sub">' + tr('如果还要保留其中任一会话，请点「取消」。') + '</div>';
+        okBtn.textContent = tr('永久删除');
+        okBtn.classList.add('wbs-modal-danger');
+        // 先禁用再启用：连点两下「继续确认」不能直接跳过这一屏，至少要看一次后果。
+        okBtn.disabled = true;
+        cancelBtn.focus();
+        armTimer = setTimeout(function () {
+          armTimer = null;
+          if (okBtn.onclick === submit && confirmed && !pending) okBtn.disabled = false;
+        }, 700);
+      }
       var submit = function () {
         if (pending || !previewToken || okBtn.disabled) return;
-        if (!confirmed) {
-          confirmed = true;
-          titleEl.textContent = '再次确认永久删除';
-          okBtn.textContent = '永久删除';
-          cancelBtn.focus();
-          return;
-        }
+        if (!confirmed) { showFinalWarning(); return; }
+        if (Date.now() - stepStartedAt < 350) return;
         pending = true;
         okBtn.disabled = true;
-        okBtn.textContent = '删除中…';
+        okBtn.textContent = tr('删除中…');
         okBtn.classList.add('is-loading');
         okBtn.setAttribute('aria-busy', 'true');
         api('/api/sessions/delete', {
           method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ ids: ids, scope: scope, previewToken: previewToken }),
+          body: JSON.stringify({ ids: ids, scope: 'lineage', previewToken: previewToken }),
         }).then(function (d) {
           var extra = (d && d.cascaded) ? '，含关联副本 ' + d.cascaded + ' 个' : '';
           toast('已删除 ' + ((d && typeof d.deleted === 'number') ? d.deleted : ids.length) + ' 个会话' + extra, false, root);
@@ -12906,6 +13042,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           }
         });
       };
+      resetOkButton();
+      cancelBtn.disabled = false;
+      titleEl.textContent = tr('删除 ' + ids.length + ' 个会话？');
+      okBtn.textContent = tr('继续确认');
+      okBtn.disabled = true;
+      showSessModal(true);
       okBtn.onclick = submit;
       loadDeletePreview();
       cancelBtn.focus();
@@ -12920,7 +13062,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (mask) mask.style.display = show ? '' : 'none';
       if (!show) {
         var okBtn = sessionsPane.querySelector('#wbs-sess-modal-ok');
-        if (okBtn) okBtn.onclick = null;
+        if (okBtn) {
+          okBtn.onclick = null;
+          okBtn.classList.remove('wbs-modal-danger');
+        }
       }
     }
 
@@ -22275,6 +22420,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-sess-more:hover{border-color:var(--wb-border-strong,#bbb);color:var(--wb-color-text-primary,#1f1f1f)}',
     '.wbs-sess-row{display:flex;align-items:flex-start;gap:8px;padding:6px 8px;border:1px solid transparent;border-radius:8px;cursor:pointer;transition:background .15s}',
     '.wbs-sess-row:hover{background:var(--wb-bg-hover,#f5f5f5)}',
+    '.wbs-sess-row-empty{cursor:default;opacity:.72}',
+    '.wbs-sess-row-empty:hover{background:transparent}',
     '.wbs-sess-tasks .wbs-sess-row{cursor:default}',
     '.wbs-sess-row:has(input:checked){border-color:#fff;background:color-mix(in srgb,#fff 10%,transparent)}',
     '.wbs-sess-row input{margin:2px 0 0;accent-color:#fff;flex-shrink:0}',
