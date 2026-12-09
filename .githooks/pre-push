@@ -80,7 +80,8 @@ if [ ! -f "$1" ]; then
   exit 1
 fi
 
-log="$root/.git/pre-push-tests.log"
+# 用 git-dir 而非 $root/.git：链式 worktree 里 .git 是文件，写日志会直接失败。
+log="$git_dir/pre-push-tests.log"
 reporter=''
 if node --help 2>&1 | grep -q -- '--test-reporter'; then
   reporter='--test-reporter=dot'
