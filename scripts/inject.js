@@ -11280,6 +11280,23 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (sessionsState.uid !== undefined) url += '&uid=' + encodeURIComponent(sessionsState.uid);
       return api(url).then(function (d) {
         if (!alive || serial !== sessionsState.readSerial || (silent && !canRefreshSessions())) return;
+        // 宿主还没生成会话库时 daemon 返回空态（sessionDbMissing）。这不是加载
+        // 失败，也不该把列表清成空白：给出可操作的说明，等客户端产生会话后刷新。
+        if (d && d.sessionDbMissing) {
+          if (!silent) {
+            sessionsState.list = [];
+            sessionsState.totalBytes = null;
+            sessionsState.autoCopy = null;
+            sessionsState.autoCopyAll = false;
+            sessionsState.ownership = null;
+            sessionsState.selected = {};
+            updateSessCount();
+            listEl.innerHTML = '<div class="wbs-empty">' +
+              esc(d.hint || '尚未找到会话数据：宿主客户端保存首个会话后会自动生成会话数据库。') +
+              (d.sessionDbPath ? '<br>' + esc(d.sessionDbPath) : '') + '</div>';
+          }
+          return;
+        }
         // A local rule toggle may finish before this older read returns.
         if (silent && snapshot !== JSON.stringify([sessionsState.list, sessionsState.totalBytes, sessionsState.autoCopy, sessionsState.autoCopyAll, sharedPoolUiStateKey(sessionsState.sharedPool), sessionsState.ownership])) return;
         var nextList = (d && d.sessions) || [];
@@ -20372,7 +20389,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (typeof closeAccountNotePopover === 'function') closeAccountNotePopover();
       list.innerHTML = '';
       if (!state.accounts.length) {
-        list.appendChild(el('div', 'wbs-empty', '还没有备份账号。打开/登录一次 WorkBuddy 后会自动备份，稍后再来查看。'));
+        // 宿主名不能写死：CodeDaddy 的宿主是 CodeBuddy，文案里出现 WorkBuddy 会让
+        // 刚安装的用户以为账号页坏了。顺带提示「账号互通」这条新装用户最常用的入口。
+        list.appendChild(el('div', 'wbs-empty', '还没有备份账号。打开/登录一次 ' + (CAPS.clientName || 'WorkBuddy') +
+          ' 后会自动备份；也可以点右上角「账号互通」导入其他产品已登录的账号。'));
         return;
       }
       state.accounts.forEach(function (a) {

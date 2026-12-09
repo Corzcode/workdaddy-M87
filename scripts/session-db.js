@@ -1,11 +1,60 @@
 'use strict';
 
+const fs = require('node:fs');
+const path = require('node:path');
 const { spawn } = require('node:child_process');
 
 const JS_SAFE_INTEGER_MIN = BigInt(Number.MIN_SAFE_INTEGER);
 const JS_SAFE_INTEGER_MAX = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_SESSION_ID_BATCH = 100;
 const MAX_SESSION_ID_LENGTH = 200;
+
+// node:sqlite 以只读方式打开一个还没有生成的库时，只会返回一句
+// “unable to open database file”。用户看到的却是「会话加载失败」，
+// 会误以为会话被删光。这里把「宿主还没生成库」单独标出来，交给上层
+// 翻译成空态提示。
+const DB_OPEN_FAILURE = /unable to open database file|SQLITE_CANTOPEN|unable to open the database file/i;
+const SESSION_DB_MISSING = 'SESSION_DB_MISSING';
+const SESSION_DB_UNREADABLE = 'SESSION_DB_UNREADABLE';
+
+function dbPathState(dbPath) {
+  try {
+    return fs.statSync(dbPath).isFile() ? 'file' : 'blocked';
+  } catch (_) {
+    return 'missing';
+  }
+}
+
+/** 写操作（run/transaction）允许自建目录：新建用户的库目录可能还没被创建。 */
+function ensureDbDirectory(dbPath) {
+  try { fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 }); } catch (_) {}
+}
+
+/**
+ * 把底层 sqlite 错误分成三类：
+ * - 库文件不存在 → SESSION_DB_MISSING（面板显示“尚未生成”空态）
+ * - 库存在但打不开 → SESSION_DB_UNREADABLE（提示占用/权限）
+ * - 其余（SQL 语法、缺表等）保持原文案，不掩盖真实缺陷
+ */
+function translateDbError(error, dbPath, action) {
+  const message = String(error && error.message || error || '');
+  if (DB_OPEN_FAILURE.test(message)) {
+    const state = dbPathState(dbPath);
+    if (state === 'missing') {
+      const missing = new Error(`会话数据库尚未生成：${dbPath}`);
+      missing.code = SESSION_DB_MISSING;
+      missing.dbPath = dbPath;
+      return missing;
+    }
+    const blocked = new Error(state === 'blocked'
+      ? `会话数据库路径被其他文件或目录占用：${dbPath}`
+      : `会话数据库无法打开：${dbPath}（文件被其他程序占用或没有读取权限）`);
+    blocked.code = SESSION_DB_UNREADABLE;
+    blocked.dbPath = dbPath;
+    return blocked;
+  }
+  return new Error(`sqlite ${action}失败: ${message}`);
+}
 
 function loadNodeSqlite() {
   try {
@@ -408,26 +457,28 @@ function createSessionDb(options = {}) {
           db = new sqliteModule.DatabaseSync(dbPath, { readOnly: true });
           return db.prepare(sql).all(...values).map((row) => Object.fromEntries(Object.entries(row)));
         } catch (error) {
-          throw new Error(`sqlite 查询失败: ${error.message}`);
+          throw translateDbError(error, dbPath, '查询');
         } finally {
           if (db) { try { db.close(); } catch (_) {} }
         }
       },
       async run(sql, params = []) {
         const values = normalizeParameters(sql, params);
+        ensureDbDirectory(dbPath);
         let db;
         try {
           db = new sqliteModule.DatabaseSync(dbPath);
           const result = db.prepare(sql).run(...values);
           return { changes: Number(result.changes), lastInsertRowid: result.lastInsertRowid };
         } catch (error) {
-          throw new Error(`sqlite 写入失败: ${error.message}`);
+          throw translateDbError(error, dbPath, '写入');
         } finally {
           if (db) { try { db.close(); } catch (_) {} }
         }
       },
       async transaction(statements) {
         const preparedStatements = normalizeTransactionStatements(statements);
+        ensureDbDirectory(dbPath);
         let db;
         try {
           db = new sqliteModule.DatabaseSync(dbPath);
@@ -443,7 +494,7 @@ function createSessionDb(options = {}) {
           return results;
         } catch (error) {
           if (db) { try { db.exec('ROLLBACK'); } catch (_) {} }
-          throw new Error(`sqlite 事务失败: ${error.message}`);
+          throw translateDbError(error, dbPath, '事务');
         } finally {
           if (db) { try { db.close(); } catch (_) {} }
         }
@@ -455,7 +506,12 @@ function createSessionDb(options = {}) {
     backend: 'sqlite3-cli',
     async all(sql, params = []) {
       const compiled = bindCliSql(sql, params);
-      const stdout = await runCli(sqliteCommand, ['-readonly', '-json', dbPath], `${compiled}\n`);
+      let stdout;
+      try {
+        stdout = await runCli(sqliteCommand, ['-readonly', '-json', dbPath], `${compiled}\n`);
+      } catch (error) {
+        throw translateDbError(error, dbPath, '查询');
+      }
       if (!stdout.trim()) return [];
       try {
         const rows = JSON.parse(stdout);
@@ -467,11 +523,13 @@ function createSessionDb(options = {}) {
     },
     async run(sql, params = []) {
       const compiled = bindCliSql(sql, params);
+      ensureDbDirectory(dbPath);
       await runCli(sqliteCommand, [dbPath], `${compiled}\n`);
       return { changes: null, lastInsertRowid: null };
     },
     async transaction(statements) {
       const preparedStatements = normalizeTransactionStatements(statements);
+      ensureDbDirectory(dbPath);
       const sql = preparedStatements.map((statement) => {
         const compiled = bindCliSql(statement.sql, statement.params);
         return statement.hasTrailingSemicolon ? compiled : compiled + '\n;';
@@ -487,4 +545,6 @@ module.exports = {
   createSessionDb,
   normalizeSessionIdBatch,
   parameterCount,
+  SESSION_DB_MISSING,
+  SESSION_DB_UNREADABLE,
 };

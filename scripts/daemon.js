@@ -246,7 +246,7 @@ const { createCodeBuddyNative } = require('./codebuddy-native.js');
 const { recoverNativeSession } = require('./codebuddy-native-recovery.js');
 const { createCodeBuddySessionStore } = require('./codebuddy-session-store.js');
 const { classifyTarget, looksLikeWbFamilyTarget, isTargetForProfile, selectPageTarget, selectIdeTargets } = require('./cdp-targets.js');
-const { createSessionDb, normalizeSessionIdBatch, parameterCount } = require('./session-db.js');
+const { createSessionDb, normalizeSessionIdBatch, parameterCount, SESSION_DB_MISSING } = require('./session-db.js');
 const { createDirtyIndex } = require('./session-dirty.js');
 const {
   createEncryptedExport,
@@ -15688,6 +15688,22 @@ function handleApi(req, res) {
         });
       })
       .catch((e) => {
+        // 新装或尚未产生会话时，宿主的会话库文件可能根本不存在。node:sqlite 以
+        // 只读方式打开只会报“unable to open database file”，直接透传会让面板显示
+        // “会话加载失败”，用户容易误以为会话被删光。这里改成明确的空态。
+        if (e && e.code === SESSION_DB_MISSING) {
+          log('[sessions] 会话数据库尚未生成: ' + (e.dbPath || ''));
+          return json(res, 200, {
+            ok: true, sessions: [], count: 0, totalBytes: null, uid, range,
+            autoCopy: null, autoCopyAll: false, ownership: null,
+            sharedPool: (PROFILE.capabilities && PROFILE.capabilities.sharedPool)
+              ? sharedPoolPublicStatus()
+              : { enabled: false, supported: false },
+            sessionDbMissing: true,
+            sessionDbPath: e.dbPath || '',
+            hint: '还没有找到会话数据：宿主客户端首次保存会话后会自动生成会话数据库，生成后点上方刷新即可。',
+          });
+        }
         // CodeDaddy 的会话列表依赖客户端调试连接。调试端口在官方自动更新后
         // 可能丢失，此时必须明确提示「客户端连接不可用」，而不是让面板显示
         // 一个无法解释的 500 或误以为会话被删光。
@@ -15781,7 +15797,13 @@ function handleApi(req, res) {
   if (req.method === 'GET' && p === '/api/sessions/workspaces') {
       return sqliteQuery("SELECT DISTINCT cwd FROM sessions WHERE deleted_at IS NULL AND cwd IS NOT NULL AND cwd != '' ORDER BY cwd;")
       .then((rows) => json(res, 200, { ok: true, workspaces: rows.map((r) => r.cwd) }))
-      .catch((e) => json(res, 500, { ok: false, error: e.message }));
+      .catch((e) => {
+        // 宿主会话库尚未生成时筛选器应当为空，而不是把 500 抛给面板。
+        if (e && e.code === SESSION_DB_MISSING) {
+          return json(res, 200, { ok: true, workspaces: [], sessionDbMissing: true });
+        }
+        return json(res, 500, { ok: false, error: e.message });
+      });
   }
   // 自动复制一致性审计：GET /api/sessions/duplicates
   // 只读：返回重复成员、失效映射等诊断信息，不修改任何会话或元数据。
