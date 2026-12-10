@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const vm = require('node:vm');
 
 const {
   createCodeBuddyRateLimitLogWatcher,
@@ -170,6 +171,70 @@ test('watcher 不回放超出回看窗口的历史 429', async t => {
   await flush();
   assert.equal(events.length, 0, '50 分钟前的 429 不能当成新限速');
   watcher.stop();
+});
+
+// 把 daemon 的事件归属函数原样放进沙箱：账号未知、事件早于最后一次切号都必须
+// 跳过并留下诊断日志，正常事件则落库并刷新面板。
+function rateLimitEventSandbox() {
+  const daemon = fs.readFileSync(path.join(__dirname, '..', 'daemon.js'), 'utf8')
+    .replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  const start = daemon.indexOf('async function handleIdeRateLimitEvent(event) {');
+  const end = daemon.indexOf('\n}\n\nlet codeBuddyRateLimitWatcher', start);
+  assert.ok(start > 0 && end > start, 'handleIdeRateLimitEvent 必须可定位');
+  const fnSource = daemon.slice(start, end + 2);
+  const sandbox = {
+    account: { uid: 'uid-new' },
+    logs: [],
+    saved: [],
+    notified: 0,
+    accountSwitchWatermark: 0,
+    RATE_LIMIT_REASON_CODE: 6004,
+    currentAccount: () => sandbox.account,
+    log: (line) => sandbox.logs.push(line),
+    notifyAccountsUpdated: () => { sandbox.notified++; },
+    CREDIT_USAGE_STORE: {
+      saveModelRateLimit: async (value) => { sandbox.saved.push(value); },
+    },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(fnSource + '\nthis.handle = handleIdeRateLimitEvent;', sandbox);
+  return sandbox;
+}
+
+test('IDE 限速事件按切号水位归属：早于水位或账号未知都跳过并写诊断日志', async () => {
+  const sandbox = rateLimitEventSandbox();
+  const event = { modelId: 'deepseek-v4.1-flash', observedAt: 1000, resetAt: null };
+
+  // 账号未知：不能静默丢弃，日志要带模型与时间。
+  sandbox.account = null;
+  assert.equal(await sandbox.handle(event), false);
+  assert.equal(sandbox.saved.length, 0);
+  assert.match(sandbox.logs.at(-1), /账号未识别/);
+  assert.match(sandbox.logs.at(-1), /deepseek-v4\.1-flash/);
+  assert.match(sandbox.logs.at(-1), /1970-01-01T00:00:01\.000Z/);
+
+  // 事件发生在切号之前：属于上一个账号，必须丢弃。
+  sandbox.account = { uid: 'uid-new' };
+  sandbox.accountSwitchWatermark = 2000;
+  assert.equal(await sandbox.handle(event), false);
+  assert.equal(sandbox.saved.length, 0);
+  assert.match(sandbox.logs.at(-1), /切号前/);
+
+  // 切号之后的新事件照常落库。
+  assert.equal(await sandbox.handle({ ...event, observedAt: 3000, resetAt: 4000 }), true);
+  assert.equal(sandbox.saved.length, 1);
+  assert.equal(sandbox.saved[0].uid, 'uid-new');
+  assert.equal(sandbox.saved[0].observedAt, 3000);
+  assert.equal(sandbox.saved[0].source, 'ide-log');
+  assert.equal(sandbox.notified, 1);
+});
+
+test('切号成功会更新限速水位，事件归属使用该水位', () => {
+  const root2 = path.join(__dirname, '..');
+  const daemon = fs.readFileSync(path.join(root2, 'daemon.js'), 'utf8').replace(/\r\n/g, '\n');
+  assert.equal((daemon.match(/noteAccountSwitchWatermark\(switchStartedAt\);/g) || []).length, 2,
+    'WorkBuddy 与原生分支切号成功后都要更新水位');
+  assert.match(daemon, /if \(observedAt < accountSwitchWatermark\)/);
 });
 
 test('daemon 在 CodeDaddy 下启用日志观察器，并通知 IDE 面板刷新', () => {

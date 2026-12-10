@@ -5,6 +5,10 @@ const path = require('path');
 const { createSessionDb } = require('./session-db.js');
 const { classifyCheckinResult } = require('./checkin-result.js');
 
+// reset_at 为 NULL 的限流记录没有到期时间，只能按最后观察时间兜底过期；
+// 否则健康徽标会永久显示「模型限流」。6 小时远超单次真实限流的合理持续时长。
+const UNKNOWN_RESET_RATE_LIMIT_TTL_MS = 6 * 60 * 60 * 1000;
+
 const INSERT_USAGE_SQL = `
   INSERT INTO credit_usage_records
     (profile_id, uid, request_id, request_time, usage_date, credit, model, client, agent_purpose)
@@ -371,8 +375,20 @@ function createCreditUsageStore(options = {}) {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(profile_id, uid, model_id) DO UPDATE SET
          model_name = excluded.model_name,
-         reset_at = excluded.reset_at,
-         observed_at = excluded.observed_at,
+         -- 乱序到达的旧事件（observed_at 更早）不得把较新的解封时间改早或覆盖。
+         -- 非乱序时：后到的空 reset_at 可能只是 qua.end 行（还没拿到解封时间），
+         -- 也不能把已有的解封时间覆盖成 NULL；只有非空新值才更新。
+         reset_at = CASE
+           WHEN excluded.observed_at < model_rate_limit_records.observed_at
+             THEN model_rate_limit_records.reset_at
+           WHEN excluded.reset_at IS NULL THEN model_rate_limit_records.reset_at
+           ELSE excluded.reset_at
+         END,
+         -- 观察时间只前进不后退，避免迟到的旧日志把记录改成更早的时间。
+         observed_at = CASE
+           WHEN excluded.observed_at > model_rate_limit_records.observed_at THEN excluded.observed_at
+           ELSE model_rate_limit_records.observed_at
+         END,
          source = excluded.source,
          reason_code = excluded.reason_code`,
       [profileId, accountUid, id, name, reset, observed, String(source || '').slice(0, 80), reason]
@@ -400,6 +416,23 @@ function createCreditUsageStore(options = {}) {
     return rows.length > 0;
   }
 
+  // 成功回执：渲染端看到该模型刚刚跑完一次正常回复，说明这条限流记录已经不成立
+  // （切号时把上个账号的 429 记到新账号、官方提前解封都会这样）。只删除不晚于回执
+  // 时间的记录，避免把回执之后新出现的 429 一起抹掉。
+  async function clearModelRateLimit({ uid, modelId, clearedAt }) {
+    await initialize();
+    const accountUid = validIdentity(uid, 'uid');
+    const id = validIdentity(modelId, 'model id');
+    const timestamp = Number(clearedAt === undefined ? Date.now() : clearedAt);
+    if (!Number.isSafeInteger(timestamp) || timestamp < 0) throw new Error('限流解除时间无效');
+    const result = await db.run(
+      `DELETE FROM model_rate_limit_records
+       WHERE profile_id = ? AND uid = ? AND model_id = ? AND observed_at <= ?`,
+      [profileId, accountUid, id, timestamp]
+    );
+    return Number(result && result.changes) || 0;
+  }
+
   async function listModelRateLimits(uids, now) {
     await initialize();
     const accountUids = Array.from(new Set((Array.isArray(uids) ? uids : []).map((uid) => validIdentity(uid, 'uid'))));
@@ -409,8 +442,17 @@ function createCreditUsageStore(options = {}) {
     const placeholders = accountUids.map(() => '?').join(',');
     await db.run(
       `DELETE FROM model_rate_limit_records
-       WHERE profile_id = ? AND reset_at IS NOT NULL AND reset_at <= ? AND uid IN (${placeholders})`,
-      [profileId, timestamp, ...accountUids]
+       WHERE profile_id = ? AND uid IN (${placeholders})
+         AND ((reset_at IS NOT NULL AND reset_at <= ?)
+           OR (reset_at IS NULL AND observed_at <= ?)
+           -- 官方成功用量晚于观察时间，说明这个账号在这个模型上确实跑通过，
+           -- 这条 429 已不成立（切号错记、官方提前解封都走这里）。
+           OR EXISTS (SELECT 1 FROM credit_usage_records
+                       WHERE credit_usage_records.profile_id = model_rate_limit_records.profile_id
+                         AND credit_usage_records.uid = model_rate_limit_records.uid
+                         AND credit_usage_records.model = model_rate_limit_records.model_id
+                         AND credit_usage_records.request_time > model_rate_limit_records.observed_at))`,
+      [profileId, ...accountUids, timestamp, timestamp - UNKNOWN_RESET_RATE_LIMIT_TTL_MS]
     );
     const rows = await db.all(
       `SELECT uid, model_id, model_name, reset_at, observed_at, source, reason_code
@@ -446,6 +488,7 @@ function createCreditUsageStore(options = {}) {
     saveDailyCheckin,
     saveModelRateLimit,
     hasModelRateLimitElsewhere,
+    clearModelRateLimit,
     listModelRateLimits,
   };
 }

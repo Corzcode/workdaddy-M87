@@ -29,6 +29,92 @@ async function persistOutcome(store, outcome, { uid = 'account-a', date = '2026-
   return result;
 }
 
+test('限流记录：后到的空 reset_at 不覆盖解封时间，observed_at 只前进', async t => {
+  const { store } = temporaryStore(t);
+  const now = Date.UTC(2026, 11, 10, 12, 0, 0);
+  const base = {
+    uid: 'account-a', modelId: 'deepseek-v4.1-flash', modelName: 'deepseek-v4.1-flash',
+    source: 'ide-log', reasonCode: 6004,
+  };
+  await store.saveModelRateLimit({ ...base, resetAt: now + 3600 * 1000, observedAt: now - 60 * 1000 });
+  // qua.end 行先出现、stream loop 行后补 reset_at；反过来时不能把已知解封时间抹掉。
+  await store.saveModelRateLimit({ ...base, resetAt: null, observedAt: now });
+  let limits = await store.listModelRateLimits(['account-a'], now);
+  assert.equal(limits['account-a'][0].resetAt, now + 3600 * 1000, '空 reset_at 不得覆盖已有非空值');
+  assert.equal(limits['account-a'][0].observedAt, now, 'observed_at 取较大值');
+
+  // 迟到的旧日志不能把观察时间改早，也不能覆盖解封时间。
+  await store.saveModelRateLimit({ ...base, resetAt: null, observedAt: now - 10 * 60 * 1000 });
+  limits = await store.listModelRateLimits(['account-a'], now);
+  assert.equal(limits['account-a'][0].observedAt, now);
+  assert.equal(limits['account-a'][0].resetAt, now + 3600 * 1000);
+
+  // 新的非空 reset_at 仍应更新。
+  await store.saveModelRateLimit({ ...base, resetAt: now + 7200 * 1000, observedAt: now + 1 });
+  limits = await store.listModelRateLimits(['account-a'], now);
+  assert.equal(limits['account-a'][0].resetAt, now + 7200 * 1000);
+
+  // 乱序迟到的旧事件即使带非空 reset_at，也不能把解封时间改早。
+  await store.saveModelRateLimit({ ...base, resetAt: now + 1800 * 1000, observedAt: now - 5 * 60 * 1000 });
+  limits = await store.listModelRateLimits(['account-a'], now);
+  assert.equal(limits['account-a'][0].resetAt, now + 7200 * 1000, '旧事件的 reset_at 不得覆盖较新值');
+  assert.equal(limits['account-a'][0].observedAt, now + 1, 'observed_at 仍只前进');
+});
+
+test('限流记录：官方成功用量晚于观察时间后自动失效', async t => {
+  const { store } = temporaryStore(t);
+  const at = Date.UTC(2026, 11, 10, 7, 13, 34);
+  const later = at + 20 * 60 * 1000;
+  await store.saveModelRateLimit({
+    uid: 'account-a', modelId: 'deepseek-v4.1-flash', modelName: 'deepseek-v4.1-flash',
+    resetAt: at + 20 * 3600 * 1000, observedAt: at, source: 'renderer-error', reasonCode: 6004,
+  });
+  // 限流之前就有过成功请求：不能据此解除，否则真实的限流会被自己抹掉。
+  await store.saveSuccessfulSync({
+    uid: 'account-a',
+    records: [{ requestId: 'req-before', requestTime: at - 60 * 1000, usageDate: '2026-12-10', credit: 1, model: 'deepseek-v4.1-flash' }],
+    anchorRequestId: 'req-before', syncedAt: at,
+  });
+  let limits = await store.listModelRateLimits(['account-a'], at + 60 * 1000);
+  assert.equal((limits['account-a'] || []).length, 1, '早于观察时间的成功请求不算解除');
+
+  // 别的账号在限流之后跑通同一个模型，不能解除本账号的记录。
+  await store.saveSuccessfulSync({
+    uid: 'account-b',
+    records: [{ requestId: 'req-other', requestTime: later, usageDate: '2026-12-10', credit: 3, model: 'deepseek-v4.1-flash' }],
+    anchorRequestId: 'req-other', syncedAt: later,
+  });
+  limits = await store.listModelRateLimits(['account-a'], later + 60 * 1000);
+  assert.equal((limits['account-a'] || []).length, 1, '跨账号的成功用量不得解除本账号限流');
+
+  // 本账号在观察时间之后真的成功用到了这个模型：说明这条 429 已不成立。
+  await store.saveSuccessfulSync({
+    uid: 'account-a',
+    records: [{ requestId: 'req-after', requestTime: later, usageDate: '2026-12-10', credit: 2, model: 'deepseek-v4.1-flash' }],
+    anchorRequestId: 'req-after', syncedAt: later,
+  });
+  limits = await store.listModelRateLimits(['account-a'], later + 60 * 1000);
+  assert.deepEqual(limits['account-a'] || [], [], '成功用量晚于观察时间即解除');
+});
+
+test('限流记录：成功回执只解除不晚于回执时间的记录', async t => {
+  const { store } = temporaryStore(t);
+  const at = Date.UTC(2026, 11, 10, 7, 13, 34);
+  const limit = {
+    uid: 'account-a', modelId: 'deepseek-v4.1-flash', modelName: 'deepseek-v4.1-flash',
+    resetAt: at + 3600 * 1000, observedAt: at, source: 'renderer-error', reasonCode: 6004,
+  };
+  await store.saveModelRateLimit(limit);
+  // 回执早于限流观察时间：不能把之后才出现的 429 一起抹掉。
+  assert.equal(await store.clearModelRateLimit({ uid: 'account-a', modelId: 'deepseek-v4.1-flash', clearedAt: at - 1 }), 0);
+  let limits = await store.listModelRateLimits(['account-a'], at + 1000);
+  assert.equal((limits['account-a'] || []).length, 1);
+
+  assert.equal(await store.clearModelRateLimit({ uid: 'account-a', modelId: 'deepseek-v4.1-flash', clearedAt: at + 1000 }), 1);
+  limits = await store.listModelRateLimits(['account-a'], at + 1000);
+  assert.deepEqual(limits['account-a'] || [], []);
+});
+
 test('官方成功与已签到响应落库后可读，字段与响应一致', async t => {
   const { store } = temporaryStore(t);
   await persistOutcome(store, { code: 10001, message: '今日已签到' });
