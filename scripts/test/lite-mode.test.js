@@ -80,7 +80,11 @@ test('挂到 body 的持久浮层都走统一入口，否则低负载漏降级',
   // 毛玻璃规则靠 [data-wbs-panel-overlay] 才能选到面板外的浮层。直接
   // document.body.appendChild 的节点没有这个标记：低负载下继续合成毛玻璃，
   // CodeDaddy 下还会缺面板深色变量（tooltip 一直是浅色）。
-  assert.match(injectSource, /mountPersistentOverlay\(conversationUsage\.summary\)/, '会话用量浮层必须走统一入口');
+  // 会话用量明细固定在 body 上，因此一并走统一入口；
+  // 机器人入口在输入工具条里，不能挂 body。
+  assert.match(injectSource, /conversationUsage\.popover = popover;\n\s*mountPersistentOverlay\(popover\);/, '会话用量明细必须走统一入口');
+  assert.doesNotMatch(injectSource, /mountPersistentOverlay\(launcher\)/, '机器人入口不能挂到 body');
+  assert.doesNotMatch(injectSource, /mountPersistentOverlay\(conversationUsage\.launcher\)/, '机器人入口不能挂到 body');
   assert.match(injectSource, /if \(mount === document\.body\) mountPersistentOverlay\(root\);/, '消息导航浮层必须走统一入口');
   assert.match(injectSource, /mountPersistentOverlay\(mask\);\n\s*state\.sessionCopyDetailsModal = mask;/, '会话同步明细弹窗必须走统一入口');
   const mount = injectSource.match(/function mountPersistentOverlay\(node\) \{[\s\S]*?\n    \}/);
@@ -121,4 +125,35 @@ test('后台轮询降到 1/3，切换开关即时生效', () => {
 
 test('侧边栏 apply 的合并窗口在低负载下放宽', () => {
   assert.match(injectSource, /wbsLiteModeActive\(\) \? 150 : 40/, '流式输出时的 DOM 遍历要降到 1/4');
+});
+
+test('新增 UI（消息指标卡 / 模型菜单 / 滑条样式面板）都有独立低负载降级', () => {
+  const rules = liteRules();
+  // 星尘与满档粒子是常驻动画层，必须整层停绘，而不是只把动画时长调 0。
+  const stars = rules.find((rule) => /wbs-session-usage-slider-stars/.test(rule) && /display:none!important/.test(rule));
+  assert.ok(stars, '星尘层在低负载下必须直接不绘制');
+  // 消息卡与模型菜单挂在会话正文 / body 上，不在原有注入层名单里，必须单独覆盖。
+  const cards = rules.find((rule) => /\.wbs-message-usage/.test(rule) && /animation-duration:0s!important/.test(rule));
+  assert.ok(cards, '消息指标卡必须停掉过渡与动画');
+  assert.match(cards, /\.wbs-usage-model-menu/, 'body 级模型菜单也要覆盖');
+  assert.match(cards, /\.wbs-usage-slider-config/, '滑条样式面板也要覆盖');
+  const shadow = rules.find((rule) => /\.wbs-message-usage/.test(rule) && /box-shadow:none!important/.test(rule));
+  assert.ok(shadow, '新 UI 表面的重阴影在低负载下要关掉');
+  // 呼吸点与光环不能再无限动画唤醒合成器。
+  const pulse = rules.find((rule) => /wbs-message-usage-dot/.test(rule));
+  assert.ok(pulse, '呼吸点必须有降级规则');
+  assert.match(pulse, /animation:none!important/);
+});
+
+test('新增 UI 的秒级刷新与空闲扫描有降频与可见性保护', () => {
+  assert.match(injectSource, /function usagePollGap\(\)[\s\S]{0,500}wbsLiteModeActive\(\) \? 4000 : 1600/, '空闲轮询要拉长，低负载再翻倍');
+  assert.match(injectSource, /function syncConversationUsage\(force\)[\s\S]{0,700}document\.visibilityState === 'hidden'/, '隐藏时整链路停摆');
+  assert.match(injectSource, /wbsLiteModeActive\(\) && tickNow - \(conversationUsage\.tickAt \|\| 0\) < 2000/, '低负载秒表降到 2 秒');
+  assert.match(injectSource, /wbsLiteModeActive\(\)\) return;/, '星尘逐颗写样式在低负载下必须早退');
+  assert.match(injectSource, /wbsLiteModeActive\(\) \? 5000 : 2000/, 'fiber 读数缓存在低负载下放宽');
+  assert.match(injectSource, /function invalidateUsagePerfCaches\(\)/, '切换低负载时必须失效滑条/读数缓存');
+  // 低负载下连 40 个纯装饰节点都不创建，关闭低负载后再按需补建。
+  assert.match(injectSource, /if \(!wbsLiteModeActive\(\)\) buildUsageStars\(stars\);/, '低负载不创建星尘节点');
+  assert.match(injectSource, /if \(!wbsLiteModeActive\(\)\) buildUsageSparks\(sparks\);/, '低负载不创建粒子节点');
+  assert.match(injectSource, /function ensureUsageSliderDecor\(host\)/, '关闭低负载后要能补建装饰层');
 });

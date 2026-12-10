@@ -94,11 +94,13 @@ test('主题页拼接必须保留分块变量，避免共用卡片再次被三�
   assert.match(source, /var fabCard =/, '悬浮机器人卡要独立成块');
   assert.match(source, /var themeCard =/, '主题卡要独立成块');
   assert.match(source, /var wallpaperCard =/, '壁纸卡要独立成块');
+  assert.match(source, /var usageCard =/, '会话用量卡要独立成块');
+  assert.match(source, /var panelCard =/, '面板外观卡要独立成块');
   assert.match(source, /var liteCard =/, '低负载卡要独立成块');
   assert.match(
     source,
-    /themePane\.innerHTML = avatarCard \+ fabCard \+ themeCard \+ wallpaperCard \+ liteCard;/,
-    '最终拼接必须无条件包含 liteCard'
+    /themePane\.innerHTML = avatarCard \+ fabCard \+ themeCard \+ wallpaperCard \+ usageCard \+ panelCard \+ liteCard;/,
+    '最终拼接必须无条件包含 usageCard / panelCard / liteCard'
   );
 });
 

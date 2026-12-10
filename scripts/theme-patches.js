@@ -526,6 +526,11 @@ module.exports = [
     desc: '工作空间列表的 reason-hit 是覆盖整行的透明提示触发区；通用 dropdown 背景和悬浮规则会将它涂黑并遮住名称。仅清除该触发区的底色、边框色和阴影，保留原生提示、点击、键盘及列表状态。',
     css: 'html[data-wbs-theme-id] body[data-vscode-theme-name] .wb-popover.wb-dropdown.cr-workspace-picker-dropdown .wb-dropdown__item>.wb-dropdown__item-reason-hit{background:transparent !important;border-color:transparent !important;box-shadow:none !important;}',
   },
+  {
+    id: 'patch-109',
+    desc: '模型选择弹窗：模型图标 _modelIcon 继承弹窗内 --cb-color-text-primary，深色主题下仍解析为深色，快速/均衡/极致三个档位图标呈黑色；强制改主题文字色（品牌彩色图标为硬编码填充，不受影响）',
+    css: 'html[data-theme="dark"] body[data-vscode-theme-name] [class*="_modelIcon_"],html[data-theme="dark"] body[data-vscode-theme-name] [class*="_modelIcon_"] svg{color:var(--wb-color-text-primary,#f2f2f4) !important;}',
+  },
   /* 原 patch-82（AI 端快捷短语弹层 z-index 抬升）已移入 inject.js 常驻样式：
      theme-patches 仅在非默认主题时注入，默认浅色主题下会失效；层级修复不依赖主题，随注入脚本常驻更可靠。 */
 ];

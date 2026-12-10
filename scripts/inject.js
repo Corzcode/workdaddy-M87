@@ -12,7 +12,396 @@
  *
  * 与后端通信：fetch 本地 daemon（__WBS_API__ 占位符在注入时替换为实际地址）
  * 幂等：window.__wbsWidget 防重复注入；document.body 未就绪时等待 DOMContentLoaded。
+ *
+ * 胶囊滑条与用量面板的部分视觉和交互改写自 Lumidarin/agy-capsule（MIT，Copyright (c) 2026 Lumidarin），
+ * 版权与许可全文见仓库根目录 NOTICE。
  */
+// 会话用量汇总与明细面板的统一口径。改阈值只改这里，UI 与测试都以它为准。
+var CONVERSATION_USAGE_THRESHOLDS = {
+  contextWarnPct: 75,
+  contextCriticalPct: 90,
+  cacheWarnSeconds: 180,
+  cacheColdSeconds: 240,
+  speedLowTps: 10,
+  speedHighTps: 25,
+  speedIdleMs: 15000,
+  cacheMissInputFloor: 2000,
+};
+
+// 官方 messageStore 与 JSONL 的缓存字段命名不一致，按别名逐个探测；
+// 全部取不到时返回 0，由调用方决定隐藏整项，绝不显示成 0%。
+var CONVERSATION_USAGE_CACHE_READ_FIELDS = [
+  'cache_read_input_tokens', 'cache_read_tokens', 'cacheReadTokens', 'cacheReadInputTokens',
+  'cached_tokens', 'cachedTokens', 'cachedInputTokens', 'cacheTokens', 'cacheRead',
+];
+var CONVERSATION_USAGE_CACHE_WRITE_FIELDS = [
+  'cache_write_input_tokens', 'cache_write_tokens', 'cacheWriteTokens', 'cacheWriteInputTokens',
+  'cache_creation_input_tokens', 'cacheCreationInputTokens', 'prompt_cache_write_tokens', 'cacheWrite',
+];
+
+function conversationUsageNumberField(value, fields) {
+  if (!value || typeof value !== 'object') return 0;
+  for (var i = 0; i < fields.length; i++) {
+    var number = Number(value[fields[i]]);
+    if (isFinite(number) && number > 0) return number;
+  }
+  return 0;
+}
+
+// 宿主的缓存字段不一定挂在 message.usage 上：可能在 extra、usageMetadata、
+// rawUsage 甚至 body 里。把所有可能的位置收成候选列表，只要任一处有就采用。
+function conversationUsageUsageCandidates(usage, message) {
+  var list = [];
+  var push = function (node) {
+    if (node && typeof node === 'object' && list.indexOf(node) < 0) list.push(node);
+  };
+  push(usage);
+  if (message && typeof message === 'object') {
+    push(message.usage);
+    push(message.usageMetadata);
+    push(message.usage_metadata);
+    push(message.rawUsage);
+    push(message.extra && message.extra.usage);
+    push(message.extra && message.extra.usageMetadata);
+    push(message.metadata && message.metadata.usage);
+    push(message.body && message.body.usage);
+  }
+  var nested = [];
+  for (var i = 0; i < list.length; i++) {
+    var node = list[i];
+    nested.push(node.rawUsage, node.raw_usage, node.usage, node.details, node.prompt_tokens_details);
+  }
+  for (var j = 0; j < nested.length; j++) push(nested[j]);
+  return list;
+}
+function conversationUsageCacheRead(usage, message) {
+  var candidates = conversationUsageUsageCandidates(usage, message);
+  for (var c = 0; c < candidates.length; c++) {
+    var node = candidates[c];
+    var direct = conversationUsageNumberField(node, CONVERSATION_USAGE_CACHE_READ_FIELDS);
+    if (direct > 0) return direct;
+    var directHit = Number(node.promptCacheHitTokens);
+    if (isFinite(directHit) && directHit > 0) return directHit;
+    var details = node.details && typeof node.details === 'object' ? node.details : null;
+    if (details) {
+      var detailHit = Number(details.promptCacheHitTokens);
+      if (isFinite(detailHit) && detailHit > 0) return detailHit;
+    }
+    var promptDetails = node.prompt_tokens_details;
+    if (promptDetails && typeof promptDetails === 'object') {
+      var cached = Number(promptDetails.cached_tokens);
+      if (isFinite(cached) && cached > 0) return cached;
+    }
+    var inputDetails = node.inputTokensDetails;
+    if (Array.isArray(inputDetails)) {
+      for (var i = 0; i < inputDetails.length; i++) {
+        var item = Number(inputDetails[i] && inputDetails[i].cached_tokens);
+        if (isFinite(item) && item > 0) return item;
+      }
+    }
+  }
+  return 0;
+}
+
+function conversationUsageCacheWrite(usage, message) {
+  var candidates = conversationUsageUsageCandidates(usage, message);
+  for (var c = 0; c < candidates.length; c++) {
+    var node = candidates[c];
+    var direct = conversationUsageNumberField(node, CONVERSATION_USAGE_CACHE_WRITE_FIELDS);
+    if (direct > 0) return direct;
+    var directWrite = Number(node.promptCacheWriteTokens);
+    if (isFinite(directWrite) && directWrite > 0) return directWrite;
+    var details = node.details && typeof node.details === 'object' ? node.details : null;
+    if (details) {
+      var detailWrite = Number(details.promptCacheWriteTokens);
+      if (isFinite(detailWrite) && detailWrite > 0) return detailWrite;
+    }
+  }
+  return 0;
+}
+
+// 有些客户端（WorkBuddy 自有的 DeepSeek 等）完全不回报缓存字段。
+// 这时既不能显示 0% 命中，也不能把每次大输入都记成一次未命中。
+// 思考量与缓存字段一样按别名探测，取不到返回 0，由调用方决定隐藏。
+var CONVERSATION_USAGE_THINKING_FIELDS = [
+  'completion_thinking_tokens', 'thinking_tokens', 'thinkingTokens',
+  'reasoning_tokens', 'reasoningTokens', 'completionThinkingTokens',
+];
+
+function conversationUsageThinkingTokens(usage) {
+  var direct = conversationUsageNumberField(usage, CONVERSATION_USAGE_THINKING_FIELDS);
+  if (direct > 0) return direct;
+  if (!usage || typeof usage !== 'object') return 0;
+  var details = usage.completion_tokens_details;
+  if (details && typeof details === 'object') {
+    var reasoning = Number(details.reasoning_tokens);
+    if (isFinite(reasoning) && reasoning > 0) return reasoning;
+  }
+  var raw = usage.rawUsage || usage.raw_usage;
+  if (raw && typeof raw === 'object') {
+    var nested = conversationUsageNumberField(raw, CONVERSATION_USAGE_THINKING_FIELDS);
+    if (nested > 0) return nested;
+    var nestedDetails = raw.completion_tokens_details;
+    if (nestedDetails && typeof nestedDetails === 'object') {
+      var nestedReasoning = Number(nestedDetails.reasoning_tokens);
+      if (isFinite(nestedReasoning) && nestedReasoning > 0) return nestedReasoning;
+    }
+  }
+  return 0;
+}
+
+function conversationUsageRole(message) {
+  var role = String(message && (message.messageType || message.role || message.type) || '').toLowerCase();
+  if (role === 'user' || role.indexOf('user') >= 0) return 'user';
+  if (role === 'assistant' || role.indexOf('assistant') >= 0) return 'assistant';
+  return '';
+}
+
+function conversationUsageReportsCache(usage, message) {
+  var candidates = conversationUsageUsageCandidates(usage, message);
+  for (var c = 0; c < candidates.length; c++) {
+    var node = candidates[c];
+    var details = node.details && typeof node.details === 'object' ? node.details : null;
+    var probes = [node.promptCacheHitTokens, node.prompt_cache_hit_tokens, node.cache_read_input_tokens, node.cacheReadInputTokens,
+      node.promptCacheWriteTokens, node.prompt_cache_write_tokens, node.cache_creation_input_tokens, node.cacheCreationInputTokens,
+      node.promptCacheMissTokens, node.prompt_cache_miss_tokens, node.cache_miss_input_tokens];
+    if (details) probes.push(details.promptCacheHitTokens, details.promptCacheWriteTokens);
+    for (var i = 0; i < probes.length; i++) {
+      if (probes[i] !== undefined && probes[i] !== null && probes[i] !== '') return true;
+    }
+  }
+  return false;
+}
+
+// 上下文占用量优先取宿主回报的“本次请求上下文大小”，分母取同一份 usage 里的窗口上限。
+// 两者都比在页面里猜模型窗口可靠，取不到才退回其他来源。
+function conversationUsageContextTokens(usage) {
+  if (!usage || typeof usage !== 'object') return 0;
+  var fields = ['lastTokens', 'last_tokens', 'lastContextTokens', 'contextTokens'];
+  for (var i = 0; i < fields.length; i++) {
+    var number = Number(usage[fields[i]]);
+    if (isFinite(number) && number > 0) return number;
+  }
+  var details = usage.details && typeof usage.details === 'object' ? usage.details : null;
+  if (details) {
+    var prompt = Number(details.promptTokens);
+    if (isFinite(prompt) && prompt > 0) return prompt;
+  }
+  return 0;
+}
+
+function conversationUsageContextLimit(usage) {
+  if (!usage || typeof usage !== 'object') return 0;
+  var fields = ['maxAllowedSize', 'max_allowed_size', 'contextWindow', 'context_window', 'maxInputTokens'];
+  for (var i = 0; i < fields.length; i++) {
+    var number = Number(usage[fields[i]]);
+    if (isFinite(number) && number > 0) return number;
+  }
+  return 0;
+}
+
+// 上下文占用量 = 输入 + 缓存读 + 缓存写。只拿到输入时退化为输入，
+// 这样宿主版本没有缓存字段也不会把百分比算小。
+function conversationUsagePromptTokens(input, cacheRead, cacheWrite) {
+  var total = (Number(input) || 0) + (Number(cacheRead) || 0) + (Number(cacheWrite) || 0);
+  return total > 0 ? total : (Number(input) || 0);
+}
+
+function conversationUsageCacheHitPct(cacheRead, promptTokens) {
+  if (!(promptTokens > 0) || !(cacheRead > 0)) return null;
+  return Math.min(100, Math.round((cacheRead / promptTokens) * 1000) / 10);
+}
+
+function conversationUsageTime(message) {
+  if (!message || typeof message !== 'object') return 0;
+  var extra = message.extra && typeof message.extra === 'object' ? message.extra : {};
+  var candidates = [message.finishedAt, message.finishTime, message.completedAt, extra.finishedAt,
+    extra.finishTime, extra.completedAt, message.updatedAt, message.createdAt, message.timestamp, extra.timestamp];
+  for (var i = 0; i < candidates.length; i++) {
+    var number = Number(candidates[i]);
+    if (isFinite(number) && number > 0) return number < 1000000000000 ? number * 1000 : number;
+  }
+  return 0;
+}
+
+// 会话用量浮层的偏好。全部默认开启，只有显式存过 '0' 才算关闭；
+// 折叠小窗已移除，每个指标只剩「显示 / 不显示」两种状态。
+var WBS_USAGE_PREFS = {
+  // 旧布尔开关只留给迁移读取，界面上不再出现。
+  context: { store: 'wbs-usage-context', type: 'bool', fallback: true },
+  speed: { store: 'wbs-usage-speed', type: 'bool', fallback: true },
+  cumulative: { store: 'wbs-usage-cumulative', type: 'bool', fallback: true },
+  modelTable: { store: 'wbs-usage-model-table', type: 'bool', fallback: true },
+  // 指标显隐：旧版本存过 'row' 的会在读取时并回 'pop'。
+  contextPlace: { store: 'wbs-usage-place-context', type: 'enum', fallback: '', values: ['pop', 'off'] },
+  speedPlace: { store: 'wbs-usage-place-speed', type: 'enum', fallback: '', values: ['pop', 'off'] },
+  thinkingPlace: { store: 'wbs-usage-place-thinking', type: 'enum', fallback: '', values: ['pop', 'off'] },
+  cumulativePlace: { store: 'wbs-usage-place-cumulative', type: 'enum', fallback: '', values: ['pop', 'off'] },
+  modelsPlace: { store: 'wbs-usage-place-models', type: 'enum', fallback: '', values: ['pop', 'off'] },
+  // 打开方式：悬浮掠过展开（默认）或点击展开。
+  openMode: { store: 'wbs-usage-open-mode', type: 'enum', fallback: 'hover', values: ['hover', 'click'] },
+  // 胶囊样式：对齐 agy-capsule 的三套配色，另加 DeepSeek 蓝与 Kimi 黑，形态统一是 28px 胶囊。
+  sliderStyle: { store: 'wbs-usage-slider-style', type: 'enum', fallback: 'deepseek', values: ['codex', 'gemini', 'claude', 'deepseek', 'kimi'] },
+  // 两条滑条自身显隐：在小窗设置模式里点「隐藏」。
+  contextSliderPlace: { store: 'wbs-usage-place-context-slider', type: 'enum', fallback: 'pop', values: ['pop', 'off'] },
+  thinkingSliderPlace: { store: 'wbs-usage-place-thinking-slider', type: 'enum', fallback: 'pop', values: ['pop', 'off'] },
+};
+// 浮层瓦片清单：默认顺序固定，每块都能单独显隐；顺序与显隐都落盘。
+var WBS_USAGE_TILES = [
+  { key: 'turnTokens', label: '本轮 Token', color: '#0ea5e9' },
+  { key: 'turnCredit', label: '本轮积分', color: '#ec4899' },
+  { key: 'turnSpeed', label: '本轮速度', color: '#f0a347' },
+  { key: 'turnDuration', label: '本轮耗时', color: '#6366f1' },
+  { key: 'sessionTokens', label: '会话总 Token', color: '#22c55e' },
+  { key: 'sessionCredit', label: '会话总积分', color: '#f59e0b' },
+  { key: 'averageSpeed', label: '会话平均速度', color: '#f97316' },
+  { key: 'sessionDuration', label: '会话总耗时', color: '#8b5cf6' },
+];
+for (var wbsTileIndex = 0; wbsTileIndex < WBS_USAGE_TILES.length; wbsTileIndex++) {
+  WBS_USAGE_PREFS[WBS_USAGE_TILES[wbsTileIndex].key + 'Place'] = {
+    store: 'wbs-usage-place-' + WBS_USAGE_TILES[wbsTileIndex].key,
+    type: 'enum',
+    fallback: '',
+    values: ['pop', 'off'],
+  };
+}
+// 指标清单只此一份：设置面板与渲染都从这里取，避免两处漏配。
+var WBS_USAGE_METRICS = [
+  { key: 'context', label: '上下文', color: '#8b5cf6', pop: 'context', fallback: 'pop' },
+  { key: 'speed', label: '生成速度', color: '#f0a347', pop: 'speed', fallback: 'pop' },
+  { key: 'thinking', label: '思考强度', color: '#a855f7', pop: '', fallback: 'pop' },
+  { key: 'cumulative', label: '会话统计', color: '#f59e0b', pop: 'cumulative', fallback: 'pop' },
+  { key: 'models', label: '模型明细', color: '#ec4899', pop: 'modelTable', fallback: 'pop' },
+  { key: 'contextSlider', label: '上下文滑条', color: '#8b5cf6', pop: '', fallback: 'pop' },
+  { key: 'thinkingSlider', label: '思考强度滑条', color: '#a855f7', pop: '', fallback: 'pop' },
+];
+// 瓦片并进指标清单：设置里的显隐开关和渲染都复用同一份 key。
+for (var wbsTileMetric = 0; wbsTileMetric < WBS_USAGE_TILES.length; wbsTileMetric++) {
+  WBS_USAGE_METRICS.push({
+    key: WBS_USAGE_TILES[wbsTileMetric].key,
+    label: WBS_USAGE_TILES[wbsTileMetric].label,
+    color: WBS_USAGE_TILES[wbsTileMetric].color,
+    pop: '',
+    fallback: 'pop',
+  });
+}
+var wbsUsagePrefCache = Object.create(null);
+var wbsUsagePrefStorageHandler = null;
+
+function readWbsUsagePref(key) {
+  var spec = WBS_USAGE_PREFS[key];
+  if (!spec) return null;
+  var raw = null;
+  try { raw = localStorage.getItem(spec.store); } catch (_) { raw = null; }
+  if (spec.type === 'bool') return raw === null || raw === undefined ? spec.fallback : raw !== '0';
+  if (spec.values.indexOf(raw) >= 0) return raw;
+  return spec.fallback;
+}
+
+function wbsUsagePref(key) {
+  if (!Object.prototype.hasOwnProperty.call(wbsUsagePrefCache, key)) {
+    wbsUsagePrefCache[key] = readWbsUsagePref(key);
+  }
+  return wbsUsagePrefCache[key];
+}
+
+function applyWbsUsageAppearance() {
+  // 面板外观（密度/动效/阴影/缓存图形）已移除：统一用一套固定样式，
+  // 避免不同宿主下的适配差异。这里只清理旧版本留下的属性。
+  try {
+    var root = document.documentElement;
+    if (!root) return;
+    root.removeAttribute('data-wbs-density');
+    root.removeAttribute('data-wbs-usage-motion');
+    root.removeAttribute('data-wbs-usage-shadow');
+    root.removeAttribute('data-wbs-cache-style');
+  } catch (_) {}
+}
+
+function wbsUsagePlacementValue(key) {
+  var spec = WBS_USAGE_PREFS[key + 'Place'];
+  if (!spec) return '';
+  var raw = null;
+  try { raw = localStorage.getItem(spec.store); } catch (_) { raw = null; }
+  // 原样返回：'row' 由 wbsUsagePlacement 并回 pop，非法值再走旧布尔迁移。
+  return raw == null ? '' : String(raw);
+}
+
+// 没存过落点时按旧布尔开关迁移：折叠行已移除，统一并回悬浮窗。
+function wbsUsagePlacement(key) {
+  var metric = null;
+  for (var i = 0; i < WBS_USAGE_METRICS.length; i++) {
+    if (WBS_USAGE_METRICS[i].key === key) { metric = WBS_USAGE_METRICS[i]; break; }
+  }
+  if (!metric) return 'off';
+  var saved = wbsUsagePlacementValue(key);
+  // 旧版本允许把指标放在折叠行，现在折叠行不存在了，读到 'row' 直接并回悬浮窗。
+  if (saved === 'row') return 'pop';
+  if (saved === 'pop' || saved === 'off') return saved;
+  // 旧布尔开关显式存过 '0' 表示用户主动隐藏，升级后必须保持隐藏；
+  // 只有从未存过才用默认值，不能被 fallback 重新打开。
+  if (metric.pop) {
+    var legacy = null;
+    try { legacy = localStorage.getItem(WBS_USAGE_PREFS[metric.pop].store); } catch (_) { legacy = null; }
+    if (legacy === '0') return 'off';
+    if (legacy !== null && legacy !== undefined) return 'pop';
+  }
+  return metric.fallback;
+}
+
+function setWbsUsagePlacement(key, value) {
+  var spec = WBS_USAGE_PREFS[key + 'Place'];
+  if (!spec) return '';
+  var next = value === 'row' ? 'pop' : (spec.values.indexOf(value) >= 0 ? value : 'off');
+  try { localStorage.setItem(spec.store, next); } catch (_) {}
+  try { window.dispatchEvent(new CustomEvent('wbs-usage-prefs', { detail: { key: key + 'Place', value: next } })); } catch (_) {}
+  return next;
+}
+
+function setWbsUsagePref(key, value) {
+  var spec = WBS_USAGE_PREFS[key];
+  if (!spec) return null;
+  var next = spec.type === 'bool' ? !!value : (spec.values.indexOf(value) >= 0 ? value : spec.fallback);
+  wbsUsagePrefCache[key] = next;
+  try { localStorage.setItem(spec.store, spec.type === 'bool' ? (next ? '1' : '0') : next); } catch (_) {}
+  applyWbsUsageAppearance();
+  try { window.dispatchEvent(new CustomEvent('wbs-usage-prefs', { detail: { key: key, value: next } })); } catch (_) {}
+  return next;
+}
+
+function initWbsUsagePrefs() {
+  applyWbsUsageAppearance();
+  try {
+    if (typeof wbsUsagePrefStorageHandler === 'function') window.removeEventListener('storage', wbsUsagePrefStorageHandler);
+    wbsUsagePrefStorageHandler = function (event) {
+      if (!event || !event.key) return;
+      var changed = null;
+      Object.keys(WBS_USAGE_PREFS).forEach(function (key) {
+        if (WBS_USAGE_PREFS[key].store === event.key) changed = key;
+      });
+      if (!changed) return;
+      var next = readWbsUsagePref(changed);
+      if (next === wbsUsagePrefCache[changed]) return;
+      wbsUsagePrefCache[changed] = next;
+      applyWbsUsageAppearance();
+      try { window.dispatchEvent(new CustomEvent('wbs-usage-prefs', { detail: { key: changed, value: next } })); } catch (_) {}
+    };
+    window.addEventListener('storage', wbsUsagePrefStorageHandler);
+  } catch (_) {}
+}
+
+function conversationUsageTimeStart(message) {
+  if (!message || typeof message !== 'object') return 0;
+  var extra = message.extra && typeof message.extra === 'object' ? message.extra : {};
+  var candidates = [message.startedAt, extra.startedAt, message.createTime, extra.createTime,
+    message.createdAt, extra.createdAt, message.timestamp, extra.timestamp];
+  for (var i = 0; i < candidates.length; i++) {
+    var number = Number(candidates[i]);
+    if (isFinite(number) && number > 0) return number < 1000000000000 ? number * 1000 : number;
+  }
+  return 0;
+}
+
 function collectConversationUsage(messages) {
   var source = Array.isArray(messages) ? messages : [];
   var byRequest = Object.create(null);
@@ -44,21 +433,43 @@ function collectConversationUsage(messages) {
       if (nextScore >= existingScore) existing.message = message;
       continue;
     }
-    byRequest[key] = { message: message, usage: usage };
+    byRequest[key] = { message: message, usage: usage, index: i };
     order.push(key);
+  }
+
+  // 按用户消息切轮：live 与本轮统计都依赖轮次边界，先算好每个下标的轮次。
+  var roleAt = [];
+  var turnAt = [];
+  var turnUserIndex = [];
+  var userTurns = 0;
+  for (var t = 0; t < source.length; t++) {
+    var turnRole = conversationUsageRole(source[t]);
+    roleAt.push(turnRole);
+    if (turnRole === 'user') {
+      userTurns++;
+      turnUserIndex[userTurns] = t;
+    }
+    turnAt.push(userTurns);
   }
 
   var models = Object.create(null);
   var records = [];
   var totalInputTokens = 0;
   var totalOutputTokens = 0;
+  var totalCacheRead = 0;
+  var totalCacheWrite = 0;
   var totalTokens = 0;
   var totalCredit = 0;
+  var cacheMissCount = 0;
+  var cacheReported = false;
   var creditKnown = true;
+  var totalThinking = 0;
+  var totalDurationMs = 0;
+  var turns = [];
   for (var j = 0; j < order.length; j++) {
     var item = byRequest[order[j]];
     var message = item.message;
-    var usage = message.usage || {};
+    var usage = message.usage || (message.extra && message.extra.usage) || message.usageMetadata || {};
     var extra = message.extra || {};
     var input = finite(usage.inputTokens);
     var output = finite(usage.outputTokens);
@@ -68,37 +479,301 @@ function collectConversationUsage(messages) {
     output = output || 0;
     var tokens = hasInputOutput ? input + output : (last || 0);
     if (tokens === 0 && last !== null && last > 0) tokens = last;
+    var cacheRead = conversationUsageCacheRead(usage, message);
+    var cacheWrite = conversationUsageCacheWrite(usage, message);
+    var promptTokens = conversationUsagePromptTokens(input, cacheRead, cacheWrite);
+    var contextTokens = conversationUsageContextTokens(usage) || promptTokens;
+    var contextLimit = conversationUsageContextLimit(usage);
+    var reportsCache = conversationUsageReportsCache(usage, message);
+    if (reportsCache) cacheReported = true;
+    if (reportsCache && promptTokens >= CONVERSATION_USAGE_THRESHOLDS.cacheMissInputFloor &&
+      conversationUsageCacheHitPct(cacheRead, promptTokens) === null) cacheMissCount++;
     var credit = finite(usage.credit);
+    var thinking = conversationUsageThinkingTokens(usage);
+    var startedAt = conversationUsageTimeStart(message);
+    var finishedAt = conversationUsageTime(message);
+    var durationMs = startedAt > 0 && finishedAt > startedAt ? finishedAt - startedAt : 0;
     var modelId = String(extra.modelId || usage.modelId || message.modelId || 'unknown-model');
     var modelName = String(extra.modelName || usage.modelName || extra.model || message.modelName || modelId || '未知模型');
-    var record = { modelId: modelId, modelName: modelName, inputTokens: input, outputTokens: output, tokens: tokens, credit: credit };
+    var record = { modelId: modelId, modelName: modelName, inputTokens: input, outputTokens: output,
+      cacheRead: cacheRead, cacheWrite: cacheWrite, promptTokens: promptTokens,
+      lastTokens: contextTokens, maxAllowedSize: contextLimit, cacheReported: reportsCache,
+      tokens: tokens, credit: credit, thinking: thinking, durationMs: durationMs,
+      finishedAt: finishedAt };
     records.push(record);
-    if (!models[modelId]) models[modelId] = { modelId: modelId, modelName: modelName, calls: 0, inputTokens: 0, outputTokens: 0, tokens: 0, credit: 0, creditKnown: true };
+    if (!models[modelId]) models[modelId] = { modelId: modelId, modelName: modelName, calls: 0, inputTokens: 0, outputTokens: 0, tokens: 0, credit: 0, cacheRead: 0, creditKnown: true };
     var model = models[modelId];
     model.calls++;
     model.inputTokens += input;
     model.outputTokens += output;
     model.tokens += tokens;
+    model.cacheRead += cacheRead;
     if (credit === null) { model.creditKnown = false; creditKnown = false; }
     else { model.credit += credit; totalCredit += credit; }
     totalInputTokens += input;
     totalOutputTokens += output;
+    totalCacheRead += cacheRead;
+    totalCacheWrite += cacheWrite;
     totalTokens += tokens;
+    totalThinking += thinking;
+    totalDurationMs += durationMs;
+    var turnIndex = turnAt[item.index] || 0;
+    if (!turns[turnIndex]) turns[turnIndex] = { index: turnIndex, calls: 0, tokens: 0, outputTokens: 0, thinking: 0,
+      cacheWrite: 0, durationMs: 0, credit: 0, creditKnown: true, startedAt: 0, finishedAt: 0,
+      lastAssistantIndex: -1, lastAssistantId: '', modelId: '', modelName: '',
+      userIndex: turnUserIndex[turnIndex] == null ? -1 : turnUserIndex[turnIndex],
+      // 本轮耗时口径：用户消息发出到本轮最后一条回答完成，缺失时退回生成耗时累加。
+      userStartedAt: turnUserIndex[turnIndex] == null ? 0 : conversationUsageTimeStart(source[turnUserIndex[turnIndex]]) };
+    var turn = turns[turnIndex];
+    turn.calls++;
+    turn.tokens += tokens;
+    turn.outputTokens += output;
+    turn.thinking += thinking;
+    turn.cacheWrite += cacheWrite;
+    turn.durationMs += durationMs;
+    if (credit === null) turn.creditKnown = false;
+    else turn.credit += credit;
+    turn.lastAssistantIndex = item.index;
+    // 消息末尾的用量卡要靠回答消息 id 对齐宿主 DOM，同时记下本轮模型。
+    turn.lastAssistantId = String(message.id || '');
+    turn.modelId = modelId;
+    turn.modelName = modelName;
+    if (finishedAt > turn.finishedAt) turn.finishedAt = finishedAt;
+    if (startedAt > 0 && (!turn.startedAt || startedAt < turn.startedAt)) turn.startedAt = startedAt;
   }
+  var lastUserIndex = -1;
+  var lastAssistantIndex = -1;
+  for (var s = source.length - 1; s >= 0; s--) {
+    if (lastAssistantIndex < 0 && roleAt[s] === 'assistant') lastAssistantIndex = s;
+    if (lastUserIndex < 0 && roleAt[s] === 'user') lastUserIndex = s;
+    if (lastAssistantIndex >= 0 && lastUserIndex >= 0) break;
+  }
+  // 进行中只做展示，绝不写进 records 与累计，避免半截用量被算两次。
+  var live = null;
+  if (lastAssistantIndex > lastUserIndex) {
+    var liveMessage = source[lastAssistantIndex];
+    var liveId = String(liveMessage && liveMessage.id || '');
+    if (liveMessage && !isTerminal(liveMessage) && !/^timeline:/.test(liveId)) {
+      var liveUsage = liveMessage.usage || {};
+      var liveExtra = liveMessage.extra || {};
+      // 宿主在生成过程中就把当前累计消耗写进 usage.credit（客户端自己也是这么实时显示的），
+      // 只有「这个请求已经作为终态快照计过一次」才不重复吃这份实时值。
+      var liveRecorded = byRequest[keyFor(liveMessage, lastAssistantIndex)] || null;
+      var liveRecordedUsage = liveRecorded && liveRecorded.usage ? liveRecorded.usage : null;
+      var liveCredit = liveRecordedUsage ? finite(liveRecordedUsage.credit) : finite(liveUsage.credit);
+      live = {
+        phase: 'streaming',
+        startedAt: conversationUsageTimeStart(liveMessage),
+        outputTokens: finite(liveUsage.outputTokens) || 0,
+        inputTokens: finite(liveUsage.inputTokens) || 0,
+        cacheRead: conversationUsageCacheRead(liveUsage, liveMessage),
+        cacheWrite: conversationUsageCacheWrite(liveUsage, liveMessage),
+        credit: liveCredit,
+        creditKnown: liveCredit !== null,
+        // 只有还没进 records 的实时积分才加到会话累计上，否则同一次请求会被加两遍。
+        addToTotal: !liveRecorded,
+        modelId: String(liveExtra.modelId || liveUsage.modelId || liveMessage.modelId || ''),
+        modelName: String(liveExtra.modelName || liveUsage.modelName || liveExtra.model || liveMessage.modelName || liveExtra.modelId || ''),
+      };
+    }
+  }
+  if (!live && lastUserIndex >= 0 && lastUserIndex > lastAssistantIndex) {
+    live = {
+      phase: 'waiting',
+      startedAt: conversationUsageTimeStart(source[lastUserIndex]),
+      outputTokens: 0, inputTokens: 0, cacheRead: 0, cacheWrite: 0, modelName: '',
+      credit: null, creditKnown: false, addToTotal: false, modelId: '',
+    };
+  }
+  if (live && !live.startedAt) live.startedAt = Date.now();
+  if (live) live.elapsedMs = Math.max(0, Date.now() - live.startedAt);
+  // 流式中的这一轮也要能出卡：只等回答完成才渲染，指标卡就总是「最后才出现」，
+  // 而 token / 耗时 / 速度本来就是每秒在变的。这里单列一份 liveTurn 给卡片用，
+  // 不写进 records / turns，半截用量不会被累计两次。
+  var liveTurn = null;
+  if (live) {
+    // 流式那一轮：即使宿主还没给消息 id，也要先把卡建出来（id 为空时按位置挂到
+    // 最后一条回答上）。等待回答的间隙同样出卡，数字从 0 开始走。
+    var liveTurnIndex = live.phase === 'streaming' && lastAssistantIndex >= 0
+      ? (turnAt[lastAssistantIndex] || 0)
+      : (lastUserIndex >= 0 ? (turnAt[lastUserIndex] || 0) : 0);
+    var liveTurnUserIndex = turnUserIndex[liveTurnIndex];
+    var liveMessage = live.phase === 'streaming' && lastAssistantIndex >= 0 ? source[lastAssistantIndex] : null;
+    liveTurn = {
+      index: liveTurnIndex,
+      lastAssistantId: String(liveMessage && liveMessage.id || ''),
+      streaming: true,
+      calls: live.phase === 'streaming' ? 1 : 0,
+      tokens: (live.inputTokens || 0) + (live.outputTokens || 0),
+      outputTokens: live.outputTokens || 0,
+      // 进行中的积分也走宿主的实时值：卡上的「本轮积分」不再等这一轮结束才出数字。
+      credit: live.credit,
+      creditKnown: live.creditKnown === true,
+      thinking: 0,
+      startedAt: live.startedAt,
+      finishedAt: 0,
+      userStartedAt: liveTurnUserIndex == null ? 0 : conversationUsageTimeStart(source[liveTurnUserIndex]),
+      modelId: String(liveMessage && liveMessage.modelId || ''),
+      modelName: live.modelName || '',
+    };
+  }
+  turns = turns.filter(function (turn) { return !!turn; });
+
+  // 工具调用明细：从消息内容块里聚合，用于上下文明细展开。
+  // MCP 工具名形如 mcp__<server>__<tool>，子智能体固定是 Task / Agent。
+  var toolCounts = Object.create(null);
+  var mcpCounts = Object.create(null);
+  var mcpToolCounts = Object.create(null);
+  var skillCounts = Object.create(null);
+  var toolSummary = { calls: 0, subagents: 0, tools: [], mcp: [], mcpTools: [], skills: [], messages: source.length };
+  var bumpTool = function (map, name) {
+    if (!name) return;
+    map[name] = (map[name] || 0) + 1;
+  };
+  var rankedTools = function (map) {
+    var list = Object.keys(map).map(function (name) { return { name: name, count: map[name] }; });
+    list.sort(function (a, b) { return b.count - a.count || a.name.localeCompare(b.name); });
+    return list.slice(0, 10);
+  };
+  for (var c = 0; c < source.length; c++) {
+    var blocks = source[c] && Array.isArray(source[c].content) ? source[c].content : null;
+    if (!blocks) continue;
+    for (var b = 0; b < blocks.length; b++) {
+      var block = blocks[b];
+      if (!block || typeof block !== 'object') continue;
+      var type = String(block.type || '');
+      if (type === 'tool-call') {
+        var tool = block.tool && typeof block.tool === 'object' ? block.tool : block;
+        var toolName = String(tool.name || tool.toolName || block.name || '');
+        if (!toolName) continue;
+        toolSummary.calls++;
+        bumpTool(toolCounts, toolName);
+        if (/^mcp__/.test(toolName)) {
+          bumpTool(mcpCounts, toolName.split('__')[1] || 'mcp');
+          bumpTool(mcpToolCounts, toolName.split('__').slice(2).join('__') || toolName);
+        }
+        if (/^(task|agent)$/i.test(toolName)) toolSummary.subagents++;
+        if (/skill/i.test(toolName)) bumpTool(skillCounts, toolName);
+      } else if (/subagent/i.test(type)) {
+        toolSummary.subagents++;
+      } else if (/skill/i.test(type)) {
+        bumpTool(skillCounts, String(block.name || block.skillName || block.skillId || '技能'));
+      }
+    }
+  }
+  toolSummary.tools = rankedTools(toolCounts);
+  toolSummary.mcp = rankedTools(mcpCounts);
+  toolSummary.mcpTools = rankedTools(mcpToolCounts);
+  toolSummary.skills = rankedTools(skillCounts);
+
+  // 生成中的这一轮积分也要落到模型行上：会话累计已经含实时值，
+  // 模型明细不含的话，展开后各行加起来会跟会话那一行对不上。
+  if (live && live.addToTotal && live.creditKnown && live.modelId) {
+    var liveModel = models[live.modelId];
+    if (!liveModel) {
+      liveModel = models[live.modelId] = { modelId: live.modelId, modelName: live.modelName || live.modelId,
+        calls: 0, inputTokens: 0, outputTokens: 0, tokens: 0, credit: 0, cacheRead: 0, creditKnown: true };
+    }
+    liveModel.credit += live.credit;
+  }
+
+  var lastRecord = records.length ? records[records.length - 1] : null;
   return {
     records: records,
+    lastRecord: lastRecord,
     models: Object.keys(models).map(function (id) { return models[id]; }),
     calls: records.length,
     inputTokens: totalInputTokens,
     outputTokens: totalOutputTokens,
+    cacheRead: totalCacheRead,
+    cacheWrite: totalCacheWrite,
+    thinkingTokens: totalThinking,
+    turns: turns,
+    liveTurn: liveTurn,
+    live: live,
+    toolSummary: toolSummary,
+    cacheMissCount: cacheMissCount,
+    cacheReported: cacheReported,
     tokens: totalTokens,
     credit: totalCredit,
     creditKnown: creditKnown,
+    durationMs: totalDurationMs,
   };
+}
+
+// 用量图表「按模型堆叠」的数据整形：日/周/月三种粒度，模型超过上限后并入「其他」。
+// 区间内每一天都必须落进一个桶，空桶保留为 0，柱状图的日期轴才不会跳过没有调用的日子。
+function usageStackBuckets(days, records, grain, limit) {
+  var mode = grain === 'week' || grain === 'month' ? grain : 'day';
+  var keepCount = Math.max(1, Number(limit) || 6);
+  var pad = function (value) { return ('0' + value).slice(-2); };
+  var dayKeys = [], labels = Object.create(null), knownDay = Object.create(null);
+  (Array.isArray(days) ? days : []).forEach(function (day) {
+    var key = String(day && day.title || '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(key) || knownDay[key]) return;
+    knownDay[key] = true;
+    dayKeys.push(key);
+    labels[key] = String(day.label || key.slice(5));
+  });
+  if (!dayKeys.length) return { series: [], buckets: [] };
+  var bucketOfDay = function (dayKey) {
+    if (mode === 'month') return dayKey.slice(0, 7);
+    if (mode !== 'week') return dayKey;
+    var parts = dayKey.split('-');
+    var start = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+    // 周一为一周起点，与常见日历热力图口径一致。
+    start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+    return start.getFullYear() + '-' + pad(start.getMonth() + 1) + '-' + pad(start.getDate());
+  };
+  var buckets = [], bucketByKey = Object.create(null);
+  dayKeys.forEach(function (dayKey) {
+    var key = bucketOfDay(dayKey);
+    if (bucketByKey[key]) return;
+    var bucket = {
+      key: key,
+      label: mode === 'day' ? labels[dayKey] : mode === 'week' ? key.slice(5) : key,
+      title: key,
+      values: Object.create(null),
+      total: 0,
+    };
+    bucketByKey[key] = bucket;
+    buckets.push(bucket);
+  });
+  var totals = Object.create(null), ranked = [];
+  (Array.isArray(records) ? records : []).forEach(function (row) {
+    if (!row || !knownDay[String(row.day || '')]) return;
+    var value = Math.max(0, Number(row.value) || 0);
+    if (!value) return;
+    var model = String(row.model == null ? '' : row.model);
+    if (!Object.prototype.hasOwnProperty.call(totals, model)) { totals[model] = 0; ranked.push(model); }
+    totals[model] += value;
+    var bucket = bucketByKey[bucketOfDay(String(row.day))];
+    if (!bucket) return;
+    bucket.values[model] = (bucket.values[model] || 0) + value;
+    bucket.total += value;
+  });
+  ranked.sort(function (a, b) { return totals[b] - totals[a] || a.localeCompare(b); });
+  var keep = ranked.slice(0, keepCount), merged = ranked.slice(keepCount), otherKey = '\u0000other';
+  var series = keep.map(function (model) { return { key: model, label: model || '未识别模型', value: totals[model] }; });
+  if (merged.length) {
+    series.push({
+      key: otherKey,
+      label: '其他',
+      value: merged.reduce(function (sum, model) { return sum + totals[model]; }, 0),
+      merged: merged,
+    });
+    buckets.forEach(function (bucket) {
+      var other = 0;
+      merged.forEach(function (model) { other += bucket.values[model] || 0; });
+      if (other) bucket.values[otherKey] = other;
+    });
+  }
+  return { series: series, buckets: buckets };
 }
 
 function conversationUsageHeadline(state) {
   if (!state) return { prefix: '共', message: '读取中…' };
+  if (state.live) return { prefix: '', message: '' };
   if (!(Number(state.calls) > 0)) return { prefix: '', message: '等待会话完成' };
   return { prefix: '共', message: '' };
 }
@@ -232,6 +907,9 @@ function createSidebarGroups(options) {
   var mountTimer = null;
   var applyTimer = null;
   var refreshTimer = null;
+  // 低负载模式下挂载守护与映射刷新都按统一降频函数拉长，避免空闲时反复扫 DOM / 打接口。
+  var mountLastAt = 0;
+  var refreshLastAt = 0;
   var disposed = false;
   var groupAction = '';
   var pendingTap = null;
@@ -624,7 +1302,7 @@ function createSidebarGroups(options) {
     if (!editing) {
       body.removeAttribute('role');
       body.removeAttribute('aria-labelledby');
-      body.innerHTML = '<div class="wbs-sg-hint">' + esc(t('还没有分组：先起个名字，再把工作目录勾进来。')) + '</div>';
+      body.innerHTML = '<div class="wbs-sg-hint">' + esc(t('还没有分组，先起个名字，再把工作目录勾进来。')) + '</div>';
       return;
     }
     body.setAttribute('role', 'tabpanel');
@@ -939,14 +1617,25 @@ function createSidebarGroups(options) {
     ensureBar();
     observe();
     refreshMaps();
-    mountTimer = setInterval(function () { if (!disposed && doc.visibilityState === 'visible') { ensureBar(); observe(); } }, 1000);
+    mountTimer = setInterval(function () {
+      if (disposed || doc.visibilityState !== 'visible') return;
+      var now = Date.now();
+      if (now - mountLastAt < wbsLitePollGap(1000)) return;
+      mountLastAt = now;
+      ensureBar();
+      observe();
+    }, 1000);
     // 分组条会被 React 重建，事件挂在 document 上按节点判断
     doc.addEventListener('click', onDocClick, true);
     doc.addEventListener('pointerdown', onDocPointerDown, true);
     doc.addEventListener('pointerup', onDocPointerUp, true);
     // 会话变化（新建/切换账号）后重新取映射，30 秒一次足够
     refreshTimer = setInterval(function () {
-      if (doc.visibilityState === 'visible') refreshMaps();
+      if (doc.visibilityState !== 'visible') return;
+      var now = Date.now();
+      if (now - refreshLastAt < wbsLitePollGap(30000)) return;
+      refreshLastAt = now;
+      refreshMaps();
     }, 30000);
     var onVis = function () { if (doc.visibilityState === 'visible') { ensureBar(); observe(); } };
     doc.addEventListener('visibilitychange', onVis);
@@ -1073,10 +1762,15 @@ function createBrandClickAction(options) {
 }
 
 function createFabAppearance(options) {
-  var styles = options.allowedStyles || ['theme', 'white', 'black', 'glass'];
-  var current = options.defaultStyle || 'theme';
+  var styles = options.allowedStyles || ['white', 'black', 'glass'];
+  var current = options.defaultStyle || 'black';
   try {
     var saved = options.storage.getItem(options.key);
+    // 主题色外观已移除：旧存档里的 theme 迁到黑色并写回，避免面板里四个单选全不亮。
+    if (saved === 'theme') {
+      saved = 'black';
+      options.storage.setItem(options.key, saved);
+    }
     if (styles.indexOf(saved) >= 0) current = saved;
   } catch (_) {}
   if (styles.indexOf(current) < 0) current = styles[0] || 'black';
@@ -1272,12 +1966,36 @@ function normalizeAutoContinueError(error) {
       if (Number.isFinite(parsed)) resetAt = parsed;
     }
   }
+  // 一次 429 属于某个具体请求。报错自带的时间优先，拿不到时由调用方补上消息开始时间：
+  // 判断这条报错是不是上个账号留下的，要看「请求什么时候发出」，不是「我们什么时候读到」。
+  function parseMoment(value) {
+    if (value === null || value === undefined || value === '') return 0;
+    if (typeof value === 'boolean') return 0;
+    if (typeof value === 'object') {
+      if (typeof value.getTime !== 'function') return 0;
+      var timeValue = Number(value.getTime());
+      return isFinite(timeValue) && timeValue > 0 ? Math.round(timeValue) : 0;
+    }
+    var moment = Number(value);
+    if (isFinite(moment) && moment > 0) return moment < 1e12 ? Math.round(moment * 1000) : Math.round(moment);
+    var parsedMoment = Date.parse(String(value));
+    return isFinite(parsedMoment) && parsedMoment > 0 ? parsedMoment : 0;
+  }
+  var startedAt = 0;
+  var startedSource = [error.createdAt, error.createTime, error.at, error.timestamp,
+    terminal.createdAt, terminal.createTime, terminal.at, terminal.timestamp,
+    details.createdAt, details.createTime, details.at, details.timestamp];
+  for (var startedIndex = 0; startedIndex < startedSource.length; startedIndex++) {
+    var momentValue = parseMoment(startedSource[startedIndex]);
+    if (momentValue) { startedAt = momentValue; break; }
+  }
   return {
     code: code,
     statusCode: statusCode,
     category: category,
     requestModelId: requestModelId,
     resetAt: resetAt,
+    startedAt: startedAt,
     rateLimited: rateLimited,
     usageLimited: usageLimited,
     quotaExhausted: quotaExhausted,
@@ -1296,11 +2014,26 @@ function createModelRateLimitObserver(options) {
     if (!alive) return;
     try {
       var state = controller.sessionStore.getState() || {};
+      var messages = controller.messageStore && typeof controller.messageStore.getState === 'function'
+        ? controller.messageStore.getState() : null;
+      var assistant = messages ? selectAutoContinueAssistant(messages) : null;
+      // 报错所属请求的开始时间。切号后重新注入会把上个账号留在会话记录里的 429 一起带回来，
+      // 只有请求发出时间能说明这次报错是谁发出来的；同一份报错沿用它第一次算出的时间，
+      // 后续心跳不能把时间刷新成「现在」（更早的时间更可信，出现即采信）。
+      var requestStartedAt = conversationUsageTimeStart(assistant);
       [state.error, state.warning].forEach(function (error) {
         var normalized = normalizeAutoContinueError(error);
         if (!normalized || (normalized.code !== 6004 && normalized.code !== 6000)) return;
         var modelId = normalized.requestModelId || String(state.model || state.modelId || '');
         if (!modelId) return;
+        var limitKey = [modelId, normalized.code, normalized.resetAt || ''].join('|');
+        var candidateStart = normalized.startedAt || requestStartedAt || 0;
+        if (binding.limitKey !== limitKey) {
+          binding.limitKey = limitKey;
+          binding.errorStartedAt = candidateStart;
+        } else if (candidateStart && (!binding.errorStartedAt || candidateStart < binding.errorStartedAt)) {
+          binding.errorStartedAt = candidateStart;
+        }
         binding.latest = {
           conversationId: String(controller.conversationId || ''),
           assistantId: String(error.requestId || ''),
@@ -1310,11 +2043,32 @@ function createModelRateLimitObserver(options) {
           errorRequestModelId: modelId,
           errorModelName: modelId,
           errorResetAt: normalized.resetAt,
+          errorStartedAt: binding.errorStartedAt || 0,
         };
       });
       // Keep the sanitized cap after WorkBuddy clears a transient error, so a
       // temporary local API failure can retry on the next discovery heartbeat.
       if (binding.latest) options.record(binding.latest);
+      // 反向证据：同一个模型刚刚跑完一次正常回复，就是「现在能用」的直接证据。
+      // 只认本页亲眼看到从运行中变成完成的那一次，历史消息和恢复出来的旧回复不算，
+      // 否则每次注入都会把真实存在的限流记录误删。
+      if (assistant) {
+        var assistantId = String(assistant.id || assistant.requestId || '');
+        var extra = assistant.extra && typeof assistant.extra === 'object' ? assistant.extra : {};
+        var finished = assistant.complete === true || extra.isRequestTerminal === true;
+        if (binding.messageId !== assistantId) {
+          binding.messageId = assistantId;
+          binding.messageFinished = finished;
+        } else if (finished && !binding.messageFinished) {
+          binding.messageFinished = true;
+          var successModel = String(extra.modelId || extra.model || assistant.modelId || assistant.model || '').slice(0, 160);
+          var terminalError = normalizeAutoContinueError(state.error || state.warning);
+          var limitError = !!terminalError && (terminalError.code === 6000 || terminalError.code === 6004);
+          if (successModel && extra.isCancelled !== true && !limitError && typeof options.recordSuccess === 'function') {
+            options.recordSuccess(successModel);
+          }
+        }
+      }
     } catch (_) {}
   }
   function refresh() {
@@ -1938,6 +2692,14 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     collectConversationUsage: collectConversationUsage,
     conversationUsageHeadline: conversationUsageHeadline,
+    conversationUsageCacheRead: conversationUsageCacheRead,
+    conversationUsageCacheWrite: conversationUsageCacheWrite,
+    conversationUsagePromptTokens: conversationUsagePromptTokens,
+    conversationUsageCacheHitPct: conversationUsageCacheHitPct,
+    conversationUsageTime: conversationUsageTime,
+    CONVERSATION_USAGE_THRESHOLDS: CONVERSATION_USAGE_THRESHOLDS,
+    WBS_USAGE_PREFS: WBS_USAGE_PREFS,
+    usageStackBuckets: usageStackBuckets,
     conversationMessagesToMarkdown: conversationMessagesToMarkdown,
     createUsageActivity: createUsageActivity,
     createBuildLifecycle: createBuildLifecycle,
@@ -2051,6 +2813,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   // This runs before the long-lived token is assigned or any widget is mounted.
   // It also protects same-document redirects and explicit subframe evaluation.
   if (!wbsCurrentInjectionTargetIsTrusted()) return;
+  // 每次注入自增。旧实例的 800ms 轮询看到代号不一致会立刻停手，
+  // 避免反复注入后旧 ticker 继续重建节点、刷控制台异常。
+  var WBS_USAGE_GENERATION = (Number(window.__wbsUsageGeneration) || 0) + 1;
+  window.__wbsUsageGeneration = WBS_USAGE_GENERATION;
   // 兜底清理：移除任何历史版本注入的残留节点，并清除旧守卫。
   // 关键：必须在守卫判断之前执行，否则旧注册的 window.__wbsWidget 会拦截新代码，
   // 导致“改了文件、重启守护、Command+R 仍跑旧逻辑 / 旧按钮残留”。
@@ -2072,7 +2838,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     if (ideRoot) ideRoot.remove();
     var ideDedupe = document.getElementById('wbs-ide-menu-dedupe-style');
     if (ideDedupe) ideDedupe.remove();
-    var usageSummaryNodes = document.querySelectorAll('#wbs-session-usage-summary, #wbs-session-usage-popover');
+    var usageSummaryNodes = document.querySelectorAll('#wbs-session-usage-popover');
     for (var us = 0; us < usageSummaryNodes.length; us++) usageSummaryNodes[us].remove();
     // 销毁所有历史 build：置 alive=false、断开全部 observer/事件监听。
     // 关键：旧 build 的 observer 若不销毁，DOM 一变就会把旧的 stashBtn 重新设为可见（用户"始终看到按钮"的根因）。
@@ -2380,10 +3146,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 「24小时过期」= now+24h 内到期的段合计；「近7天过期」= now+7d 内到期的段合计（含 24h 桶）。
     // creditSegments 明细留给智能体窗口的完整面板（浮层保持轻量）。
     function formatIdeCredits(account) {
+      if (account && account.authValid === false && account.credentialVerified === false && account.tokenUsable === false) return t('凭据不可读');
       if (isIdentityExpired(account) || account.creditExpired) return t('登录身份过期');
       var known = account.creditUnlimited || (typeof account.credits === 'number' && isFinite(account.credits));
       var summary = t('积分未查询');
-      if (account.creditUnlimited) summary = t('积分：无限');
+      if (account.creditUnlimited) summary = t('积分 无限');
       else if (known) {
         var segs = Array.isArray(account.creditSegments) ? account.creditSegments : [];
         var now = Date.now();
@@ -2526,7 +3293,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '索引构建中，结果可能不完整': 'Index is building; results may be incomplete',
     '已索引 ': 'Indexed ',
     '索引不可用': 'Search index unavailable',
-    '简单匹配（仅标题/工作区） · 共 ': 'Simple match (title/workspace only) · ',
+    '简单匹配，仅标题或工作区 · 共 ': 'Simple match (title/workspace only) · ',
     ' 条结果': ' results',
     '没有匹配的会话': 'No matching sessions',
     '索引不可用，暂时无法检索会话内容': 'Index unavailable; session content cannot be searched',
@@ -2539,7 +3306,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '分组': 'Group',
     '管理分组': 'Manage groups',
     '未出现在当前列表': 'Not in the current list',
-    '还没有分组：先起个名字，再把工作目录勾进来。': 'No groups yet. Name one, then tick the workspaces to include.',
+    '还没有分组，先起个名字，再把工作目录勾进来。': 'No groups yet. Name one, then tick the workspaces to include.',
     '分组名称': 'Group name',
     '读取工作目录失败，请关闭后重新打开分组管理。': 'Could not load working directories. Close and reopen group management to retry.',
     '暂无可选工作目录': 'No working directories available',
@@ -2563,13 +3330,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '统计占用': 'Calculate usage',
     '下次启动清理': 'Clean on next launch',
     '取消清理': 'Cancel cleanup',
-    '已安排：完全退出客户端并结束相关任务后，通过': 'Scheduled: fully quit the client and end related tasks, then launch through',
+    '已安排，完全退出客户端并结束相关任务后，通过': 'Scheduled: fully quit the client and end related tasks, then launch through',
     ' 再次启动时清理。': ' to clean temporary files.',
     '占用 ': 'Used ',
     ' · 可清理 ': ' · Eligible ',
-    '（统计不完整，无法读取的项目将保留）': ' (Partial scan; unreadable items will be kept)',
+    '，统计不完整，无法读取的项目将保留': ' (Partial scan; unreadable items will be kept)',
     ' · 上次已清理 ': ' · Last cleaned ',
-    '（部分项目已跳过）': ' (Some items were skipped)',
+    '，部分项目已跳过': ' (Some items were skipped)',
     '正在统计临时文件…': 'Calculating temporary file usage…',
     '统计失败，请重试': 'Could not calculate usage. Try again',
     '安排清理临时文件？': 'Schedule temporary file cleanup?',
@@ -2597,7 +3364,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     "不再提醒": "Don't remind me again",
     "了解同步个性化": "About personalization sync",
     "同步个性化设置": "Sync personalization settings",
-    "让所有账号使用同一份个性化设置，修改后随账号切换一起更新。原有设置会自动备份。不包含「管理记忆」中的云端记忆。": "Use the same personalization settings across accounts. Changes sync when switching accounts. Existing settings are backed up. Cloud memory in Manage Memory is not included.",
+    "让所有账号使用同一份个性化设置，修改后随账号切换一起更新。原有设置会自动备份。不包含管理记忆中的云端记忆。": "Use the same personalization settings across accounts. Changes sync when switching accounts. Existing settings are backed up. Cloud memory in Manage Memory is not included.",
     "各账号独立": "Separate per account",
     "所有账号共享": "Share across accounts",
     "所有账号使用同一份个性化设置。": "Use the same personalization settings across accounts.",
@@ -2665,23 +3432,23 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '已关闭同步定时任务': 'Scheduled task sync disabled',
     '同步定时任务设置失败: ': 'Could not save scheduled task sync: ',
     '开启后，切换账号时会自动同步当前账号的全部会话，包括之后新增的会话。': 'When enabled, switching accounts automatically syncs all sessions for the current account, including new sessions added later.',
-    '选择切换账号时是否自动同步会话。此设置之后也可以在「会话」页面修改。': 'Choose whether to sync sessions automatically when switching accounts. You can change this later on the “Sessions” page.',
+    '选择切换账号时是否自动同步会话。此设置之后也可以在会话页面修改。': 'Choose whether to sync sessions automatically when switching accounts. You can change this later on the Sessions page.',
     '共享会话池': 'Shared session pool',
     '所有账号共用同一套会话和工作区，切换账号时只转移归属，不复制文件': 'All accounts share one set of sessions and workspaces. Switching accounts transfers ownership without copying files.',
     '开启共享会话池': 'Enable shared session pool',
     '关闭共享会话池': 'Disable shared session pool',
     '备份并开启': 'Back up and enable',
-    '开启后，所有账号共用同一套会话和工作区：切换账号只转移会话归属，不复制文件，磁盘只保留一份。': 'When enabled, all accounts share the same sessions and workspaces. Switching accounts only transfers ownership; no files are copied and only one copy stays on disk.',
-    '首次开启会先备份 workbuddy.db 和 meta.json，然后合并历史同步产生的重复副本（每组保留一份），并删除其余副本的数据库记录和消息文件。此操作不可撤销。': 'The first enable backs up workbuddy.db and meta.json, merges duplicate copies created by past syncs (keeping one per group), and deletes the remaining rows and message files. This cannot be undone.',
+    '开启后，所有账号共用同一套会话和工作区，切换账号只转移会话归属，不复制文件，磁盘只保留一份。': 'When enabled, all accounts share the same sessions and workspaces. Switching accounts only transfers ownership; no files are copied and only one copy stays on disk.',
+    '首次开启会先备份 workbuddy.db 和 meta.json，然后合并历史同步产生的重复副本，每组保留一份，并删除其余副本的数据库记录和消息文件。此操作不可撤销。': 'The first enable backs up workbuddy.db and meta.json, merges duplicate copies created by past syncs (keeping one per group), and deletes the remaining rows and message files. This cannot be undone.',
     '分支副本会保留为独立会话；WorkBuddy 云端可能看到会话在不同账号间转移，属预期行为。如果云端同步异常，可用备份恢复。': 'Branch copies remain as independent sessions. The WorkBuddy cloud may see sessions move between accounts; this is expected. If cloud sync breaks, restore from the backup.',
     '开启后，自动同步所有会话和会话复制操作将停用。': 'Automatic full sync and session copy operations are disabled while the pool is on.',
     '共享池已开启，自动同步已停用': 'Shared pool is on; auto-sync is disabled',
-    '共享池已开启，自动同步已停用；点击关闭（不会改动会话数据）': 'Shared pool is on and auto-sync is disabled. Click to turn it off (session data will not be changed).',
+    '共享池已开启，自动同步已停用，点击关闭不会改动会话数据': 'Shared pool is on and auto-sync is disabled. Click to turn it off (session data will not be changed).',
     '已开启共享会话池': 'Shared session pool enabled',
     '已关闭共享会话池；会话数据未改动': 'Shared session pool disabled; session data was not changed',
     '开启共享池失败: ': 'Could not enable the shared pool: ',
     '关闭共享池失败: ': 'Could not disable the shared pool: ',
-    '上次去重未完成，请使用「恢复备份」': 'The previous dedupe did not finish. Use “Restore backup”.',
+    '上次去重未完成，请使用恢复备份': 'The previous dedupe did not finish. Use Restore backup.',
     '上次去重未完成，恢复备份将解除异常状态；会关闭并自动重启 WorkBuddy': 'The previous dedupe did not finish. Restoring the backup clears this state; WorkBuddy will be closed and restarted.',
     '共享池': 'Shared pool',
     '单份存储': 'Single copy',
@@ -2689,8 +3456,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '但会话归属迁移失败：': ' but session ownership migration failed: ',
     '正在开启共享会话池…': 'Enabling shared session pool…',
     '保存失败，请重试': 'Save failed, please try again',
+    '内置任务由程序维护，不能直接修改': 'Built-in tasks are maintained by the app and cannot be edited directly',
+    '内置任务由程序维护，不能直接修改，请复制后修改': 'Built-in tasks are maintained by the app and cannot be edited directly. Copy the task and edit the copy',
     '所选账号全部会话的大小，不受时间和大小筛选影响': 'Total size of all sessions for the selected account, regardless of time and size filters',
-    '会话大小（消息和附件）': 'Session size (messages and attachments)',
+    '会话大小，消息和附件': 'Session size (messages and attachments)',
     '筛选会话大小': 'Filter session size',
     '大小': 'Size',
     '未同步': 'Not synced', '分叉会话尚未同步，请重试': 'The branched session has not been synced. Try again',
@@ -2750,7 +3519,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '查询失败，请重新选择时间或账号重试': 'Query failed. Select a time range or account to retry.',
     '查询已中断，请重新选择时间或账号重试': 'Query interrupted. Select a time range or account to retry.',
     '无法读取查询进度，请重新选择时间或账号重试': 'Could not read progress. Select a time range or account to retry.',
-    '积分（部分日期加载中）': 'credits (some dates are loading)',
+    '积分，部分日期加载中': 'credits (some dates are loading)',
     '日期数据加载中': 'Loading date records',
 
     '直接查询官方积分用量': 'Live credit usage from the official service',
@@ -2758,7 +3527,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '正在查询积分用量…': 'Querying credit usage…',
     '积分查询进度': 'Credit query progress',
     '积分消耗': 'Credits used',
-    '积分（部分账号查询失败）': 'credits (some accounts failed)',
+    '积分，部分账号查询失败': 'credits (some accounts failed)',
     '查询失败，暂无数据': 'Query failed; no data',
     '查询失败，请点击刷新重试': 'Query failed. Click Refresh to retry.',
     '已查询': 'Queried ',
@@ -2769,7 +3538,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '无法读取查询进度，请点击刷新重试': 'Could not read query progress. Click Refresh to retry.',
     '另一个积分查询正在进行，请稍后重试': 'Another credit query is running. Please retry shortly.',
     '记录未完整获取，请稍后重试': 'Could not retrieve all records. Please retry later.',
-    '* 表示部分账号查询失败；— 表示查询失败，暂无数据。': '* Some accounts failed; — query failed, no data.',
+    '部分账号查询失败；— 表示查询失败，暂无数据。': 'Some accounts failed; — query failed, no data.',
     '查询参数无效，请选择近 7、30 或 90 天': 'Invalid range. Select the last 7, 30 or 90 days.',
 
     '用量统计': 'Usage statistics',
@@ -2779,12 +3548,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '账号和记录越多，等待越久，可能需要数分钟。关闭窗口后仍会在后台继续。': 'More accounts and records take longer; this may take several minutes. Updating continues in the background if you close this window.',
     '正在连接…': 'Connecting…',
     '后台继续': 'Continue in background',
-    '更新范围：近': 'Update range: last ',
+    '更新范围 近': 'Update range: last ',
     '已记录积分消耗': 'Recorded credits used',
     '筛选账号数': 'Selected accounts',
-    '积分（记录待补齐）': 'credits (incomplete history)',
+    '积分，记录待补齐': 'credits (incomplete history)',
     '尚无记录，请更新历史': 'No records yet; update history',
-    '* 表示部分账号查询失败；— 表示查询失败，暂无数据。': '* Incomplete history; — no records, which does not mean zero usage. Today reflects the last update.',
+    '部分账号查询失败；— 表示查询失败，暂无数据。': 'Incomplete history; — no records, which does not mean zero usage. Today reflects the last update.',
     '账号用量': 'Usage by account',
     '没有匹配的账号': 'No matching accounts',
     '读取失败，请切换时间范围后重试': 'Could not load records. Change the date range to retry.',
@@ -2792,7 +3561,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     ' · 第': ' · Page ',
     ' 页 · 已读取': ' · Read ',
     ' 条记录': ' records',
-    '更新完成：成功': 'Update complete: succeeded ',
+    '更新完成 成功': 'Update complete: succeeded ',
     ' 个，可重试。': ' accounts; you can retry.',
     '进度连接暂时中断，正在重试…': 'Progress connection interrupted. Reconnecting…',
     '更新请求未确认，正在检查后台进度…': 'Update request unconfirmed. Checking background progress…',
@@ -2803,7 +3572,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '记录未完整获取或保存，请稍后重试': 'Could not retrieve or save complete records. Try again later.',
     '后台更新已中断，请重新更新历史记录。': 'Background update interrupted. Please update history again.',
 
-    '等待发送按钮可点击超时（5 秒），未发送': 'The send button was not ready within 5 seconds. Nothing was sent.',
+    '等待发送按钮可点击超时，5 秒，未发送': 'The send button was not ready within 5 seconds. Nothing was sent.',
     '无法关闭面板，请重试': 'Could not close the panel. Please try again.',
     '正在输入或切换账号，请稍后打开面板': 'Typing or switching accounts. Please open the panel in a moment.',
     "逐账号例行发送固定提示词消息": "Send a fixed prompt with each account",
@@ -2820,7 +3589,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     "该账号签到未成功，请检查登录状态或签到活动": "Check-in failed for this account. Check its login status and check-in availability.",
     "识别到 Buddy 加油站弹窗，已关闭": "Buddy Fuel Station popup detected and closed.",
     "已关闭相关玩法推荐，今日不再展示": "Related playbook recommendations dismissed for today.",
-    "已关闭「做任务赢积分好礼」入口": "Tasks-for-credits promotion closed.",
+    "已关闭做任务赢积分好礼入口": "Tasks-for-credits promotion closed.",
     "已关闭首页活动弹窗": "Home activity popup closed.",
     "Token 用量仅统计本机记录，在不同电脑上查看的数据可能不一致。": "Token usage only includes records on this computer. Figures may differ between computers.",
     "会话输入框非空，未覆盖草稿、未发送": "The composer contains a draft. Nothing was overwritten or sent.",
@@ -2842,7 +3611,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '暂存提示词': 'Stash prompt', '暂存': 'Stashed', '引用文本': 'Quote text', '快捷短语': 'Quick phrases', '点击后发送': 'Send on click', '仅插入到对话框': 'Insert into dialog only', '拖动排序': 'Drag to reorder', '排序失败:': 'Reorder failed:', '插入失败:': 'Insert failed:', '编辑 →': 'Edit →', '新增': 'Add', '批量操作': 'Batch actions', '批量管理': 'Batch manage', '全选': 'Select all', '取消全选': 'Deselect all', '已选 0': 'Selected 0',
     '分支到新会话': 'Start a new conversation here', '从这里开始新会话': 'Start a new conversation here', '复制到这条回复为止的聊天内容，在当前工作区继续聊；原会话不变。': 'Copy the conversation up to this reply into a new conversation in the current workspace. The original stays unchanged.', '正在创建分支会话…': 'Creating branch session…', '分支会话已创建，正在打开…': 'Branch created. Opening…', '分支会话已创建，但无法自动打开，请在会话列表中查找。': 'Branch created but could not open automatically. Check the sessions list.', '新会话未出现在列表中，请在会话列表中查找。': 'The new session is not listed yet. Check the sessions list.', '无法确认所选消息的分支位置，请稍后重试': 'Cannot confirm this reply position. Try again shortly.', '分支失败: ': 'Branch failed: ',
     '账号汇总': 'Account summary', '账号数': 'Accounts', '总积分': 'Total credits', '手机': 'Phone', '有效期至': 'Expires', '当前使用中': 'Currently active', '隐藏敏感信息': 'Mask sensitive info', '显示明文': 'Show plaintext', '登录新账号': 'Log in a new account', '没有可导出的账号备份': 'No account backups to export', '还没有备份账号。打开/登录一次 WorkBuddy 后会自动备份，稍后再来查看。': 'No account backups yet. Open or log in to WorkBuddy once and check again later.',
-    '软件渲染（闪屏兼容）': 'Software rendering (flicker workaround)',
+    '软件渲染，闪屏兼容': 'Software rendering (flicker workaround)',
     '关闭硬件加速并使用软件渲染，可能降低性能。保存后请完全退出 WorkBuddy AI，再通过 WorkDaddy AI 启动；关闭此开关可恢复默认。': 'Disables hardware acceleration and uses software rendering, which may reduce performance. After saving, fully quit WorkBuddy AI and launch it through WorkDaddy AI. Turn this off to restore the default.',
     '已保存，下次通过 WorkDaddy AI 启动时生效': 'Saved. Takes effect on the next launch through WorkDaddy AI',
     '设置读取失败，请重新打开面板': 'Could not read settings. Reopen the panel',
@@ -2874,7 +3643,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '账号已导入，部分需重新登录': 'Account imported, some need to sign in again',
     '语言': 'Language', '中文': 'Chinese', '英语': 'English', 'English': 'English', '跟随系统': 'Follow system', '设置语言': 'Language', '首次打开时自动跟随系统语言；未匹配时使用英语。': 'The first launch follows your system language. English is used when no match is found.', '语言设置已更新': 'Language updated',
     'CodeBuddy 暂不支持毛玻璃主题': 'Frosted glass theme is not yet supported in CodeBuddy', '默认': 'Default', 'WorkDaddy 主题': 'WorkDaddy theme', '毛玻璃': 'Frosted glass', '护眼绿': 'Eye-care green', '赛博紫': 'Cyber purple', '主题外观': 'Theme appearance', '壁纸': 'Wallpaper', '头像': 'Avatar', '自定义壁纸': 'Custom wallpaper', '背景蒙版': 'Background overlay', '背景毛玻璃': 'Background blur', '恢复默认': 'Restore default', '恢复官方头像': 'Restore official avatar',
-    '加载中…': 'Loading…', '读取中…': 'Reading…', '正在读取设置…': 'Reading settings…', '查询中…': 'Checking…', '暂无快捷短语': 'No quick phrases', '暂无快捷短语，点击「+ 新增」添加': 'No quick phrases. Click “+ Add” to create one.', '当前还未添加模型': 'No models added yet', '还没有模型备份': 'No model backups yet', '当前筛选下没有会话': 'No sessions match the current filter', '该空间还没有会话': 'No sessions in this space yet', '未命名空间': 'Untitled space', '暂无进行中的会话': 'No active sessions', '暂无官方壁纸': 'No built-in wallpapers', '还没有自定义壁纸，先上传一张': 'No custom wallpapers yet. Upload one to start.', '壁纸加载中…': 'Loading wallpapers…', '壁纸加载失败（daemon 不可达）': 'Wallpaper loading failed (daemon unavailable)',
+    '加载中…': 'Loading…', '读取中…': 'Reading…', '正在读取设置…': 'Reading settings…', '查询中…': 'Checking…', '暂无快捷短语': 'No quick phrases', '暂无快捷短语，点击 + 新增添加': 'No quick phrases. Click + Add to create one.', '当前还未添加模型': 'No models added yet', '还没有模型备份': 'No model backups yet', '当前筛选下没有会话': 'No sessions match the current filter', '该空间还没有会话': 'No sessions in this space yet', '未命名空间': 'Untitled space', '暂无进行中的会话': 'No active sessions', '暂无官方壁纸': 'No built-in wallpapers', '还没有自定义壁纸，先上传一张': 'No custom wallpapers yet. Upload one to start.', '壁纸加载中…': 'Loading wallpapers…', '壁纸加载失败（daemon 不可达）': 'Wallpaper loading failed (daemon unavailable)',
     '发送失败: ': 'Send failed: ', '发送失败': 'Send failed', '打开面板失败: ': 'Could not open panel: ', '设置失败: ': 'Settings failed: ', '设置失败': 'Settings failed', '请求失败': 'Request failed', '操作失败': 'Operation failed', '读取文件失败': 'Could not read file', '复制失败': 'Copy failed', '复制失败: ': 'Copy failed: ', '删除失败: ': 'Delete failed: ', '删除失败': 'Delete failed', '切换失败: ': 'Switch failed: ', '应用主题失败: ': 'Could not apply theme: ', '蒙版设置失败: ': 'Overlay setting failed: ', '毛玻璃设置失败: ': 'Blur setting failed: ', '诊断设置保存失败: ': 'Could not save diagnostics setting: ', '无法连接本地服务: ': 'Cannot connect to local service: ', '请确认守护进程已运行': 'Make sure the daemon is running',
     '执行中': 'Running', '已停用': 'Disabled', '示例': 'Examples', '手动触发': 'Manual trigger', '等待触发': 'Waiting for trigger', '上次已完成': 'Last completed', '上次失败': 'Last failed', '上次已停止': 'Last stopped', '停止本次执行': 'Stop this run', '手动任务无需自动触发': 'Manual tasks do not need automatic triggers', '启用自动触发': 'Enable automatic triggers', '成长计划连续活跃天数': 'Consecutive active days in Growth Plan', '活跃天数读取失败': 'Unable to read active days', '正在读取活跃天数': 'Loading active days', '活跃 ': 'Active ', '此任务由事件或定时自动触发，无需手动运行': 'This task runs automatically on its event or schedule', '当前客户端不支持成长活跃查询': 'Growth activity is unavailable in this client',
     "天": "days", " 日": " day",
@@ -2919,15 +3688,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '保存本地错误诊断': 'Save local error diagnostics', '仅本机': 'Local only', '由环境变量控制': 'Controlled by environment variable', '默认开启 · 设置读取失败': 'Enabled by default · failed to read setting', '保存中…': 'Saving…', '远程错误上报已关闭。此开关仅控制是否把脱敏后的错误详情写入本机诊断日志；不包含账号、会话内容、Token 或 API Key，也不会上传任何服务器。': 'Remote error reporting is disabled. This switch only controls whether redacted error details are written to the local diagnostic log. No accounts, session content, tokens, or API keys are included, and nothing is uploaded.', '仅写入本机诊断日志，不上传服务器': 'Writes local diagnostic logs only; nothing is uploaded', '已关闭，仅保留基础日志': 'Off; only basic logs are kept', '查看本地诊断说明': 'View local diagnostics details', '问题反馈': 'Report an issue', '会话监听日志': 'Session monitor log', '仅保存在当前页面内存': 'Stored only in this page memory',
     '权限免打扰': 'Permission quiet mode', '异常中断会话': 'Continue interrupted sessions', '决策弹窗': 'Decision prompts', '用弹窗提问': 'Ask with a dialog', '确认弹窗自动允许': 'Auto-allow confirmation dialogs', '自动同步所有会话': 'Auto-sync all sessions', '会话消息索引': 'Message index', '引用消息文本': 'Quote message text', '选择登录方式': 'Choose a login method', '假退出': 'Soft logout', '无感登录': 'Seamless login',
     '未设置': 'Not set', '当前使用中': 'Currently active', '停止生成': 'Stop generating', '正常重启': 'Restart normally', '清空日志': 'Clear log', '开发者工具': 'Developer tools', '隐藏功能': 'Hidden feature', '卡死': 'Stuck', '任务': 'Task', '空间': 'Workspace', '全部': 'All', '今天': 'Today', '近 7 天': 'Last 7 days', '近 30 天': 'Last 30 days', '企业配额': 'Enterprise quota', '积分到期分布': 'Credit expiry distribution',
-    '连接新服务…': 'Connecting to service…', '等待中': 'Waiting', '运行中': 'Running', '空闲': 'Idle', '已中断': 'Interrupted', '已停止': 'Stopped', '未确认': 'Unconfirmed', '等待确认': 'Waiting for confirmation', '等待新回复': 'Waiting for a new reply', '等待会话': 'Waiting for session', '等待允许': 'Waiting for approval', '整理中': 'Organizing', '恢复中': 'Restoring', '即将完成…': 'Finishing…', '已继续': 'Continued', '检测到会话异常中断，即将自动发送「': 'An interrupted session was detected. Sending “', '自动发送失败，请手动点击发送': 'Automatic send failed. Please click Send manually', '底层发送失败，请手动发送': 'Underlying send failed. Please send manually',
+    '连接新服务…': 'Connecting to service…', '等待中': 'Waiting', '运行中': 'Running', '空闲': 'Idle', '已中断': 'Interrupted', '已停止': 'Stopped', '未确认': 'Unconfirmed', '等待确认': 'Waiting for confirmation', '等待新回复': 'Waiting for a new reply', '等待会话': 'Waiting for session', '等待允许': 'Waiting for approval', '整理中': 'Organizing', '恢复中': 'Restoring', '即将完成…': 'Finishing…', '已继续': 'Continued', '检测到会话异常中断，即将自动发送 ': 'An interrupted session was detected. Sending ', '自动发送失败，请手动点击发送': 'Automatic send failed. Please click Send manually', '底层发送失败，请手动发送': 'Underlying send failed. Please send manually',
     '导入中…': 'Importing…', ' 个任务': ' task(s)', '导入任务': 'Import tasks', '导出任务': 'Export tasks', '请先勾选要导出的任务': 'Select tasks to export first', '选择 JSON 或 ZIP 任务文件': 'Choose a JSON or ZIP task file', '读取任务文件…': 'Reading task file…', '任务导出成功': 'Tasks exported', '导入失败': 'Import failed', '导出失败': 'Export failed', '可导入': 'Ready to import', '已存在，将跳过': 'Already exists; skipped', '不兼容，无法导入': 'Incompatible; cannot import', '导入后保持停用，可在任务列表中启用。相同 ID 的任务会跳过。': 'Imported tasks stay disabled until you enable them. Existing task IDs are skipped.', '任务文件不能超过 8 MiB': 'Task files must not exceed 8 MiB', '缺少必填参数': 'Required inputs are missing', '需要更新 WorkDaddy': 'Requires a newer WorkDaddy version', '不支持当前客户端或系统': 'Unsupported client or platform', '文件不是自动化任务 JSON': 'Not an automation task JSON file', '任务格式或能力不受支持': 'Unsupported task format or capabilities',
     '发现更多自动化任务': 'Discover more automations', '正在发现…': 'Discovering…', '搜索任务名称': 'Search task names', '没有匹配的任务': 'No matching tasks', '暂未发现公开任务': 'No public tasks found', '公开任务加载失败': 'Could not load public tasks', '这些任务来自互联网公开仓库，均为第三方内容，与 WorkDaddy 无归属关系。导入后默认停用，请先安全评估再启用。': 'These tasks come from public repositories and are third-party content unaffiliated with WorkDaddy. Imported tasks stay disabled; review them before enabling.', '部分来源暂时无法访问，当前显示上次缓存的结果。': 'Some sources are unavailable. Showing cached results.', '暂无说明': 'No description', '不兼容': 'Incompatible', '无法打开仓库': 'Could not open repository', '任务已导入，启用后生效': 'Task imported. Enable it to run.', '任务已存在，未重复导入': 'Task already exists and was not imported again.', '我也要出现在这里': 'Publish my tasks', '我的收藏': 'My favorites', '暂无收藏的任务': 'No favorites yet', '收藏任务': 'Favorite task', '取消收藏': 'Remove favorite', '收藏失败': 'Favorite failed', '提交公开任务': 'Publish public tasks', '收录 GitHub 和 Gitee 公开仓库。参考': 'Public GitHub and Gitee repositories are indexed. See', '将任务 JSON 放在 tasks/ 目录，并在仓库描述中加入 WorkDaddyAutomationRepository。': 'Put task JSON files in tasks/ and add WorkDaddyAutomationRepository to the repository description.', '查看示例仓库': 'View example repository', '上一页': 'Previous', '下一页': 'Next', ' · 匹配 ': ' · Matches ', '安全评估': 'Safety review', '评估中…': 'Reviewing…', '安全评估会话已创建': 'Safety review session created', '安全评估失败': 'Safety review failed', '会话创建失败': 'Could not create the session', '无法读取评估状态': 'Could not read review status', '未返回安全评估运行记录': 'No safety review run was returned', '无法创建会话': 'Could not create a session', '评估会话仍在创建，请稍后查看 WorkBuddy': 'The review session is still being created. Check WorkBuddy shortly.',
     '已复制 ': 'Copied ', ' · 平均复制速率 ': ' · Average copy speed ', '按实际复制成功的数据量除以同步耗时计算，包含校验和备份时间': 'Copied data divided by sync duration, including verification and backups',
     '同步数据量和速率': 'Sync data and speed',
     '同步数据量': 'Sync data',
     '已检查': 'Checked', '实际写入': 'Written',
-    '会话同步完成': 'Session sync complete', '会话同步完成，已保留分叉': 'Session sync complete with conflicts', '会话同步完成，部分项目失败': 'Session sync complete with some failures', '会话同步等待中': 'Session sync waiting', '正在同步会话': 'Syncing session', '会话同步失败': 'Session sync failed', '同步等待中': 'Sync waiting', '同步失败': 'Sync failed', '同步': 'Sync', '已同步': 'Synced', ' · 新同步': ' · Newly synced ', ' · 有': ' · ', ' 项需要留意': ' item(s) need attention', ' · 请稍后重试': ' · Try again later', '会话同步进度': 'Session sync progress', ' 个会话已分叉，已保留双方内容': ' session(s) were changed on both sides; neither side was overwritten', '其他账号': 'Other account', '同步完成': 'Sync complete', '同步完成，已保留分叉': 'Sync complete with conflicts', '同步完成，部分失败': 'Sync complete with some failures', '正在把已标记的会话同步到「': 'Syncing marked sessions to “', ' 个未变化会话': ' unchanged session(s)', '同步任务未完成，请稍后重试': 'Sync did not finish. Try again later',
-    ' · 跳过': ' · Skipped', ' · 分叉': ' · Conflicts', '成功': 'Succeeded', '跳过': 'Skipped', '已跳过': 'Skipped', '部分失败': 'Partial failure', '分叉': 'Conflict', '处理中': 'Processing', '会话已分叉，已保留双方内容': 'Changed on both sides; neither side was overwritten', '部分文件失败': 'Some files failed', '当前任务未记录逐项明细。': 'No per-session details were recorded for this task.', '会话同步明细': 'Session sync details', '会话同步结果筛选': 'Filter session sync results', '当前分类没有会话。': 'No sessions in this category.', '正在把已标记的会话从「': 'Syncing marked sessions from “', '」同步到「': '” to “', '查看明细': 'View details', ' 个候选会话': ' candidate session(s)', ' 秒后自动关闭': ' seconds until automatic close',
+    '会话同步完成': 'Session sync complete', '会话同步完成，已保留分叉': 'Session sync complete with conflicts', '会话同步完成，部分项目失败': 'Session sync complete with some failures', '会话同步等待中': 'Session sync waiting', '正在同步会话': 'Syncing session', '会话同步失败': 'Session sync failed', '同步等待中': 'Sync waiting', '同步失败': 'Sync failed', '同步': 'Sync', '已同步': 'Synced', ' · 新同步': ' · Newly synced ', ' · 有': ' · ', ' 项需要留意': ' item(s) need attention', ' · 请稍后重试': ' · Try again later', '会话同步进度': 'Session sync progress', ' 个会话已分叉，已保留双方内容': ' session(s) were changed on both sides; neither side was overwritten', '其他账号': 'Other account', '同步完成': 'Sync complete', '同步完成，已保留分叉': 'Sync complete with conflicts', '同步完成，部分失败': 'Sync complete with some failures', '正在把已标记的会话同步到 ': 'Syncing marked sessions to ', ' 个未变化会话': ' unchanged session(s)', '同步任务未完成，请稍后重试': 'Sync did not finish. Try again later',
+    ' · 跳过': ' · Skipped', ' · 分叉': ' · Conflicts', '成功': 'Succeeded', '跳过': 'Skipped', '已跳过': 'Skipped', '部分失败': 'Partial failure', '分叉': 'Conflict', '处理中': 'Processing', '会话已分叉，已保留双方内容': 'Changed on both sides; neither side was overwritten', '部分文件失败': 'Some files failed', '当前任务未记录逐项明细。': 'No per-session details were recorded for this task.', '会话同步明细': 'Session sync details', '会话同步结果筛选': 'Filter session sync results', '当前分类没有会话。': 'No sessions in this category.', '正在把已标记的会话从 ': 'Syncing marked sessions from ', '同步到 ': ' to ', '查看明细': 'View details', ' 个候选会话': ' candidate session(s)', ' 秒后自动关闭': ' seconds until automatic close',
     '收录 GitHub 和 Gitee 公开仓库。参考 ': 'Public GitHub and Gitee repositories are indexed. See ', '。': '.', '克隆示例仓库：': 'Clone the example repository: ', '删除 ': 'Delete ', ' 目录中不需要的示例任务。': ' directory tasks you do not need.', '把你的自动化任务 JSON 放进 ': 'Put your automation task JSON in ', ' 目录。': ' directory.', '提交改动并推送到 GitHub 或 Gitee。': 'Commit and push changes to GitHub or Gitee.', '在仓库简介中加入关键词 ': 'Add the keyword ',
     '导出账号': 'Export accounts', '导入账号': 'Import accounts', '导出会话': 'Export sessions', '导入会话': 'Import sessions', '导出快捷短语': 'Export quick phrases', '导入快捷短语': 'Import quick phrases', '同步选中到其他账号': 'Sync selected to another account', '删除选中': 'Delete selected', '操作会话': 'Session actions', '连通测试': 'Test connection', '编辑模型': 'Edit model', '模型已保存': 'Model saved', '模型已启用': 'Model enabled', '模型已复制': 'Model copied', '模型配置已共用': 'Model configuration shared', '与 {name} 共用模型配置': 'Model configuration shared with {name}', '当前模型': 'Current model', '备选模型': 'Backup models', '模型加载失败：': 'Failed to load models: ', '保存模型失败：': 'Failed to save model: ', '删除当前模型失败：': 'Failed to delete current model: ', '启用模型失败：': 'Failed to enable model: ', '连通测试失败：': 'Connection test failed: ',
     '请选择壁纸文件夹': 'Choose a wallpaper folder', '壁纸模式': 'Wallpaper mode', '手动应用': 'Manual', '文件夹随机': 'Shuffle folder', '壁纸文件夹': 'Wallpaper folder', '选择或填写文件夹路径': 'Choose or enter a folder path', '选择文件夹': 'Choose folder', '切换间隔': 'Change every', '1 分钟': '1 minute', '3 分钟': '3 minutes', '5 分钟': '5 minutes', '10 分钟': '10 minutes', '30 分钟': '30 minutes', '1 小时': '1 hour', '自定义': 'Custom', '分钟': 'minutes', '自定义切换间隔（分钟）': 'Custom interval (minutes)', '立即换一张': 'Next wallpaper', '已暂停，恢复毛玻璃主题后继续': 'Paused until the frosted theme resumes', '当前：': 'Current: ', '等待应用壁纸': 'Waiting to apply wallpaper', '壁纸设置保存失败': 'Could not save wallpaper settings', '仅读取此文件夹内的 PNG / JPG / WebP，不复制或修改原文件；自动跳过超过 20MB 或 1600 万像素的图片。': 'Reads PNG / JPG / WebP from this folder without copying or modifying originals. Images over 20MB or 16 megapixels are skipped.',
@@ -2935,31 +3704,31 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 视频壁纸（毛玻璃主题的背景层）
     '视频壁纸': 'Video wallpaper', 'MP4 / WebM · 自动静音循环': 'MP4 / WebM · muted loop', '点击或拖拽上传视频': 'Click or drag to upload a video', '点击选择视频，或拖拽到此处': 'Click to choose a video, or drag it here', '最大 128MB；选择图片壁纸会自动移除视频': 'Up to 128MB. Choosing an image wallpaper removes the video.', '移除视频壁纸': 'Remove video wallpaper', '当前视频 · ': 'Current video · ', '仅支持 MP4 / WebM 视频': 'MP4 / WebM videos only', '视频不能超过': 'Video must be under ', '正在上传视频壁纸…': 'Uploading video wallpaper…', '视频壁纸已应用': 'Video wallpaper applied', '视频已保存，但没能显示在界面上；请确认编码为 H.264 / VP9，或重新应用主题': 'Video saved but not displayed. Check that it is H.264 / VP9, or reapply the theme.', '上传视频壁纸失败': 'Video wallpaper upload failed', '已移除视频壁纸': 'Video wallpaper removed', '移除视频壁纸失败': 'Could not remove video wallpaper',
     '未命名账号': 'Unnamed account', '未命名模型': 'Unnamed model', '未命名': 'Unnamed', '未知错误': 'Unknown error', '未知': 'Unknown', '有效期未知': 'Expiry unknown', '未找到输入框': 'Composer not found', '输入框内容为空': 'Composer is empty', '当前输入框暂不支持引用插入': 'The current composer does not support quote insertion', '引用插入失败，请重试': 'Could not insert quote. Please try again', '短语不能为空': 'Quick phrase cannot be empty', '请输入快捷短语': 'Enter a quick phrase', '删除快捷短语': 'Delete quick phrase', '编辑快捷短语': 'Edit quick phrase', '新增快捷短语': 'Add quick phrase', '确定删除': 'Confirm deletion', '确认永久删除': 'Confirm permanent deletion',
-    '本机回环 CDP 注入 · 不改官方安装包': 'Local CDP injection · official app untouched', 'WorkBuddy 桌面端增强助手 {brand} 修复更新分支：多账号独立备份、点切即用；免打扰模式让 AI 无人值守跑长任务；跨账号会话迁移、异常中断自动续接；暂存/快捷提示词；毛玻璃主题与更多实用功能，账号与配置全部留在本机。本机回环 CDP 注入': 'WorkBuddy desktop enhancement assistant, {brand} maintenance branch: independent multi-account backups with one-click switching; No-Disturb mode for unattended long AI tasks; cross-account session migration and interrupted-task resume; stashed/quick prompts; frosted-glass themes and more, with accounts and settings kept locally. Local loopback CDP injection', '问题反馈': 'Report an issue',
+    '本机回环 CDP 注入 · 不改官方安装包': 'Local CDP injection · official app untouched', '{brand} 本机回环 CDP 注入。多账号备份、会话同步、免打扰模式、主题外观，账号与配置留在本机。': '{brand} local loopback CDP injection. Multi-account backup, session sync, No-Disturb mode, theme. Accounts and settings stay on this machine.', '问题反馈': 'Report an issue',
     // —— 覆盖度补齐（分区域，模板条目支持 {name} 占位，匹配时最长优先）——
     '(无标题)': 'Untitled', 'GitHub 仓库': 'GitHub repository', '去 GitHub Issues 反馈问题': 'Report an issue on GitHub', '在 GitHub 上给 {brand} 点 Star': 'Star {brand} on GitHub', '，点击打开面板，可拖动': ' – click to open the panel, draggable', '{brand}，点击打开面板，可拖动': '{brand} – click to open the panel, draggable', '如果 {brand} 对你有帮助，欢迎在 GitHub 点个 Star。你的支持会让这个小项目持续更新。': 'If {brand} helps you, please star it on GitHub. Your support keeps this small project alive.',
     '元素检查': 'Inspect element', '元素检查不可用：内部模块未加载': 'Element inspector unavailable: internal module not loaded', '元素拾取器尚未加载': 'Element picker is not loaded',
-    'DOM 元素检查器': 'DOM element inspector', '复制元素': 'Copy element', '关闭元素检查器': 'Close element inspector', '已复制元素': 'Element copied', '未找到可检查元素': 'No inspectable element found', '检查失败：': 'Inspection failed: ', '拾取模式：移动鼠标高亮元素，点击选中（Esc 退出）': 'Pick mode: move to highlight an element, click to select (Esc to exit)',
+    'DOM 元素检查器': 'DOM element inspector', '复制元素': 'Copy element', '关闭元素检查器': 'Close element inspector', '已复制元素': 'Element copied', '未找到可检查元素': 'No inspectable element found', '检查失败：': 'Inspection failed: ', '拾取模式，移动鼠标高亮元素，点击选中，Esc 退出': 'Pick mode: move to highlight an element, click to select (Esc to exit)',
     '到期时间': 'Expiry', '剩余': 'Remaining', '剩余时间计算中': 'Calculating remaining time', '积分': 'Credits', '积分节点': 'Credit node', '积分查询超时': 'Credit query timed out', '个人版': 'Personal', '企业': 'Enterprise', '基础用量': 'Base usage', '赠送与加量包': 'Gift & bonus packs', '其他积分': 'Other credits', '即将过期': 'Expiring soon', '已过期': 'Expired',
     '积分未查询': 'Credits not queried', '上次查询：': 'Last checked: ', '刷新积分': 'Refresh credits', '刷新失败': 'Refresh failed',
     '账号切换': 'Account switch', '切换账号': 'Switch account', '读取账号中…': 'Loading accounts…', '暂无已备份账号': 'No backed-up accounts yet',
-    '正在切换到': 'Switching to', '切换失败：': 'Switch failed: ', '读取失败：': 'Load failed: ', '24小时过期：': 'Expires in 24h: ', '近7天过期：': 'Expires in 7 days: ', '积分：无限': 'Credits: unlimited',
+    '正在切换到': 'Switching to', '切换失败：': 'Switch failed: ', '读取失败：': 'Load failed: ', '24小时过期：': 'Expires in 24h: ', '近7天过期：': 'Expires in 7 days: ', '积分 无限': 'Credits: unlimited',
     '昨天': 'Yesterday', '分钟': ' min', '小时': ' h', '定位到第': 'Jump to message ', '条用户消息': ' user message', '发送中': 'Sending', '附件': 'Attachment', '疑似未完成': 'Possibly incomplete',
     '已开启': 'Enabled', '已关闭': 'Disabled', '已领取': 'Claimed', '立即领取,今日可领': 'Claim now, available today', '继续执行': 'Continue',
     '下载': 'Download', '安装': 'Install', '校验': 'Verify', '检查': 'Check', '重启': 'Restart', '即将打开安装包…': 'Opening installer…', '安装包已打开': 'Installer opened', '安装失败': 'Install failed', '更新出错': 'Update error', '更新失败': 'Update failed', '检查更新失败': 'Update check failed', '已是最新版本': 'Already up to date',
     '正在下载…': 'Downloading…', '正在准备更新…': 'Preparing update…', '正在安装新版本…': 'Installing new version…', '正在打开已校验的安装程序…': 'Opening verified installer…', '正在重启…': 'Restarting…', '启动新版本…': 'Launching new version…', '启动较慢，请稍候…': 'Startup is slow, please wait…', '更新服务正在重启…': 'Update service restarting…', '新版本服务在 120 秒内未恢复': 'New version service not recovered within 120s', '下载完成，准备安装…': 'Download complete, preparing to install…', '写入新文件…': 'Writing new file…', '已升级到 v': 'Upgraded to v', '已发现': 'Found', '网络暂时失败，正在重试…': 'Network hiccup, retrying…', '已是最新版本': 'Already up to date',
     '上传图片失败': 'Image upload failed', '图片读取失败': 'Could not read image', '图片处理失败:': 'Image processing failed:', '生成皮肤失败:': 'Could not generate skin:', '替换背景图失败': 'Could not replace wallpaper', '替换背景图失败:': 'Could not replace wallpaper:', '已用图片生成皮肤并应用': 'Generated and applied a skin from the image', '我的图片皮肤': 'My image skin', '显示或隐藏 API Key': 'Show or hide API key',
     '打开面板失败:': 'Could not open panel:', '无法连接本地服务:': 'Cannot connect to local service:', '退出失败:': 'Could not log out:', '登录失败，请关闭后重试': 'Login failed, please close and retry', '登录方式': 'Login method', '请求超时': 'Request timed out', '超时': 'Timeout',
-    '开启「弹窗自动点允许」？': 'Enable “auto-allow dialogs”?', '开启「系统级工具放行」？': 'Enable “system-wide tool allow”?', '开启后，AI 可直接读写工作区外的任意文件，不再逐次询问。': 'When enabled, the AI can read and write any file outside the workspace without asking each time.', '风险：误改文件时不会提醒。': 'Risk: accidental edits will not trigger warnings.', '开启后 npm、git、curl、python3 等常用命令直接本地执行，不再先进沙箱': 'When enabled, common commands like npm, git, curl, and python3 run directly without the sandbox first', '开启后仅阻止系统睡眠，显示器可黑屏省电': 'When enabled, only system sleep is blocked; the display can still turn off to save power', '开启，移入回收站': 'Enable and move to Trash', '关闭（指令块已移除）': 'Off (custom prompt block removed)', '开启（指令块已写入 app-config.customPrompt）': 'On (custom prompt block written to app-config.customPrompt)', '允许完全访问': 'Allow full access', '环境变量': 'Environment variable', '命令行参数': 'Command-line arguments', '隐藏工具已呼出': 'Hidden tools revealed',
+    '开启弹窗自动点允许？': 'Enable auto-allow dialogs?', '开启系统级工具放行？': 'Enable system-wide tool allow?', '开启后，AI 可直接读写工作区外的任意文件，不再逐次询问。': 'When enabled, the AI can read and write any file outside the workspace without asking each time.', '风险：误改文件时不会提醒。': 'Risk: accidental edits will not trigger warnings.', '开启后 npm、git、curl、python3 等常用命令直接本地执行，不再先进沙箱': 'When enabled, common commands like npm, git, curl, and python3 run directly without the sandbox first', '开启后仅阻止系统睡眠，显示器可黑屏省电': 'When enabled, only system sleep is blocked; the display can still turn off to save power', '开启，移入回收站': 'Enable and move to Trash', '关闭（指令块已移除）': 'Off (custom prompt block removed)', '开启（指令块已写入 app-config.customPrompt）': 'On (custom prompt block written to app-config.customPrompt)', '允许完全访问': 'Allow full access', '环境变量': 'Environment variable', '命令行参数': 'Command-line arguments', '隐藏工具已呼出': 'Hidden tools revealed',
     '这会把该备份覆盖到官方 models.json 中，同 id 的旧配置将被移除。': 'This overwrites the official models.json with this backup; old configs with the same id are removed.', '输入框非空，已放弃自动发送，避免覆盖你的输入': 'Composer is not empty; automatic send was skipped to avoid overwriting your input', '输入框占用': 'Composer in use', '接口返回 HTTP': 'API returned HTTP', '发送经过脱敏的错误诊断': 'Send redacted error diagnostics',
     '登录请求不存在或已过期': 'Login request does not exist or has expired', '登录超时，请重新发起': 'Login timed out, please retry', '未找到该短语': 'Quick phrase not found', '缺少 uid': 'Missing uid', 'uid 格式无效': 'Invalid uid format', '缺少 key': 'Missing key', '非法 key:': 'Invalid key:', '备份中无 accessToken': 'No accessToken in the backup', '缺少企业 ID': 'Missing enterprise ID', '账号备份不存在': 'Account backup not found', '(已加密)': '(encrypted)', '取钥暂不可用': 'Decryption key temporarily unavailable', '未找到 WorkBuddy 可执行文件': 'WorkBuddy executable not found',
     'CDP 未连接': 'CDP not connected', 'CDP 未连接，无法注入组件': 'CDP not connected; injection skipped', 'CDP 未连接，无法自动刷新窗口': 'CDP not connected; window refresh skipped', 'CDP 未连接，无法发送': 'CDP not connected; cannot send',
     '正在应用主题…': 'Applying theme…', '主题已保存，CDP 未连接；恢复后将自动应用': 'Theme saved. CDP is not connected; it will be applied automatically after reconnection.', '主题将在 CDP 恢复后自动应用': 'The theme will be applied automatically after CDP reconnects.', '主题已保存，但应用失败，请重试': 'Theme saved, but it could not be applied. Please try again.', '主题应用失败，请重试': 'Could not apply the theme. Please try again.',
-    '已应用主题「{name}」': 'Applied theme “{name}”', '已保存主题「{name}」，未应用（等待 CDP 恢复）': 'Theme “{name}” saved but not applied (waiting for CDP)', '已选择主题「{name}」，未应用（等待 CDP 恢复）': 'Theme “{name}” selected but not applied (waiting for CDP)', '已保存主题「{name}」，但应用失败，请重试': 'Theme “{name}” saved but could not be applied. Please try again.', '已跟随系统，当前使用「{name}」外观': 'Following the system; currently using the “{name}” appearance',
+    '已应用主题 {name}': 'Applied theme {name}', '已保存主题 {name}，未应用（等待 CDP 恢复）': 'Theme {name} saved but not applied (waiting for CDP)', '已选择主题 {name}，未应用（等待 CDP 恢复）': 'Theme {name} selected but not applied (waiting for CDP)', '已保存主题 {name}，但应用失败，请重试': 'Theme {name} saved but could not be applied. Please try again.', '已跟随系统，当前使用 {name}外观': 'Following the system; currently using the {name} appearance',
     '，显示器保持唤醒': ', display stays awake', '，显示器保持唤醒，防锁屏开启': ', display stays awake, screen lock blocked', '，显示器可单独休眠': ', display may sleep on its own', '，已防锁屏': ', screen lock blocked', '，更新完成': ', update complete', '，跳过': ', skipped',
     '（阶段：': ' (stage: ', '；安装日志：': '; install log: ', '；尝试 ID：': '; attempt ID: ', '；诊断日志：': '; diagnostics log: ',
     // —— 模板条目（{name}/{n} 占位，最长优先整句替换，杜绝中英混合）——
-    '已切换为「{name}」，开始领取积分…': 'Switched to “{name}”, claiming credits…', '已切换为「{name}」，正在同步已标记会话…': 'Switched to “{name}”, syncing marked sessions…', '已登录「{name}」': 'Logged in as “{name}”', '已发送「{text}」': 'Sent “{text}”', '「{name}」的备份': 'Backup of “{name}”', '「{name}」的本地备份，不可恢复': 'Local backup of “{name}”, cannot be restored', '「{name}」，请刷新 WorkBuddy 窗口': '“{name}”, please refresh the WorkBuddy window', '「{name}」，重启后生效': '“{name}”, effective after restart', '定位到第{n}条用户消息': 'Jump to user message {n}', '已关闭：{reason}': 'Disabled: {reason}', '已开启：{reason}': 'Enabled: {reason}', '已删除 {n} 项': 'Deleted {n} item(s)', '已复制 {n} 项': 'Copied {n} item(s)', '检测到会话异常中断，即将自动发送「{text}」': 'An interrupted session was detected. Sending “{text}”', '输入框非空，已放弃会话 {id} 的自动继续': 'Composer is not empty; skipped auto-continue for session {id}',
+    '已切换为 {name}，开始领取积分…': 'Switched to {name}, claiming credits…', '已切换为 {name}，正在同步已标记会话…': 'Switched to {name}, syncing marked sessions…', '已登录 {name}': 'Logged in as {name}', '已发送 {text}': 'Sent {text}', ' {name}的备份': 'Backup of {name}', ' {name}的本地备份，不可恢复': 'Local backup of {name}, cannot be restored', ' {name}，请刷新 WorkBuddy 窗口': '{name}, please refresh the WorkBuddy window', ' {name}，重启后生效': '{name}, effective after restart', '定位到第{n}条用户消息': 'Jump to user message {n}', '已关闭：{reason}': 'Disabled: {reason}', '已开启：{reason}': 'Enabled: {reason}', '已删除 {n} 项': 'Deleted {n} item(s)', '已复制 {n} 项': 'Copied {n} item(s)', '检测到会话异常中断，即将自动发送 {text}': 'An interrupted session was detected. Sending {text}', '输入框非空，已放弃会话 {id} 的自动继续': 'Composer is not empty; skipped auto-continue for session {id}',
     // —— 第二批补齐（inject 剩余 + daemon 端会进入 UI/API 的文案）——
     '没有找到符合格式的账号，请先让客户端整理 JSON': 'No compatible accounts found. Ask the client to format the JSON first.',
     '免打扰': 'Quiet mode', 'WorkBuddy 即将退出并重新打开到登录页': 'WorkBuddy will exit and reopen to the login page', 'WorkBuddy 队列尚未准备完成': 'WorkBuddy queue is not ready yet', 'WorkBuddy 队列排序接口不可用': 'WorkBuddy queue sort API unavailable', 'WorkBuddy 队列立即发送接口不可用': 'WorkBuddy queue send-now API unavailable', '未找到 WorkBuddy 队列接口': 'WorkBuddy queue API not found',
@@ -2989,10 +3758,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '复制到这条回复为止的聊天内容，在当前工作区继续聊；原会话不变': 'Copy the conversation up to this reply into a new conversation in the current workspace. The original stays unchanged.',
     '选中会话消息文字后，一键插入输入框': 'After selecting session message text, insert it into the composer with one click.',
     '发送后不会自动删除': 'Not deleted automatically after sending.',
-    '开启后 AI 可直接读写工作区外的文件（包括文稿、下载目录、配置），不再逐一确认': 'When enabled, the AI can directly read/write files outside the workspace (documents, Downloads, config) without confirming each time',
-    '开启后批量删除不再弹确认；为防误删，所有删除强制先进废纸篓/回收站': 'Bulk delete skips dialogs; to prevent mistakes, all deletes go to Trash first',
+    '开启后 AI 可直接读写工作区外的文件，包括文稿、下载目录、配置，不再逐一确认': 'When enabled, the AI can directly read/write files outside the workspace (documents, Downloads, config) without confirming each time',
+    '开启后批量删除不再弹确认，为防误删，所有删除强制先进废纸篓或回收站': 'Bulk delete skips dialogs; to prevent mistakes, all deletes go to Trash first',
     '开启后 wsl、reg、sc、schtasks 等系统管理工具直接运行，不再确认': 'System admin tools like wsl, reg, sc, schtasks run directly without confirmation',
-    '开启后仍有确认弹窗时自动替你点「允许」，所有自动批准记录在审计日志': 'Auto-clicks “Allow” on remaining dialogs; all auto-approvals are logged',
+    '开启后仍有确认弹窗时自动替你点允许，所有自动批准记录在审计日志': 'Auto-clicks Allow on remaining dialogs; all auto-approvals are logged',
     '在会话左侧显示消息索引': 'Show the message index on the left side of sessions', '用户提示词列表': 'User prompt list', '选中会话消息中的文字后显示引用按钮': 'Show the quote button after selecting session message text',
     '状态机日志': 'state machine log', '监控激活会话中': 'Monitoring active sessions',
     '更换头像': 'Change avatar', '黑色半透明遮罩，压暗背景图': 'Black translucent overlay that dims the wallpaper',
@@ -3005,7 +3774,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '将永久删除所选会话，以及已关联到其他账号的所有同步副本、消息文件和本地缓存。此操作不可恢复。': 'Permanently deletes the selected sessions and all synced copies, message files and local cache across accounts. This cannot be undone.',
     '消息文字阴影': 'Message text shadow', '增强壁纸上的消息文字辨识度': 'Improve message readability over wallpaper',
     '文字阴影设置失败: ': 'Could not set text shadow: ', '读取文字阴影失败: ': 'Could not load text shadow: ',
-    '主题色': 'Theme color', '跟随发送按钮的主题色': 'Follow the send button theme color', '悬浮机器人': 'Floating robot', '机器人外观': 'Robot appearance', '白色': 'White', '黑色': 'Black',
+    '悬浮机器人': 'Floating robot', '机器人外观': 'Robot appearance', '白色': 'White', '黑色': 'Black',
     '白底黑眼': 'White shell, black eyes', '黑底白眼': 'Black shell, white eyes', '毛玻璃底与镂空眼睛': 'Frosted shell, transparent eyes',
     '自动贴边': 'Auto dock', '闲置 5 秒后收起，鼠标靠近即展开': 'Tuck away after 5 seconds idle; move nearby to reveal',
     '打开项目主页；连续点击 5 次开启调试': 'Open project page; click five times to enable debug', '点击打开项目主页': 'Click to open project page', '打开项目主页失败: ': 'Could not open project page: ',
@@ -3019,13 +3788,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '会话疑似异常停止，请检查结尾内容': 'Session may have stopped unexpectedly; check the tail',
     'WorkBuddy 队列删除接口不可用': 'WorkBuddy queue delete API is unavailable', 'WorkBuddy 队列响应超时（': 'WorkBuddy queue response timed out (',
     '已导出': 'Exported', '成功导入': 'Imported successfully', '当前账号': 'Current account', '个账号': ' account(s)', '个账号（已加密）': ' account(s) (encrypted)', '，但页面刷新失败，请手动刷新': ', but the page refresh failed; please refresh manually',
-    '操作成功': 'Operation succeeded', '导入完成：成功': 'Import complete: succeeded', '失败原因：': 'Failure reasons:', '页面刷新失败：': 'Page refresh failed:', '未知原因': 'Unknown reason', '会话已写入，请手动刷新。': 'Sessions were written; please refresh manually.', '刷新页面': 'Refresh page', '刷新中…': 'Refreshing…', '页面刷新成功。': 'Page refreshed successfully.', '页面尚未刷新，请点击“刷新页面”。': 'The page has not been refreshed; click “Refresh page”.',
+    '操作成功': 'Operation succeeded', '导入完成 成功': 'Import complete: succeeded', '失败原因：': 'Failure reasons:', '页面刷新失败：': 'Page refresh failed:', '未知原因': 'Unknown reason', '会话已写入，请手动刷新。': 'Sessions were written; please refresh manually.', '刷新页面': 'Refresh page', '刷新中…': 'Refreshing…', '页面刷新成功。': 'Page refreshed successfully.', '页面尚未刷新，点击刷新页面重试。': 'The page has not been refreshed; click Refresh page.',
     '随空间自动同步': 'Auto-sync with workspace', '切换账号时自动同步': 'Auto-sync on account switch',
     '切换账号时自动同步当前账号的所有会话，包括之后新增的会话': 'Auto-sync all sessions of the current account on switch, including new ones afterwards',
     '已开启切换账号时自动同步': 'Auto-sync on account switch is on', '(未指定空间)': ' (no workspace specified)',
-    '未选择项目的一次性任务/临时会话': 'One-off task / temporary session without a chosen project',
+    '未选择项目的一次性任务或临时会话': 'One-off task / temporary session without a chosen project',
     '所选账号将加密保存，密码不能为空，请妥善保管。': 'Selected accounts are encrypted; a password is required and should be kept safe.',
-    '模型配置文件格式不受支持：应为数组或包含 models 数组的对象': 'Unsupported model config format: expected an array or an object with a models array',
+    '模型配置文件格式不受支持，应为数组或包含 models 数组的对象': 'Unsupported model config format: expected an array or an object with a models array',
     '非法模型备份标识': 'Invalid model backup id', '模型备份不存在': 'Model backup not found', '模型备份格式不受支持': 'Unsupported model backup format',
     '模型索引无效': 'Invalid model index', '模型配置无效': 'Invalid model config', '未选择当前模型': 'No current model selected',
     '模型备份缺少 id/name，无法保存': 'Model backup is missing id/name; cannot save', '模型备份缺少 id/name，无法启用': 'Model backup is missing id/name; cannot enable',
@@ -3041,13 +3810,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     ' 个现有模型。': ' existing models. ',
     '所选配置中有 ': 'The selection contains ',
     ' 个重复模型 ID，当前模型将采用最后一项。': ' duplicate model IDs; the last entry for each ID will become active. ',
-    '导入前会自动备份，所选配置也会保存到「备选模型」。': 'The current configuration will be backed up, and selected configurations will also be saved in Backup models.',
+    '导入前会自动备份，所选配置也会保存到备选模型。': 'The current configuration will be backed up, and selected configurations will also be saved in Backup models.',
     ' 个现有模型': ' existing models',
     '导入失败，请重新读取模型列表': 'Import failed. Reload the model list.',
     '未检测到 CC Switch 本地模型配置': 'No local CC Switch model configuration found',
     '读取第三方配置失败': 'Failed to read third-party configuration',
     '读取 CC Switch 模型失败': 'Failed to read CC Switch models',
-    '，所选配置已保存到「备选模型」': '; selected configurations saved in Backup models',
+    '，所选配置已保存到备选模型': '; selected configurations saved in Backup models',
     '无效的自动复制规则类型': 'Invalid auto-copy rule type', '缺少自动复制规则标识': 'Missing auto-copy rule id', '缺少源账号 uid': 'Missing source account uid',
     '缺少共享会话标识': 'Missing shared session id', '标记仍然存在': 'Marker still present',
     '未找到唯一的当前登录信息文件': 'No unique current login file found', '未找到有效的登录信息文件': 'No valid login file found',
@@ -3061,24 +3830,24 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // —— 第六批：会话/模型批量操作 + 头像 + 修补剩余整句 ——
     '请先勾选要同步的会话': 'Select the sessions to sync first', '请先勾选要导出的会话': 'Select the sessions to export first', '请先勾选要删除的会话': 'Select the sessions to delete first',
     '将加密导出': 'Export with encryption', '已导入': 'Imported', '已复制': 'Copied', '已同步': 'Synced', '已删除': 'Deleted', '请选择目标账号': 'Select the target account', '加载账号失败:': 'Account loading failed:',
-    '会话将导入到「': 'Importing sessions into “', '会话将保留导出时的账号归属。': 'Sessions keep the account ownership from export.',
+    '会话将导入到 ': 'Importing sessions into ', '会话将保留导出时的账号归属。': 'Sessions keep the account ownership from export.',
     ' 个会话': ' session(s)', ' 个会话（已加密）': ' session(s) (encrypted)', ' 个会话及其本地消息附件。': ' session(s) and their local message attachments.', ' 个会话到…': ' session(s) to…', ' 个会话？': ' session(s)?',
     ' 个模型': ' model(s)', ' 个当前模型': ' current model(s)', ' 个模型备份': ' model backup(s)',
     '两个客户端共用同一份模型配置，无需导入，切换客户端即可看到模型': 'Both clients share one model config; no import needed, switch clients to see models',
     '只导入当前不存在的模型，同名模型保留当前配置': 'Only import models that do not exist; same-name models keep the current config',
-    '未找到模型配置文件': 'Model config file not found', '模型已备份到「': 'Model backed up to “', '模型备份失败：': 'Model backup failed:',
+    '未找到模型配置文件': 'Model config file not found', '模型已备份到 ': 'Model backed up to ', '模型备份失败：': 'Model backup failed:',
     '两个客户端共用同一份模型配置，无需导入': 'Both clients share one model config; no import needed',
-    '删除后会直接修改官方 models.json，已备份到「备选模型」的配置不会受影响。': 'Deleting directly modifies the official models.json; configs backed up under “Backup models” remain unaffected.',
+    '删除后会直接修改官方 models.json，已备份到备选模型的配置不会受影响。': 'Deleting directly modifies the official models.json; configs backed up under Backup models remain unaffected.',
     '当前模型已删除': 'Current model deleted', '删除模型备份？': 'Delete model backup?',
     '删除后无法恢复，但不会影响官方 models.json。': 'Cannot be restored after deletion, but the official models.json is unaffected.',
     '删除模型备份失败：': 'Failed to delete model backup:', '头像预览': 'Avatar preview', '自定义头像': 'Custom avatar', '自定义': 'Custom', '无效的头像图片': 'Invalid avatar image', '添加头像': 'Add avatar', '删除头像': 'Delete avatar', '头像图片读取失败': 'Could not read avatar image', '头像保存失败，请清理存储空间后重试': 'Could not save avatar; free storage space and retry', '点击恢复官方头像': 'Click to restore the official avatar',
     '未找到该账号已记录的登录文件名，拒绝猜测写入目标': 'No recorded login filename for this account; refusing to guess a write target',
-    '「': '“', '」': '”',
+
     // —— 第七批：头像/主题/安装器/休眠等散落整句 ——
     '上传图片替换左下角头像': 'Upload an image to replace the bottom-left avatar', '恢复 WorkBuddy 官方头像': 'Restore the official WorkBuddy avatar', '保留 WorkBuddy 默认头像': 'Keep the WorkBuddy default avatar',
     '复制选中快捷短语': 'Copy selected quick phrases',
-    '开启后 WorkBuddy 需要你决策时会用弹窗提问（写入全局自定义指令，所有会话生效）': 'When enabled, WorkBuddy asks with a dialog when your decision is needed (written to the global custom prompt; affects all sessions)',
-    '当前没有进行中的会话，无法开启「所有会话结束允许休眠」': 'No active sessions; cannot enable “Allow sleep when all sessions end”',
+    '开启后 WorkBuddy 需要你决策时会用弹窗提问，写入全局自定义指令，所有会话生效': 'When enabled, WorkBuddy asks with a dialog when your decision is needed (written to the global custom prompt; affects all sessions)',
+    '当前没有进行中的会话，无法开启所有会话结束允许休眠': 'No active sessions; cannot enable Allow sleep when all sessions end',
     '进行中的会话': 'active session(s)', '预计剩余': 'Estimated remaining', ' 秒': ' seconds', ' 分': ' minutes',
     '预计解封：': 'Reset estimate: ', '预计解封：时间未知': 'Reset estimate: unknown', '预计解封': 'Reset estimate', '预计恢复：': 'Recovery estimate: ', '预计恢复：时间未知': 'Recovery estimate: unknown', '预计恢复': 'Recovery estimate', '时间未知': 'Time unknown', '模型限流': 'Model rate limited', '模型限流·': 'Model rate limited ·', '模型限制': 'Model limit', '模型限制·': 'Model limit ·', '模型频率限制': 'Model rate limit', '频率限制': 'Frequency limit', '用量限制': 'Usage limit', '账号状态': 'Account status', '当前没有有效的模型限制记录': 'No active model limit records',
     '当前模型已触发频率限制，已停止自动发送': 'This model is rate limited; automatic sending stopped', '当前模型用量已达限制，已停止自动发送': 'This model has reached its usage limit; automatic sending stopped', '当前账号积分已耗尽': 'This account has no credits left', '模型：': 'Model: ',
@@ -3086,30 +3855,30 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '安装程序已打开，请按提示退出 WorkBuddy 并完成安装。': 'The installer is open. Please quit WorkBuddy as prompted and finish installing.',
     '安装程序已打开，请到任务栏选择安装窗口；按提示退出 WorkBuddy 后完成安装。': 'The installer is open. Select its window from the taskbar, then quit WorkBuddy as prompted to finish installing.',
     '停止旧服务…': 'Stopping old service…', '发现新版本，准备更新…': 'New version available; preparing to update…',
-    '已应用主题「': 'Theme applied: “', '已跟随系统，当前使用「': 'Following system, currently “', '」外观': '” appearance', '跟随操作系统的深浅色模式自动切换': 'Follow the operating system dark/light mode and switch automatically', '已恢复官方头像': 'Restored the official avatar', '已应用官方头像': 'Applied the official avatar',
+    '已应用主题 ': 'Theme applied: ', '已跟随系统，当前使用 ': 'Following system, currently ', '外观': ' appearance', '跟随操作系统的深浅色模式自动切换': 'Follow the operating system dark/light mode and switch automatically', '已恢复官方头像': 'Restored the official avatar', '已应用官方头像': 'Applied the official avatar',
     '头像已更新 ✓': 'Avatar updated ✓', '头像处理失败：': 'Avatar processing failed:',
-    '已开启：需要你决策时 WorkBuddy 会用弹窗提问（全局生效）': 'Enabled: WorkBuddy asks with a dialog when your decision is needed (applies globally)',
+    '已开启，需要你决策时 WorkBuddy 会用弹窗提问，全局生效': 'Enabled: WorkBuddy asks with a dialog when your decision is needed (applies globally)',
     // —— 第八批：壁纸/授权/休眠/开启风险文案与时间相对词前导空格变体 ——
     ' 分钟前': ' minutes ago', ' 小时前': ' hours ago', ' 天前': ' days ago',
     'WorkBuddy 需要决策时可能改用文本询问': 'WorkBuddy may fall back to text prompts when a decision is needed',
     '已关闭：WorkBuddy 需要决策时可能改用文本询问': 'Disabled: WorkBuddy falls back to text prompts when a decision is needed',
-    '已应用壁纸「': 'Wallpaper applied: “', '已删除当前壁纸（背景保留不变）': 'Current wallpaper deleted (background unchanged)',
+    '已应用壁纸 ': 'Wallpaper applied: ', '已删除当前壁纸（背景保留不变）': 'Current wallpaper deleted (background unchanged)',
     '已在系统浏览器打开授权页，扫码确认后会自动切换到新账号...': 'Authorization page opened in your system browser; after scanning, it will switch to the new account automatically...',
     '授权成功，但未获取到新账号 UID，请关闭后重试': 'Authorization succeeded, but the new account UID was not obtained; please close and retry',
-    '授权成功，正在切换到「': 'Authorization successful; switching to “', '已登录并切换到「': 'Logged in and switching to “',
+    '授权成功，正在切换到 ': 'Authorization successful; switching to ', '已登录并切换到 ': 'Logged in and switching to ',
     '账号已授权，但自动切换失败：': 'Account authorized, but auto-switch failed:',
     '上传壁纸失败': 'Wallpaper upload failed', '已添加并应用自定义壁纸': 'Custom wallpaper added and applied',
-    '开启「外写文件免确认」？': 'Enable “write outside sandbox without confirmation”?',
+    '开启外写文件免确认？': 'Enable write outside sandbox without confirmation?',
     '开启后，npm、git、curl、python3 等命令可直接在本机执行，不再经过沙箱或逐次确认。': 'When enabled, commands like npm, git, curl, and python3 run directly on this machine without sandbox or per-command confirmation.',
-    '风险：命令执行不再受沙箱保护。': 'Risk: commands run without sandbox protection.',
-    '开启后，AI 批量删除文件时不再询问，文件会直接进入废纸篓/回收站，可恢复。': 'When enabled, bulk deletes by the AI skip prompts; files go to Trash and are recoverable.',
+    '命令执行不再受沙箱保护。': 'Risk: commands run without sandbox protection.',
+    '开启后，AI 批量删除文件时不再询问，文件会直接进入废纸篓或回收站，可恢复。': 'When enabled, bulk deletes by the AI skip prompts; files go to Trash and are recoverable.',
     '彻底删除仍需你明确操作。': 'Permanent deletion still requires your explicit action.',
     '开启后，wsl、reg、sc、schtasks 等系统命令可直接执行，不再经过确认或沙箱。': 'When enabled, system commands like wsl, reg, sc, schtasks run directly without confirmation or sandbox.',
-    '风险：可直接修改系统配置，风险最高。': 'Risk: can modify system config directly; highest risk.',
+    '可直接修改系统配置，风险最高。': 'Risk: can modify system config directly; highest risk.',
     // —— 第九批：免打扰批量/发送结果兜底/控制器等 ——
-    '开启后，插件会自动点击出现的「允许」按钮，避免任务中断。': 'When enabled, the plugin auto-clicks “Allow” dialogs to avoid task interruptions.',
-    '风险：所有确认将失去人工把关。': 'Risk: confirmations lose human review.',
-    '将一次性开启下面所有开关：外写文件免确认、常用命令免确认、大批量删除免确认、系统级工具放行、弹窗自动点允许。开启后 AI 执行将不再打扰，所有删除仍先进废纸篓可恢复。': 'Enables all switches at once: write-outside-sandbox, common commands, bulk delete, system-level tools, and auto-allow dialogs. The AI then runs without interruptions; deletes still go to Trash first.',
+    '开启后，插件会自动点击出现的允许按钮，避免任务中断。': 'When enabled, the plugin auto-clicks Allow dialogs to avoid task interruptions.',
+    '所有确认将失去人工把关。': 'Risk: confirmations lose human review.',
+    '将一次性开启以下开关，外写文件免确认、常用命令免确认、大批量删除免确认、系统级工具放行、弹窗自动点允许。开启后 AI 执行将不再打扰，所有删除仍先进废纸篓可恢复。': 'Enables all switches at once: write-outside-sandbox, common commands, bulk delete, system-level tools, and auto-allow dialogs. The AI then runs without interruptions; deletes still go to Trash first.',
     '仅在你信任当前工作和本机时使用。': 'Only use when you trust the current work and this machine.',
     '全部开启': 'Enable all', '已全部开启免打扰': 'All quiet-mode switches are on', '已全部关闭免打扰': 'All quiet-mode switches are off',
     '批量设置失败:': 'Batch settings failed:',
@@ -3117,40 +3886,40 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '未能确认自动发送结果，请检查会话；为避免重复消息，已停止重试': 'Could not confirm the auto-send result; please check the session; stopped retrying to avoid duplicates',
     '会话控制器尚未就绪，稍后自动重试': 'Session controller not ready; will retry shortly',
     '输入框非空，已放弃会话': 'Composer is not empty; session skipped',
-    '（未开启「会话异常中断」监控时无日志）': ' (no logs when the “interrupted session” monitor is off)',
+    '，未开启会话异常中断监控时无日志': ' (no logs when the interrupted session monitor is off)',
     '该会话暂无操作日志': 'No operation logs for this session yet',
     // —— 第十批：快捷短语批量 + 休眠括号变体 ——
     '请先勾选要复制的短语': 'Select the quick phrases to copy first', '请先勾选要导出的短语': 'Select the quick phrases to export first', '请先勾选要删除的短语': 'Select the quick phrases to delete first',
     ' 条快捷短语': ' quick phrase(s)', ' 条快捷短语。': ' quick phrase(s).', ' 条快捷短语（已加密）': ' quick phrase(s) (encrypted)',
     '输入导出时设置的密码；已有的相同短语会自动跳过。': 'Enter the password set for export; identical existing phrases are skipped automatically.',
-    '允许电脑休眠（系统默认）': 'Allow computer sleep (system default)', '持续禁止休眠（保持唤醒）': 'Keep awake (prevent sleep)',
+    '允许电脑休眠，系统默认': 'Allow computer sleep (system default)', '持续禁止休眠（保持唤醒）': 'Keep awake (prevent sleep)',
     // —— 第十一批：休眠模式说明整句 + 时间前导空格变体 ——
     ' 分钟': ' minutes',
-    '所有会话结束允许休眠（暂禁休眠）': 'Allow sleep when all sessions end (sleep blocked)',
-    '休眠模式已切换为「': 'Sleep mode switched to “',
-    '所有进行中的会话已完成，已自动恢复「允许电脑休眠」': 'All active sessions finished; “Allow computer sleep” restored automatically',
-    '持续禁止休眠：电脑/显示器保持唤醒': 'Keep awake: computer and display stay awake',
-    '持续禁止休眠：仅阻止系统睡眠，显示器可黑屏（可能锁屏）': 'Keep awake: only system sleep is blocked; the display may turn off (screen lock possible)',
-    '所有会话结束允许休眠：任一会话回复中保持唤醒，全部结束后自动恢复': 'Allow sleep when all sessions end: stays awake while any session replies, then restores automatically',
-    '所有会话结束允许休眠：暂禁中，显示器可黑屏（可能锁屏）': 'Allow sleep when all sessions end: currently blocked; display may turn off (screen lock possible)',
+    '所有会话结束允许休眠，暂禁休眠': 'Allow sleep when all sessions end (sleep blocked)',
+    '休眠模式已切换为 ': 'Sleep mode switched to ',
+    '所有进行中的会话已完成，已自动恢复允许电脑休眠': 'All active sessions finished; Allow computer sleep restored automatically',
+    '持续禁止休眠，电脑和显示器保持唤醒': 'Keep awake: computer and display stay awake',
+    '持续禁止休眠，仅阻止系统睡眠，显示器可黑屏并可能锁屏': 'Keep awake: only system sleep is blocked; the display may turn off (screen lock possible)',
+    '所有会话结束允许休眠，任一会话回复中保持唤醒，全部结束后自动恢复': 'Allow sleep when all sessions end: stays awake while any session replies, then restores automatically',
+    '所有会话结束允许休眠，暂禁中，显示器可黑屏并可能锁屏': 'Allow sleep when all sessions end: currently blocked; display may turn off (screen lock possible)',
     // —— 第十二批：切换/删除断句模板 + ' 天' 时间变体 ——
     ' 天': ' days',
-    '已切换到「': 'Switched to “', '再次点击确认切换': 'Click again to confirm switch', '再次点击确认切换为「': 'Click again to confirm switching to “',
-    '切换（可能需要重新登录）': 'Switch (sign-in may be required)',
+    '已切换到 ': 'Switched to ', '再次点击确认切换': 'Click again to confirm switch', '再次点击确认切换为 ': 'Click again to confirm switching to ',
+    '切换，可能需要重新登录': 'Switch (sign-in may be required)',
     '，可能需要重新登录': '; sign-in may be required',
-    '切换中…': 'Switching…', '已切换为「': 'Switched to “', '将永久删除「': 'Permanently delete “', '已永久删除「': 'Permanently deleted “',
+    '切换中…': 'Switching…', '已切换为 ': 'Switched to ', '将永久删除 ': 'Permanently delete ', '已永久删除 ': 'Permanently deleted ',
     // —— 第十三批：弹窗/登录方式/更新流/会话归档等二级页文案（扫描网修复后暴露）——
     '确定删除这 {n} 条快捷短语吗？删除后不可恢复。': 'Delete these {n} quick phrases? This cannot be undone.',
     '确定删除这条快捷短语吗？删除后不可恢复。': 'Delete this quick phrase? This cannot be undone.',
-    '（旧版文件可留空）': ' (may be left blank for older files)', '密码不能为空，请妥善保管。': 'Password cannot be empty; keep it safe.',
+    '，旧版文件可留空': ' (may be left blank for older files)', '密码不能为空，请妥善保管。': 'Password cannot be empty; keep it safe.',
     '展开': 'Expand', '共': 'Total', '条（': ' (', '备份': 'Backup',
-    '无可同步的目标账号（已排除会话所属账号）': 'No target accounts to sync to (the session owner account is excluded)',
+    '无可同步的目标账号，已排除会话所属账号': 'No target accounts to sync to (the session owner account is excluded)',
     '删除后会话将从列表中移除，该账号下的本地消息文件将被永久删除，此操作不可恢复。': 'The sessions are removed from the list and their local message files are permanently deleted; this cannot be undone.',
-    '删除后会话将从列表中移除，本账号的会话及同步到其他账号的同源会话（本地消息文件）都将被永久删除，此操作不可恢复。': 'The sessions are removed from the list. These sessions and their synced counterparts in other accounts (local message files) are permanently deleted; this cannot be undone.',
+    '删除后会话将从列表中移除，本账号的会话及同步到其他账号的同源会话和本地消息文件都将被永久删除，此操作不可恢复。': 'The sessions are removed from the list. These sessions and their synced counterparts in other accounts (local message files) are permanently deleted; this cannot be undone.',
     '清理已删除': 'Clean deleted',
     '永久清理官方客户端已标记删除的会话': 'Permanently clean sessions marked deleted by the official client',
     '永久清理已删除会话？': 'Permanently clean deleted sessions?',
-    '官方客户端的“删除”只写入 deleted_at 标记，会话行和消息/附件文件仍留在本机。此操作会永久删除这些已标记删除的会话及其本地文件，不可恢复；正常会话不受影响。': 'Deleting in the official client only writes a deleted_at marker; the session row and its message/attachment files remain on this machine. This permanently removes those marked sessions and their local files. It cannot be undone; normal sessions are unaffected.',
+    '官方客户端的删除只写入 deleted_at 标记，会话行和消息与附件文件仍留在本机。此操作会永久删除这些已标记删除的会话及其本地文件，不可恢复；正常会话不受影响。': 'Deleting in the official client only writes a deleted_at marker; the session row and its message/attachment files remain on this machine. This permanently removes those marked sessions and their local files. It cannot be undone; normal sessions are unaffected.',
     '永久清理': 'Clean permanently',
     '清理中…': 'Cleaning…',
     '没有需要清理的已删除会话': 'No deleted sessions to clean',
@@ -3163,17 +3932,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '将删除 {n} 个会话，涉及 {m} 个账号。': 'Delete {n} sessions across {m} accounts. ',
     '包含所选会话及其所有已关联副本，删除无法撤销。': 'Includes the selected sessions and all linked copies. Deletion cannot be undone.',
     '其它账号里的同源会话、消息文件和本地缓存会一起删除，之后的同步也不会重新生成。': 'Their synced counterparts in other accounts, along with message files and local caches, are deleted too and will not be regenerated by later syncs.',
-    '如果还要保留其中任一会话，请点「取消」。': 'To keep any of these sessions, choose Cancel.',
+    '如果还要保留其中任一会话，请点取消。': 'To keep any of these sessions, choose Cancel.',
     '仅删除所选会话，保留其他副本。自动同步不会在这些账号重新生成已删除的副本；如需恢复，可手动同步。删除无法撤销。': 'Only the selected sessions will be deleted; other copies are kept. Automatic sync will not recreate deleted copies in these accounts. To restore a copy, sync it manually. Deletion cannot be undone.',
     '含关联副本 {n} 个': ' including {n} linked copies',
     '无效的删除范围': 'Invalid deletion scope',
     '删除范围已变化，请重新预览并确认': 'The deletion scope has changed. Preview and confirm it again.',
     '两端会话标题不同，已保留各自标题，请统一后重试': 'Session titles differ. Both titles were preserved; make them match and retry.',
     '含其他账号副本 {n} 个': ' including {n} other-account copies',
-    '以「不让当前账号登录身份过期」的方式切到登录页，可以登录新账号，也可以切回已登录账号': 'Goes to the login page without letting the current account expire; log in a new account or switch back to an existing one.',
+    '以不让当前账号登录身份过期的方式切到登录页，可以登录新账号，也可以切回已登录账号': 'Goes to the login page without letting the current account expire; log in a new account or switch back to an existing one.',
     '不退出 WorkBuddy，在浏览器完成授权后新账号自动加入列表': 'Keeps WorkBuddy running; after authorizing in the browser, the new account is added to the list automatically.',
     '正在发起授权…': 'Starting authorization…', '再想想': 'Not now',
-    '如果未完成，继续执行；已完成则回复"已完成"': 'If unfinished, continue; if finished, reply “Finished”.',
+    '如果未完成，继续执行；已完成则停止': 'If unfinished, continue; if finished, reply Finished.',
     '暂无可用积分': 'No credits available', '今日已使用': 'Used today', '不限量': 'Unlimited',
     '正在': '', '安装包': 'installer package', '归档': 'archive', '重复': 'duplicate', '选择': 'selection', '读取': 'read', '尚未': 'not yet',
     '已就绪': 'ready', '完整性': 'integrity', '落盘': 'write to disk', '校验安装包…': 'Verifying installer package…', '正在下载安装包…': 'Downloading installer package…',
@@ -3186,7 +3955,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '尚未下载完成': 'Download not finished yet', '缺少已下载的新版本安装包': 'Missing the downloaded new version installer package',
     '此历史版本只提供 ZIP，无法使用新的可见安装流程；请从发布页下载 Setup.exe': 'This older version only provides a ZIP; the visible install flow is unavailable, download Setup.exe from the release page instead',
     '安装包名称与目标 profile 或版本不一致': 'Installer package name does not match the target profile or version',
-    '缺少安装包（未找到已下载的 dmg）': 'Missing installer package (downloaded dmg not found)', '安装包版本校验失败': 'Installer package version verification failed',
+    '缺少安装包，未找到已下载的 dmg': 'Missing installer package (downloaded dmg not found)', '安装包版本校验失败': 'Installer package version verification failed',
     '官方接口未返回 uid，无法保存账号': 'The official API did not return a uid; account cannot be saved',
     '未知开关:': 'Unknown switch:', '快捷短语选择必须是数组': 'Quick phrase selection must be an array',
     '单次最多导入 {n} 个会话': 'Import at most {n} sessions at a time', '单次最多处理 {n} 条快捷短语': 'Process at most {n} quick phrases at a time',
@@ -3194,7 +3963,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '没有可导出的会话': 'No sessions to export', '未选择会话': 'No session selected', '导入文件中没有会话数据': 'No session data found in the import file',
     'WorkBuddy 通知组件未就绪': 'WorkBuddy notification component is not ready',
     '通知组件未加载': 'Notification component not loaded', '通知组件已关闭': 'Notification component closed',
-    '暂不支持 iframe 内的输入或点击，请使用主页面定位器': 'Input and clicks inside iframes are unsupported; use a main-page locator', 'HTTP 响应超过 1 MiB': 'HTTP response exceeds 1 MiB', '任务不兼容': 'Incompatible task', '任务与当前 {brand} 不兼容，请升级或使用适配版本': 'This task is incompatible with this {brand}. Update or use a compatible version.', '排队中': 'Queued', '页面加载': 'Page load', '账号切换后': 'After account switch', '让 WorkBuddy 帮我创建': 'Create with WorkBuddy', '自动化需求': 'Automation requirements', '描述触发时机和需要执行的操作，WorkBuddy 会生成任务并添加到自动化列表。': 'Describe when to trigger and what to do. WorkBuddy will create the task in your automation list.', '例如：每次打开面板时，显示一条欢迎提示。': 'For example: show a welcome notification whenever the panel opens.', '将在新的 WorkBuddy 会话中创建': 'Creates in a new WorkBuddy conversation', '自动化需求必须是 1–6000 字的文本': 'Automation requirements must contain 1–6000 characters',
+    '暂不支持 iframe 内的输入或点击，请使用主页面定位器': 'Input and clicks inside iframes are unsupported; use a main-page locator', 'HTTP 响应超过 1 MiB': 'HTTP response exceeds 1 MiB', '任务不兼容': 'Incompatible task', '任务与当前 {brand} 不兼容，请升级或使用适配版本': 'This task is incompatible with this {brand}. Update or use a compatible version.', '排队中': 'Queued', '页面加载': 'Page load', '账号切换后': 'After account switch', '让 WorkBuddy 帮我创建': 'Create with WorkBuddy', '自动化需求': 'Automation requirements', '描述触发时机和需要执行的操作，WorkBuddy 会生成任务并添加到自动化列表。': 'Describe when to trigger and what to do. WorkBuddy will create the task in your automation list.', '例如：每次打开面板时，显示一条欢迎提示。': 'For example: show a welcome notification whenever the panel opens.', '将在新的 WorkBuddy 会话中创建': 'Creates in a new WorkBuddy conversation', '自动化需求必须是 1–6000 字的文本': 'Automation requirements must contain 1–6000 characters', '账号未识别，{n} 个任务将按原账号临时切号执行': 'Account not identified · {n} tasks will run by temporarily switching to their account', '账号未识别，{n} 个任务缺少可用账号备份，暂不调度': 'Account not identified · {n} tasks have no usable account backup and will not run', '账号未识别，{n} 个任务暂不调度': 'Account not identified · {n} tasks not scheduled', '凭据不可读': 'Credentials unreadable',
     '一键创建': 'Quick create', '主账号': 'Primary', '设为主账号': 'Set as primary account', '已设为主账号，自动化任务可据此识别主账号': 'Primary account set. Automations can use it to identify your primary account.',
     '原输入框草稿已保存到暂存': 'Your previous draft was saved to Stash.',
     '设置主账号失败': 'Failed to set primary account',
@@ -3206,8 +3975,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '发布未提供可信的 SHA-256，已停止更新': 'The release does not provide a trusted SHA-256; update stopped',
     '安装包缺少完整性校验，已停止更新': 'Installer package lacks integrity verification; update stopped',
     '安装程序已打开，请按提示完成安装': 'The installer is open. Complete the installation as prompted.',
-    '未找到 WorkBuddy.exe（可用环境变量 WBSWITCH_WORKBUDDY_BIN 指定）': 'WorkBuddy.exe not found (can be set via the WBSWITCH_WORKBUDDY_BIN environment variable)',
-    '注入后未检测到 WorkDaddy 组件（请检查 WorkBuddy 页面是否正常加载）': 'WorkDaddy not detected after injection (check whether the WorkBuddy page loaded correctly)',
+    '未找到 WorkBuddy.exe，可用环境变量 WBSWITCH_WORKBUDDY_BIN 指定': 'WorkBuddy.exe not found (can be set via the WBSWITCH_WORKBUDDY_BIN environment variable)',
+    '注入后未检测到 WorkDaddy 组件，请检查 WorkBuddy 页面是否正常加载': 'WorkDaddy not detected after injection (check whether the WorkBuddy page loaded correctly)',
     'CodeBuddy 会话库读取失败:': 'CodeBuddy session DB read failed:',
     '拒绝在文件系统根目录创建会话空间': 'Refusing to create a session workspace at the filesystem root',
     '无效的会话 ID': 'Invalid session ID', '无效的会话文件目标': 'Invalid session file target',
@@ -3223,7 +3992,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '首次会话播种持久化失败': 'Initial session seeding failed to persist',
     '导入文件中没有快捷短语': 'No quick phrases found in the import file', '单次最多导入 {n} 条快捷短语': 'Import at most {n} quick phrases at a time',
     '没有可导入的快捷短语': 'No quick phrases to import', '暂存记录不存在:': 'Stashed record not found:', '暂存内容为空': 'Stash content is empty',
-    '默认（浅色）': 'Default (light)', '对话持续回复中（等待 {n} 秒仍未空闲），已取消发送，请稍后再试': 'The conversation is still replying (not idle after {n}s); send cancelled, please retry later',
+    '默认，浅色': 'Default (light)', '对话持续回复中（等待 {n} 秒仍未空闲），已取消发送，请稍后再试': 'The conversation is still replying (not idle after {n}s); send cancelled, please retry later',
     '页面元素被遮挡或禁用，稍后重试': 'The element is covered or disabled; retry later',
     '页面已切换，重新检测新页面': 'Page changed; checking the new page',
     '导出数据不完整或已损坏': 'Export data is incomplete or corrupted', '文件不是有效的导出 JSON': 'The file is not a valid export JSON',
@@ -3235,12 +4004,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '已切换并触发窗口刷新': 'Switched and the window refresh was triggered',
     '跨工作区会话请在对应项目窗口的历史中查看': 'Cross-workspace sessions appear in the history of that project window',
     '同步到其他账号': 'Sync to another account',
-    '不能删除当前登录的账号（请先退出登录或切换到其他账号）': 'Cannot delete the currently logged-in account (log out or switch to another account first)',
+    '不能删除当前登录的账号，请先退出登录或切换到其他账号': 'Cannot delete the currently logged-in account (log out or switch to another account first)',
     '删除登录文件后仍然存在': 'The login file still exists after deletion',
     '诊断设置由 WORKDADDY_TELEMETRY 环境变量控制': 'Diagnostics are controlled by the WORKDADDY_TELEMETRY environment variable',
     '保存遥测设置失败:': 'Failed to save telemetry settings:',
     '账号选择必须是数组': 'Account selection must be an array', '选择的账号过多': 'Too many accounts selected', '请至少选择一个账号': 'Select at least one account',
-    '仅支持删除自定义壁纸（custom-*.webp）': 'Only custom wallpapers (custom-*.webp) can be deleted', '壁纸不存在:': 'Wallpaper not found:',
+    '仅支持删除自定义壁纸，自定义 webp 文件': 'Only custom wallpapers (custom-*.webp) can be deleted', '壁纸不存在:': 'Wallpaper not found:',
     '蒙版已保存但应用失败:': 'Overlay saved but failed to apply:', '模糊设置已保存但应用失败:': 'Blur setting saved but failed to apply:',
     '无法清空输入框': 'Could not clear the composer', '未找到发送按钮': 'Send button not found', '未找到操作栏': 'Toolbar not found',
     // —— 第十五批：面板入口描述与连接状态 ——
@@ -3248,16 +4017,29 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '面板入口：': 'Panel entry:', '右下角机器人按钮': 'Bottom-right robot button', '已连接': 'Connected', '未连接': 'Not connected',
     'Token 用量': 'Token usage', '正在读取统计…': 'Loading statistics…', '搜索': 'Search', '重置': 'Reset', '调用': 'Calls', '输入': 'Input', '输出': 'Output', '导入方式': 'Import method', '复制提示词': 'Copy prompt', '导入 {brand} 加密文件': 'Import {brand} encrypted file', '导入 {brand} 导出的账号备份，选择文件后输入导出密码。': 'Import an account backup exported by {brand}, then enter its export password.', '导入 JSON 文件': 'Import JSON file', '可以导入其他工具导出的明文账号。请先让 WorkBuddy 按指定格式整理，再选择生成的 JSON 文件。': 'Import plain-text accounts exported by another tool. Ask WorkBuddy to convert them to the required format, then choose the generated JSON file.', '把其他工具导出的账号文本发给 WorkBuddy，让它只输出符合 {brand} 格式的 JSON，然后复制保存为文件。': 'Send the account text exported by another tool to WorkBuddy. Ask it to output only {brand}-compatible JSON, then save it as a file.', '提示词已复制': 'Prompt copied', '选择文件': 'Choose file',
     '缓存读取': 'Cache read', '缓存写入': 'Cache write',
-    ' 个文件，解析失败': ' files, parse failures', ' 行': ' lines', '暂无可统计的 Token 用量': 'No Token usage found', '会话用量': 'Conversation usage', '本会话用量': 'This conversation usage', '本会话用量明细': 'Conversation usage details', '暂无已完成用量': 'No completed usage yet', '等待会话完成': 'Waiting for the session to finish', '读取中…': 'Loading…', '未知模型': 'Unknown model', '总计': 'Total', '在会话底部显示 Token、积分和模型汇总': 'Show Token, credits and model summary at the bottom of conversations',
+    ' 个文件，解析失败': ' files, parse failures', ' 行': ' lines', '暂无可统计的 Token 用量': 'No Token usage found', '会话用量': 'Conversation usage', '本会话用量': 'This conversation usage', '本会话用量明细': 'Conversation usage details', '展开用量明细': 'Show usage details', '收起用量明细': 'Hide usage details', '暂无已完成用量': 'No completed usage yet', '等待会话完成': 'Waiting for the session to finish', '暂无会话': 'No conversation', '读取中…': 'Loading…', '未知模型': 'Unknown model', '总计': 'Total',
+    // —— 会话用量浮层：折叠行与悬浮窗新增的分组标题与实时计时 ——
+    '点击固定用量明细': 'Click to pin usage details', '折叠小窗': 'Status row', '悬浮窗': 'Overlay',
+    '拖动指标决定放在哪里，点击可循环切换': 'Drag a metric to place it; click to cycle',
+    '按住标题可拖动，双击回到原位': 'Hold the title to drag; double-click to reset',
+    '思考模式': 'Thinking mode', '思考强度': 'Thinking depth', '上下文用量': 'Context usage', '不显示': 'Hidden',
+    '系统提示词': 'System prompt', '工具及子智能体': 'Tools and subagents', '连接器及MCP': 'Connectors and MCP', '技能': 'Skills',
+    '最浅': 'Lightest', '极高': 'Extra high', '最高': 'Max', '低': 'Low', '中': 'Medium', '高': 'High',
+    '上下文明细': 'Context breakdown', '最近请求': 'Recent requests', '本轮统计': 'This turn',
+    '全对话累计': 'Conversation total', '近一年活跃': 'Activity in the past year', '模型明细': 'Model details',
+    '正在读取近一年数据…': 'Loading the past year…', '读取失败': 'Load failed',
+    '等待模型 ': 'Waiting for model ', '进行中 ': 'Streaming ', '耗时 ': 'Took ', '请求 ': 'Calls ', '写入 ': 'Written ',
+    '上下文占用': 'Context usage', '超过 75% 变黄，超过 90% 变红': 'Turns amber over 75%, red over 90%', '缓存命中': 'Cache hits', '最近一次与累计缓存占比': 'Latest and cumulative cache share', '生成速度': 'Speed', '最近一次请求的 tok/s': 'tok/s of the latest request', '上下文': 'Context', '缓存': 'Cache', '速度': 'Speed', '模型': 'Model', '累计': 'Total', '未命中': 'miss', '次': 'times', '已用': 'Used', '平均': 'Avg', '思考': 'Thinking', '会话上下文与缓存': 'Conversation context and cache',
     '当前积分段已用完': 'The current credit segment is used up', '积分将在': ' credits expire in', '到期': ' expires', '要切换账号吗？': 'Switch account?', '可以切换到账号': 'Can switch to account', '检测到积分到期时间最临近的账号': 'The account with the nearest credit expiry is', '积分将于': ' credits expire within', '内过期': '', '较长时间': 'a long time', ' 小时 ': ' hr ', ' 分': ' min',
     '切换到此账号': 'Switch to this account', '今天不再提醒': 'Do not remind me again today', '关闭': 'Close',
     '切换中…': 'Switching…', 'Token 用量统计': 'Token usage statistics', ' 分钟后': ' minutes', ' 小时后': ' hours', ' 天后': ' days',
     '未设置时间': 'no expiry time', '时间': 'Time', '近 7 天': 'Last 7 days', '近 30 天': 'Last 30 days', '近 90 天': 'Last 90 days',
     '账号': 'Account', '全部账号': 'All accounts', '全部账号（未识别当前账号）': 'All accounts (current account not detected)', '模型': 'Model', '全部模型': 'All models', '刷新': 'Refresh', '刷新统计': 'Refresh statistics', '开始日期': 'From', '结束日期': 'To',
     '每日趋势': 'Daily trend', '暂无趋势数据': 'No trend data', '模型排行': 'Model ranking', ' 次': ' calls', '暂无模型数据': 'No model data', '暂无账号数据': 'No account data',
+    '模型堆叠': 'Model stack', '堆叠粒度': 'Stack granularity', '按模型堆叠的每日 Token': 'Daily tokens stacked by model', '按日': 'By day', '按周': 'By week', '按月': 'By month', '合计': 'Total', '活跃热力图': 'Activity heatmap', '活跃天数': 'Active days', '最高单日': 'Busiest day', '暂无堆叠数据': 'No stack data', '暂无热力图数据': 'No heatmap data',
     // —— 第十六批：客户端调试端口丢失（官方自动更新后重启）状态页与一键恢复 ——
     '检测到客户端需要恢复': 'Client recovery needed',
-    'WorkBuddy 正在运行，但未以调试模式启动（通常是官方自动更新后自行重启导致），WorkDaddy 无法注入面板。点击下方按钮将以调试模式重启客户端，恢复右下角机器人按钮。': 'WorkBuddy is running but was not started in debug mode (usually after an official auto-update restart), so WorkDaddy cannot inject the panel. Click the button below to relaunch the client in debug mode and restore the robot button.',
+    'WorkBuddy 正在运行，但未以调试模式启动，官方自动更新后可能自行重启，WorkDaddy 无法注入面板。点击下方按钮以调试模式重启客户端，恢复右下角机器人按钮。': 'WorkBuddy is running but was not started in debug mode, possibly after an official auto-update restart. WorkDaddy cannot inject the panel. Click the button below to relaunch the client in debug mode and restore the robot button.',
     '重新启动客户端并恢复': 'Relaunch client and recover',
     '正在重启客户端…': 'Relaunching client…',
     '已发送重启指令，请等待客户端重新出现': 'Relaunch requested. Waiting for the client to come back.',
@@ -3265,6 +4047,38 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '客户端未在运行，无需重启': 'Client is not running; no relaunch needed',
     // —— 第十六批：自动化「新建任务」指定工作区（daemon 侧校验/报错文案） ——
     '工作区': 'Workspace', '(无)': '(none)',
+    // —— 第十七批：daddy 小窗 / 消息卡 / 模型下拉 / 主题样式面板 ——
+    // 这些 UI 挂在面板之外，之前不在 i18n 扫描范围里，词典里也没有对应 key，
+    // 英文界面下就整块保持中文。短词（显示/隐藏/点击）只做精确节点匹配，
+    // 更长的句子靠「最长优先」先命中自己的整句 key。
+    'daddy小窗': 'Daddy window', 'daddy小窗明细': 'Daddy window details',
+    '钉住小窗': 'Pin window', '取消钉住': 'Unpin', '退出设置': 'Exit edit mode',
+    '拖动排序，点滑条换样式': 'Drag to reorder · click a slider to restyle',
+    '选择模型': 'Select model', '当前会话没有可选模型列表': 'No model list in this conversation',
+    '没有可用模型': 'No models available', '恢复模型': 'Restore model', '删除模型': 'Delete model',
+    '恢复 {name}': 'Restore {name}',
+    '上下文窗口': 'Context window', '上下文窗口未知': 'Context window unknown',
+    '上下文窗口 {label}': 'Context window {label}',
+    '无': 'Off', '极致': 'Extreme', '免费': 'Free',
+    '对话消息': 'Messages', '倍率': 'Rate', '倍率 {rate}': 'Rate {rate}',
+    '夜间折扣': 'Off-peak', '不到 1 分钟': 'under 1 min',
+    '已用 {used} / {limit}': 'Used {used} / {limit}', '已用 {used}': 'Used {used}',
+    '已按 {pct}% 计价，还有 {time} 结束': 'Billed at {pct}% · ends in {time}',
+    '还有 {time} 结束': 'ends in {time}',
+    '预计 {time}后进入 {pct}% 折扣': '{pct}% off in about {time}',
+    '预计 {time}后进入折扣时段': 'Off-peak starts in about {time}',
+    '原价 ×{a}，折扣期按 ×{b} 计价': 'Base ×{a}; billed at ×{b} now',
+    '本轮指标': 'This turn', '会话指标': 'Session metrics',
+    '本轮实时指标，展开看会话指标与模型分布': 'Live turn metrics; expand for session metrics and model usage',
+    '主题样式': 'Slider styles', '模型选择': 'Model picker', '显示内容': 'Visible modules',
+    '打开方式': 'Open on', '悬浮': 'Hover', '点击': 'Click',
+    '显示': 'Shown', '隐藏': 'Hidden', '全部隐藏': 'All hidden', '空': 'Empty',
+    '点击隐藏：{name}': 'Hide: {name}', '点击显示：{name}': 'Show: {name}',
+    '翡翠绿': 'Emerald', '靛蓝': 'Indigo', '暖陶': 'Terracotta', '深海蓝': 'Deep blue', '银灰': 'Silver',
+    '复制中…': 'Copying…',
+    '积分不足时自动切换账号，不发送任何消息': 'Switch accounts automatically when credits run out; no messages are sent',
+    '从其他产品导入已登录账号': 'Import signed-in accounts from other products', '账号互通': 'Account bridge',
+    '官方客户端版本 {version}': 'Client version {version}',
   };
   function wbsSystemLanguage() {
     var value = String((navigator && (navigator.language || navigator.userLanguage)) || '').toLowerCase();
@@ -3313,10 +4127,27 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     wbsI18nMatchers = entries;
   }
 
+  // 占位内容里的时长片段（「1 小时 51 分」「不到 1 分钟」）单独走单位换算：
+  // 词典里有「1 小时 → 1 hour」这类整词，先匹配会把数字吃掉，留下
+  // 「1 hour51 min」这种粘连。数字 + 单位是固定语法，直接换算更稳。
+  function wbsTranslateTimeFragment(value) {
+    return String(value)
+      .replace(/不到\s*(\d+(?:\.\d+)?)\s*分钟/g, 'under $1 min')
+      .replace(/(\d+(?:\.\d+)?)\s*分钟/g, '$1 min')
+      .replace(/(\d+(?:\.\d+)?)\s*小时/g, '$1 hr')
+      .replace(/(\d+(?:\.\d+)?)\s*时/g, '$1 hr')
+      .replace(/(\d+(?:\.\d+)?)\s*天/g, '$1 d')
+      .replace(/(\d+(?:\.\d+)?)\s*秒/g, '$1 s')
+      .replace(/(\d+(?:\.\d+)?)\s*分/g, '$1 min');
+  }
+  // 纯时长文本（「1 时 15 分」「6 分 39 秒」）在宿主里是拼出来的，词典没有整句 key；
+  // 整节点匹配时直接按单位换算，避免只翻到「分」、留下「1 时 15 min」。
+  var WBS_TIME_TEXT_RE = /^\d+(?:\.\d+)?\s*(?:小时|时|分钟|分|秒|天)(?:\s*\d+(?:\.\d+)?\s*(?:分钟|分|秒))?$/;
   function wbsTranslateString(value, language) {
     var source = String(value == null ? '' : value);
     if (language !== 'en') return source;
     if (!/[\u4e00-\u9fff]/.test(source)) return source;
+    if (WBS_TIME_TEXT_RE.test(source.trim())) return wbsTranslateTimeFragment(source.trim());
     if (!wbsI18nMatchers) wbsI18nBuildMatchers();
     // 与 key 同样做冒号归一化，保证全角/半角变体都能命中；长度不变，索引可直接复用。
     var nsource = source.replace(/：/g, ':');
@@ -3344,7 +4175,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           var args = best.capture.slice(1);
           out += best.translation.replace(/\{([a-zA-Z0-9_]+)\}/g, function (_, name) {
             var idx = best.names.indexOf(name);
-            return idx >= 0 && args[idx] !== undefined ? args[idx] : '';
+            var value = idx >= 0 && args[idx] !== undefined ? args[idx] : '';
+            // 占位内容本身也可能是中文片段（倒计时「1 小时 51 分」「不到 1 分钟」）。
+            // 不递归翻一遍，英文界面会得到「ends in 1 小时 51 分」这种半句中文。
+            if (!value) return '';
+            if (!/[\u4e00-\u9fff]/.test(value)) return value;
+            return wbsTranslateString(wbsTranslateTimeFragment(value), language);
           });
           pos += best.capture[0].length;
         } else {
@@ -3371,12 +4207,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var defaults = {
       "keep-accounts-active-1-plus-1": {
         "name": [
-          "逐账号例行发送固定提示词消息"
+          "逐账号手动保活（模拟活跃，慎用）"
         ],
         "description": [
-          "依次切换所有账号，使用 Deepseek-V4.1-Flash 新建会话发送 1+1=，按会话回执等待回复完成，最后恢复开始时的账号。",
-          "依次切换所有账号，新建会话发送 1+1=，按会话回执等待回复完成，最后恢复开始时的账号。",
-          "依次切换所有账号，等待当前会话输入框出现后发送 1+1=，等待回复完成，最后恢复开始时的账号。"
+          "注意：本任务会切换账号并新建会话发送固定消息来维持平台活跃，属于模拟活跃，可能触发平台风控；仅在你明确需要时手动运行，不会每日自动触发。",
+          "注意：本任务通过新建会话发送 1+1= 维持活跃，属于模拟活跃；仅手动运行。",
+          "注意：本任务会逐账号新建会话发送固定消息，属于模拟活跃；仅手动运行。"
         ]
       },
       "buddy-fuel-station-close-on-account-switch": {
@@ -3395,6 +4231,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       "daily-account-checkin": {
         "name": ["循环账号静默签到"],
         "description": ["使用各账号 token 签到，不切换当前账号；跳过今日已签到账号。每小时、客户端加载和打开面板时检查。"]
+      },
+      "daily-growth-streak-claim": {
+        "name": ["每日领取连续登录奖励"],
+        "description": ["使用官方连续登录奖励接口，按账号检查 7/14/28 天档位并领取可领取奖励；每账号每天最多检查一次，已领取的档位自动跳过。"]
       }
     };
     var values = task && defaults[task.id] && defaults[task.id][field];
@@ -3699,7 +4539,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   }
 
   function checkinHtml(a) {
-    if (WBS_PROFILE_IS_AI || CAPS.checkin === false) return '';
+    if (CAPS.checkin === false) return '';
     var checked = isCheckedInToday(a);
     return '<span class="wbs-ck wbs-checkin-tag ' + (checked ? 'ok' : 'pending') + '" title="' + (checked ? '今日已签到' : '今日未签到') + '">' + (checked ? '今日已签到' : '今日未签到') + '</span>';
   }
@@ -3717,7 +4557,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   }
 
   function activityStreakHtml(a) {
-    if (WBS_PROFILE_IS_AI) return '';
+    if (CAPS.growthDaily === false) return '';
     var value = a && a.activityStreak;
     if (!isKnownActivityStreak(value) && a && a.dailyProgress && isKnownActivityStreak(a.dailyProgress.streak)) value = a.dailyProgress.streak;
     if (!isKnownActivityStreak(value)) {
@@ -3761,7 +4601,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   }
 
   function api(path, opts) {
-    if (!wbsCurrentInjectionTargetIsTrusted()) return Promise.reject(new Error('当前页面不是可信 WorkBuddy 上下文'));
+    if (!wbsCurrentInjectionTargetIsTrusted()) return Promise.reject(new Error('当前页面不是可信 ' + (CAPS.clientName || 'WorkBuddy') + ' 上下文'));
     opts = opts || {};
     var request = {};
     Object.keys(opts).forEach(function (key) { request[key] = opts[key]; });
@@ -3957,6 +4797,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   }
 
   function build() {
+    initWbsUsagePrefs();
     var lifecycle = createBuildLifecycle();
     var registerDisposer = lifecycle.registerDisposer;
     var nativePanelMount = null;
@@ -4019,33 +4860,103 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       registerDisposer(function () { target.removeEventListener(type, handler, options); });
     }
 
-    // 会话底部用量汇总：数据来自官方 ConversationController 的 messageStore，
-    // DOM 只负责找到稳定的挂载点，不读取官方 footer 文案。
+    // 会话用量：数据来自官方 ConversationController 的 messageStore，
+    // 入口是输入工具条里的机器人图标，明细浮层常驻 body，不再有折叠小窗。
     var conversationUsage = {
       surface: null,
       controller: null,
       unsubscribe: null,
-      summary: null,
+      launcher: null,
+      openMode: 'hover',
+      // 钉住与位置跨会话持久化：刷新、更新、重进都保持上次状态。
+      pinned: (function () {
+        try { return localStorage.getItem('wbs-usage-pinned') === '1'; } catch (_) { return false; }
+      })(),
       popover: null,
-      spacer: null,
-      scrollElement: null,
-      scrollFrame: null,
-      visible: false,
-      popoverTimer: null,
-      observer: null,
+      configuring: false,
+      hoverTimer: null,
+      closeTimer: null,
+      restoringUsageFocus: false,
       state: null,
       messages: null,
-      // 性能缓存：避免 800ms 轮询反复全量扫描/强制布局
+      // 上下文分母、计时与模型只读信息的短期缓存
+      limitCache: null,
+      modelState: null,
+      timing: Object.create(null),
+      timingSession: null,
+      // 整段会话的累计口径：output=累计输出 tokens，seconds=累计耗时，count=请求数，
+      // tps=每条请求速度之和（用于算术平均）。只随真实请求事件累加，供会话平均/加权速度使用。
+      timingTotals: { output: 0, seconds: 0, count: 0, tps: 0 },
+      // 已计入累计的请求（key → {output, seconds, tps}），防止历史回填反复累加。
+      timingCounted: Object.create(null),
+      // 会话切走时留下的快照，切回直接采用，避免历史整段重扫重复累计。
+      timingSnapshots: Object.create(null),
+      lastDoneAt: 0,
+      metrics: null,
+      // 性能缓存：避免 800ms 轮询反复全量扫描
       ctrlCacheId: null,
       ctrlCache: null,
       ctrlScanTick: 0,
-      geoEls: null,
-      lastWrite: null,
       lastSig: '',
+      // 性能计数：只做整数累加，供 __wbsDiag.usagePerf 在控制台核对节流是否生效。
+      perf: { syncTicks: 0, syncRuns: 0, syncSkippedHidden: 0, syncSkippedGap: 0, cardSyncs: 0, cardSkippedHidden: 0, cardRebuilds: 0 },
+      // 首次注入即使窗口在后台也允许挂载一次入口/卡片，之后隐藏状态不再扫描。
+      mountedOnce: false,
+      cardsMounted: false,
+      // 性能节流：最后一次真正执行的同步 / tick / 计时扫描时间。
+      // 800ms 心跳只负责唤醒，空闲时按 usagePollGap() 拉开实际工作量。
+      lastSyncAt: 0,
+      tickAt: 0,
+      timingAt: 0,
+      // 主题变量签名：主题、深浅色与节点存在性都没变时不重复全量刷样式。
+      styleSig: '',
+      darkCache: null,
+      // 消息卡强调色缓存：避免每拍 getComputedStyle 强制样式重算。
+      cardAccent: null,
+      // 折扣窗口按「规则 + 模型 + 分钟」缓存，600ms 轮询不会反复做 1500 次分钟探测。
+      discountCache: null,
+      // 浮层：秒级刷新句柄、是否固定、拖拽后的落点
+      tickTimer: null,
+      dragLeft: null,
+      dragTop: null,
+      // 落点基准：{left, top, vw, vh} = 用户松手那一刻的像素 + 当时的视口尺寸。
+      // 视口变化时按比例换算，夹紧只作用于渲染，不回写基准（否则缩小再放大就回不到原处）。
+      pos: null,
+      posLoaded: false,
+      // 同一时间只允许一个拖拽/调宽会话；指针事件丢失时靠它复位，避免卡死或叠加位移。
+      interactionKind: '',
+      dragCleanup: null,
+      resizeCleanup: null,
+      // 滑条本地占位：拖动/提交后宿主回包前，渲染一律以本地值为准，避免来回跳。
+      sliderDraft: { context: null, thinking: null },
+      draggingSlider: '',
+      lastSliderCommit: null,
+      // 上下文明细整块折叠状态，只影响本地显示。
+      legendCollapsed: false,
+      // 模型下拉：菜单挂 body，官方上下文每次渲染刷新；上一模型用来统计使用次数。
+      modelMenu: null,
+      modelOfficial: null,
+      lastModelId: null,
+      lastModelSession: '',
     };
     var CONVERSATION_USAGE_ENABLED_KEY = 'workdaddy.session.conversationUsageEnabled';
     var conversationUsageEnabled = true;
     try { conversationUsageEnabled = localStorage.getItem(CONVERSATION_USAGE_ENABLED_KEY) !== '0'; } catch (_) {}
+    // 每条回答末尾的会话指标卡总开关，主题设置里可随时关掉。
+    var MESSAGE_USAGE_ENABLED_KEY = 'workdaddy.messageUsageEnabled';
+    var messageUsageEnabled = true;
+    try { messageUsageEnabled = localStorage.getItem(MESSAGE_USAGE_ENABLED_KEY) !== '0'; } catch (_) {}
+    function setMessageUsageEnabled(enabled) {
+      messageUsageEnabled = !!enabled;
+      try { localStorage.setItem(MESSAGE_USAGE_ENABLED_KEY, messageUsageEnabled ? '1' : '0'); } catch (_) {}
+      if (!messageUsageEnabled) removeUsageMessageCards();
+      else syncMessageUsageCards(conversationUsage.state);
+    }
+    // 消息卡是一整块：本轮指标、会话指标、模型列表都跟着上面那一个开关走。
+    // 不再拆成三个可关的子项——本轮指标就是会话指标的首行，拆开只会出现
+    // 「本轮关了、会话还能开」这种自相矛盾的组合。
+    // 「进行中」提示只存在于工具条那一整块（图标 + 呼吸环），
+    // 小窗里不再重复一条提示条，所以也不再需要它自己的开关。
     function usageNumber(value) {
       var number = Number(value);
       return isFinite(number) && number >= 0 ? number : 0;
@@ -4061,6 +4972,692 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var formatted = usageNumber(value).toFixed(2).replace(/\.00$/, '').replace(/(\.\d)0$/, '$1');
       if (known) return formatted;
       return usageNumber(value) > 0 ? '≥' + formatted : '—';
+    }
+    function formatUsagePercent(value) {
+      if (value === null || value === undefined) return '';
+      return (Math.round(Number(value) * 10) / 10).toFixed(1).replace(/\.0$/, '') + '%';
+    }
+    function formatUsageSpeed(value) {
+      if (value === null || value === undefined) return '';
+      return (Math.round(Number(value) * 10) / 10).toFixed(1) + ' tok/s';
+    }
+    // 回答耗时：不足一分钟给一位小数的秒，之后按「分秒 / 时分」补零，读起来比 128s 直观。
+    function formatUsageDuration(ms) {
+      var total = usageNumber(ms);
+      if (!isFinite(total) || total <= 0) return '';
+      var seconds = total / 1000;
+      if (seconds < 60) return (Math.round(seconds * 10) / 10).toFixed(1) + 's';
+      var totalSeconds = Math.round(seconds);
+      var pad = function (value) { return ('0' + value).slice(-2); };
+      var hours = Math.floor(totalSeconds / 3600);
+      var minutes = Math.floor((totalSeconds % 3600) / 60);
+      var rest = totalSeconds % 60;
+      if (hours > 0) return hours + ' 时 ' + pad(minutes) + ' 分';
+      return minutes + ' 分 ' + pad(rest) + ' 秒';
+    }
+    function usagePercentLevel(pct) {
+      if (pct === null || pct === undefined) return '';
+      if (pct >= CONVERSATION_USAGE_THRESHOLDS.contextCriticalPct) return 'is-crit';
+      if (pct >= CONVERSATION_USAGE_THRESHOLDS.contextWarnPct) return 'is-warn';
+      return 'is-ok';
+    }
+    function usageSpeedLevel(tps, doneAt) {
+      if (tps === null || tps === undefined) return '';
+      if (doneAt && Date.now() - doneAt > CONVERSATION_USAGE_THRESHOLDS.speedIdleMs) return 'is-idle';
+      if (tps < CONVERSATION_USAGE_THRESHOLDS.speedLowTps) return 'is-crit';
+      if (tps < CONVERSATION_USAGE_THRESHOLDS.speedHighTps) return 'is-warn';
+      return 'is-ok';
+    }
+    // 上下文分母只认宿主当前选中的窗口：会话行 → 模型选择器 props → 放弃。
+    // 绝不硬编码 300K 兜底，取不到就只显示已用 token。
+    function resolveContextLimit() {
+      var controller = conversationUsage.controller;
+      var id = String(controller && controller.conversationId || conversationUsage.surface && conversationUsage.surface.id || '');
+      var cached = conversationUsage.limitCache;
+      if (cached && cached.id === id && Date.now() - cached.at < 1500) return cached.value;
+      var value = 0;
+      try {
+        var store = controller && controller.sessionStore;
+        var state = store && typeof store.getState === 'function' ? store.getState() : null;
+        if (state) {
+          value = usageNumber(state.contextWindow || state.context_window || state.maxInputTokens ||
+            state.selectedContextWindow || state.maxTokens);
+        }
+      } catch (_) { value = 0; }
+      if (!value && WBS_COMPAT && typeof WBS_COMPAT.findModelSelectorState === 'function') {
+        try {
+          var modelState = WBS_COMPAT.findModelSelectorState(document);
+          if (modelState) {
+            conversationUsage.modelState = modelState;
+            value = usageNumber(modelState.contextLimit);
+          }
+        } catch (_) { value = 0; }
+      }
+      conversationUsage.limitCache = { id: id, value: value, at: Date.now() };
+      return value;
+    }
+    function usageRequestKey(message, index) {
+      var extra = message && message.extra || {};
+      return String(extra.conversationRequestId || message && message.requestId || message && message.id || ('message:' + index));
+    }
+    function usageMessageTerminal(message) {
+      var extra = message && message.extra || {};
+      return !!(message && (message.complete === true || extra.isRequestTerminal === true ||
+        extra.isEnd === true || message.isEnd === true));
+    }
+    // 计速记录的有效区间：起止时间、输出量与 tok/s。会话均值与累计口径共用这一套判定，
+    // 避免两处阈值漂移导致「最近」和「整段」对不上。
+    function usageTimingStats(item) {
+      if (!item) return null;
+      var start = item.fieldStart || item.first;
+      var end = item.done || item.fieldDone;
+      var output = usageNumber(item.output);
+      if (!start || !end || end <= start || output < 15) return null;
+      var seconds = (end - start) / 1000;
+      if (seconds < 0.25 || seconds > 240) return null;
+      var tps = output / seconds;
+      if (!(tps >= 1 && tps <= 400)) return null;
+      return { output: output, seconds: seconds, tps: tps };
+    }
+    function usageTimingEmptyTotals() {
+      return { output: 0, seconds: 0, count: 0, tps: 0 };
+    }
+    // 用现有记录重建一次累计值：首次进入会话，或快照缺少累计字段时使用。
+    function usageTimingTotalsFromRecords(records, counted) {
+      var totals = usageTimingEmptyTotals();
+      Object.keys(records || {}).forEach(function (key) {
+        var stats = usageTimingStats(records[key]);
+        if (!stats) return;
+        totals.output += stats.output;
+        totals.seconds += stats.seconds;
+        totals.count += 1;
+        totals.tps += stats.tps;
+        counted[key] = stats;
+      });
+      return totals;
+    }
+    // 累计只在请求首次计入、或宿主修订了该请求数值时调整增量：
+    // 历史回填、重复载入同一批消息都不会重复累加。
+    function accumulateUsageTiming(key, item) {
+      var stats = usageTimingStats(item);
+      if (!stats) return;
+      var counted = conversationUsage.timingCounted;
+      var previous = counted[key];
+      var totals = conversationUsage.timingTotals;
+      if (!previous) {
+        totals.output += stats.output;
+        totals.seconds += stats.seconds;
+        totals.count += 1;
+        totals.tps += stats.tps;
+      } else if (previous.output !== stats.output || previous.seconds !== stats.seconds) {
+        totals.output = Math.max(0, totals.output + stats.output - previous.output);
+        totals.seconds = Math.max(0, totals.seconds + stats.seconds - previous.seconds);
+        totals.tps = Math.max(0, totals.tps + stats.tps - previous.tps);
+      } else {
+        return;
+      }
+      counted[key] = stats;
+    }
+    // 切走会话时留一份快照，切回直接采用，省掉一次历史全量重扫；
+    // 快照若没有累计字段，用快照内的记录重建一次。
+    function stashUsageTimingSnapshot() {
+      var id = conversationUsage.timingSession;
+      if (!id) return;
+      conversationUsage.timingSnapshots[id] = {
+        timing: conversationUsage.timing,
+        counted: conversationUsage.timingCounted,
+        totals: conversationUsage.timingTotals,
+        lastDoneAt: conversationUsage.lastDoneAt,
+      };
+      // 只留最近 8 个会话，长时间运行时反复切换也不会无限增长。
+      var ids = Object.keys(conversationUsage.timingSnapshots);
+      for (var i = 0; i < ids.length - 8; i++) delete conversationUsage.timingSnapshots[ids[i]];
+    }
+    function restoreUsageTimingSnapshot(sessionId) {
+      var snapshot = conversationUsage.timingSnapshots[sessionId];
+      if (!snapshot) return false;
+      conversationUsage.timingSession = sessionId;
+      conversationUsage.timing = snapshot.timing || Object.create(null);
+      conversationUsage.timingCounted = snapshot.counted || Object.create(null);
+      var totals = snapshot.totals;
+      if (!totals || typeof totals.count !== 'number') {
+        // 旧快照没有累计字段：用快照内的记录重建一次，并同步计数表。
+        conversationUsage.timingCounted = Object.create(null);
+        totals = usageTimingTotalsFromRecords(conversationUsage.timing, conversationUsage.timingCounted);
+      }
+      conversationUsage.timingTotals = totals;
+      conversationUsage.lastDoneAt = usageNumber(snapshot.lastDoneAt);
+      return true;
+    }
+    function resetUsageTiming(sessionId) {
+      conversationUsage.timingSession = sessionId;
+      conversationUsage.timing = Object.create(null);
+      conversationUsage.timingCounted = Object.create(null);
+      conversationUsage.timingTotals = usageTimingEmptyTotals();
+      conversationUsage.lastDoneAt = 0;
+    }
+    // 只在内存里记「本轮首次出现 → 终态」的时间差，用来估算 tok/s；
+    // 宿主自带 startedAt/finishedAt 时优先用字段。
+    function noteUsageTiming(messages, sessionId) {
+      if (conversationUsage.timingSession !== sessionId) {
+        stashUsageTimingSnapshot();
+        if (!restoreUsageTimingSnapshot(sessionId)) resetUsageTiming(sessionId);
+      }
+      var now = Date.now();
+      var source = Array.isArray(messages) ? messages : [];
+      var previousDone = 0;
+      for (var i = 0; i < source.length; i++) {
+        var message = source[i];
+        if (!message || !message.usage) continue;
+        var key = usageRequestKey(message, i);
+        var item = conversationUsage.timing[key];
+        var fieldStart = conversationUsageTimeStart(message);
+        var fieldDone = conversationUsageTime(message);
+        // 重开历史会话时没有内存里的首见时间，用上一条回答的完成时间补齐
+        // 本轮起点；否则 done - first 恒为 0，速度与耗时整列空白。
+        if (!fieldStart && fieldDone && previousDone && fieldDone > previousDone) {
+          fieldStart = previousDone;
+        }
+        if (!item) {
+          item = { first: fieldStart || previousDone || now, done: 0, fieldStart: fieldStart, fieldDone: fieldDone, output: 0 };
+          conversationUsage.timing[key] = item;
+        }
+        var output = usageNumber(message.usage.outputTokens);
+        if (output > 0) item.output = output;
+        if (!item.fieldStart) item.fieldStart = fieldStart;
+        if (!item.fieldDone) item.fieldDone = fieldDone;
+        if (fieldDone > previousDone) previousDone = fieldDone;
+        if (usageMessageTerminal(message) && !item.done) {
+          item.done = item.fieldDone || now;
+          if (item.done > conversationUsage.lastDoneAt) conversationUsage.lastDoneAt = item.done;
+        }
+        // 每条记录的累计值随记录同步更新；重复扫描同一请求不会重复累加。
+        accumulateUsageTiming(key, item);
+      }
+      var keys = Object.keys(conversationUsage.timing);
+      if (keys.length > 40) {
+        for (var k = 0; k < keys.length - 40; k++) delete conversationUsage.timing[keys[k]];
+      }
+    }
+    // 官方上下文口径：输入工具栏的 contextUsage provider 就是宿主「上下文用量」
+    // 面板的数据源，直接读它，百分比与五类分解才能和官方逐位一致。
+    // 空会话（首页输入框）还没有消息，部分宿主不挂 contextUsage，只剩 model；
+    // 这时仍然要能读到模型与思考档位，否则空态连模型都选不了。
+    function usageFiberOf(node) {
+      if (!node) return null;
+      var names;
+      try { names = Object.keys(node); } catch (_) { return null; }
+      for (var i = 0; i < names.length; i++) {
+        if (names[i].indexOf('__reactFiber$') === 0) return node[names[i]];
+      }
+      return null;
+    }
+    function usageProvidersFromNode(node) {
+      var fiber = usageFiberOf(node);
+      var modelOnly = null;
+      var hops = 0;
+      while (fiber && hops++ < 80) {
+        var props = fiber.memoizedProps;
+        if (props && props.providers && props.providers.model) {
+          if (props.providers.contextUsage) return props.providers;
+          if (!modelOnly) modelOnly = props.providers;
+        }
+        fiber = fiber.return;
+      }
+      return modelOnly;
+    }
+    // 落点按「一定存在」排序：工具条 → 上下文触发器 → 输入区 → 输入框本身；
+    // 空会话里前两个可能整块不渲染，最后一层才是稳定兜底。
+    var USAGE_PROVIDER_SEEDS = [
+      '[data-cr-input-toolbar]',
+      '.cr-input-toolbar__right',
+      '.cr-input-toolbar',
+      '.cr-context-usage',
+      '[data-cr-context-usage]',
+      '.conversation-input-area__input-stack',
+      '.conversation-input-area',
+      '.conversation-input',
+      '[contenteditable="true"]',
+    ];
+    function usageProviderBridge() {
+      for (var i = 0; i < USAGE_PROVIDER_SEEDS.length; i++) {
+        var nodes = document.querySelectorAll(USAGE_PROVIDER_SEEDS[i]);
+        for (var j = 0; j < nodes.length && j < 4; j++) {
+          var providers = usageProvidersFromNode(nodes[j]);
+          if (providers) return providers;
+        }
+      }
+      return null;
+    }
+    function usageOfficialContext() {
+      var providers = usageProviderBridge();
+      if (!providers) return null;
+      var cu = providers.contextUsage || {};
+      var model = providers.model || {};
+      // 字段名各宿主版本不一致：当前模型与可选列表都可能换名字，
+      // 只认一个键会让图标/倍率/名称整列变成「未知模型」。
+      var selected = model.selectedModel || model.selected || model.currentModel || model.current || {};
+      var options = model.options || model.models || model.availableModels || model.modelOptions || [];
+      // 官方模型目录原始对象留着：倍率、折扣标签这些字段名各版本不一样，
+      // 只有拿到原对象才能按字段扫描，而不能只依赖映射后的几个已知键。
+      if (options.length) conversationUsage.rawModelOptions = options;
+      var option = null;
+      for (var i = 0; i < options.length; i++) {
+        if (options[i] && String(options[i].id) === String(selected.id)) { option = options[i]; break; }
+      }
+      var categories = cu.usageByCategory || {};
+      var control = cu.contextWindowControl && cu.contextWindowControl.props ? cu.contextWindowControl.props : null;
+      var lengths = control && Array.isArray(control.lengths) ? control.lengths.slice() : [];
+      var efforts = option && Array.isArray(option.supportedEfforts) ? option.supportedEfforts.slice() : [];
+      var modelId = String(selected.id || selected.modelId || selected.key || '');
+      var currentThinking = selected.isThinking !== false;
+      var currentEffort = String(selected.reasoningEffort || '');
+      // 关掉思考后宿主会清空强度，这里记住最后一次，重新打开时按原档恢复。
+      if (currentEffort) conversationUsage.lastEffort = currentEffort;
+      var fallbackEffort = currentEffort || String(conversationUsage.lastEffort || '') ||
+        String(option && option.defaultEffort || '') || (efforts.length ? efforts[efforts.length - 1] : '');
+      // 宿主的 onThinking/onEffort 包装器在部分输入实例上找不到回调，会静默失败；
+      // onChange 走的是真实模型切换通道，带同样的 id 就是改思考模式。
+      var changeModel = typeof model.onChange === 'function'
+        ? function (next) {
+          model.onChange({ id: modelId, isThinking: next.isThinking, reasoningEffort: next.reasoningEffort });
+        }
+        : null;
+      // 切换模型沿用宿主真实通道；思考开关沿用当前偏好，新模型不支持思考时自动关闭。
+      var changeModelById = typeof model.onChange === 'function'
+        ? function (nextId) {
+          var nextIdText = String(nextId || '');
+          // 上一次 render 之后用户可能又改过思考开关或强度；换模型时按宿主当前值续用，
+          // 否则会把「刚刚关掉的思考」按旧快照重新打开。
+          var liveProviders = usageProviderBridge();
+          var liveModel = liveProviders && liveProviders.model || null;
+          var liveSelected = liveModel && liveModel.selectedModel || null;
+          var liveSame = !!liveSelected && String(liveSelected.id || '') === modelId;
+          var baseThinking = liveSame && liveSelected.isThinking === false ? false : currentThinking;
+          var baseEffort = liveSame ? String(liveSelected.reasoningEffort || '') : currentEffort;
+          if (!baseEffort) baseEffort = fallbackEffort;
+          var nextOption = null;
+          var liveOptions = liveModel ? (liveModel.options || liveModel.models || liveModel.availableModels || []) : [];
+          var nextOptions = liveModel && Array.isArray(liveOptions) && liveOptions.length
+            ? liveOptions : options;
+          for (var n = 0; n < nextOptions.length; n++) {
+            if (nextOptions[n] && String(nextOptions[n].id) === nextIdText) { nextOption = nextOptions[n]; break; }
+          }
+          if (!nextOption) return;
+          var nextThinking = !!nextOption.supportsReasoning;
+          if (nextThinking && baseThinking === false && nextOption.canDisableThinking) nextThinking = false;
+          var nextEfforts = Array.isArray(nextOption.supportedEfforts) ? nextOption.supportedEfforts : [];
+          var nextEffort = baseEffort;
+          if (nextEfforts.length && nextEfforts.indexOf(nextEffort) < 0) nextEffort = nextEfforts[nextEfforts.length - 1];
+          model.onChange({ id: nextIdText, isThinking: nextThinking, reasoningEffort: nextThinking ? nextEffort : baseEffort });
+        }
+        : null;
+      var selectedLength = control ? usageNumber(control.selectedLength) : usageNumber(selected.selectedContextWindow);
+      var categoryTotal = usageNumber(categories.systemPrompt) + usageNumber(categories.tools) +
+        usageNumber(categories.conversation) + usageNumber(categories.mcp) + usageNumber(categories.skills);
+      var lastTokens = usageNumber(cu.lastTokens) || usageNumber(cu.totalTokens) || categoryTotal;
+      return {
+        used: lastTokens,
+        // 分母必须和宿主「上下文用量」面板同源：maxAllowedSize 就是那一栏
+        // 显示的 /300.0K，百分比才能逐位一致。以前优先取滑条已选长度，
+        // 用户把窗口拨到 600K 而未发出下一条消息时，小窗显示 35.9%、
+        // 官方面板仍是 71.8%（215.4K/300K），看起来就是「上下文不一致」。
+        // 取不到官方上限时才退回已选窗口，最后才用其他旧字段。
+        limit: usageNumber(cu.maxAllowedSize) || selectedLength || usageNumber(cu.contextWindow) ||
+          usageNumber(cu.maxInputTokens),
+        categories: {
+          systemPrompt: usageNumber(categories.systemPrompt),
+          tools: usageNumber(categories.tools),
+          conversation: usageNumber(categories.conversation),
+          mcp: usageNumber(categories.mcp),
+          skills: usageNumber(categories.skills),
+        },
+        lengths: lengths,
+        selectedLength: selectedLength,
+        onContextWindow: typeof model.onContextWindowChange === 'function'
+          ? function (length) { model.onContextWindowChange(modelId, length); }
+          : (control && typeof control.onChange === 'function' ? function (length) { control.onChange(length); } : null),
+        modelId: modelId,
+        modelName: String(selected.name || selected.displayName || selected.label || ''),
+        modelOptions: options.map(function (item) {
+          return {
+            id: String(item && (item.id || item.modelId || item.key) || ''),
+            name: String(item && (item.name || item.displayName || item.label || item.title) || item && item.id || ''),
+            supportsReasoning: !!(item && item.supportsReasoning),
+            canDisableThinking: !!(item && item.canDisableThinking),
+            defaultEffort: String(item && item.defaultEffort || ''),
+            // 图标原样带着走：宿主给的是 React 元素，序列化在我们自己手里做。
+            option: item || null,
+          };
+        }).filter(function (item) { return !!item.id; }),
+        onModelChange: changeModelById,
+        isThinking: selected.isThinking !== false,
+        supportsThinking: !!selected.supportsReasoning,
+        canDisableThinking: !!(option && option.canDisableThinking),
+        effort: currentEffort,
+        efforts: efforts,
+        onThinking: changeModel
+          ? function (on) { changeModel({ isThinking: !!on, reasoningEffort: on ? (currentEffort || fallbackEffort) : currentEffort }); }
+          : (typeof model.onThinkingPreferenceChange === 'function'
+            ? function (on) { model.onThinkingPreferenceChange(modelId, !!on); } : null),
+        onEffort: changeModel
+          ? function (level) { changeModel({ isThinking: true, reasoningEffort: level }); }
+          : (typeof model.onEffortPreferenceChange === 'function'
+            ? function (level) { model.onEffortPreferenceChange(modelId, level); } : null),
+        isRequesting: !!cu.isRequesting,
+      };
+    }
+    // 思考强度档位：取模型声明的 supportedEfforts，按从浅到深排序。
+    var WBS_EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+    var WBS_EFFORT_LABEL = { minimal: '低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '极致' };
+    function usageEffortLevels(official) {
+      var efforts = official && official.efforts && official.efforts.length ? official.efforts.slice() : [];
+      efforts.sort(function (a, b) { return WBS_EFFORT_ORDER.indexOf(a) - WBS_EFFORT_ORDER.indexOf(b); });
+      return efforts;
+    }
+    function usageEffortLabel(value) {
+      return WBS_EFFORT_LABEL[String(value || '')] || '';
+    }
+    // 思考滑条：最左是「无思考」，之后按模型声明的档位逐个排开。
+    // 单档模型没有可选项，滑条固定在最右并置灰。
+    function usageThinkStops(official) {
+      var levels = usageEffortLevels(official);
+      var stops = [];
+      if (official && official.canDisableThinking) stops.push({ value: 'off', label: '无' });
+      levels.forEach(function (level) {
+        stops.push({ value: level, label: usageEffortLabel(level) || level });
+      });
+      if (!stops.length) {
+        stops.push({ value: 'off', label: '无' });
+        stops.push({ value: 'on', label: '高' });
+      }
+      return { stops: stops, levels: levels, locked: levels.length <= 1 };
+    }
+    function usageThinkIndex(official, stops) {
+      if (!official) return 0;
+      if (official.isThinking) {
+        for (var i = 0; i < stops.length; i++) {
+          if (stops[i].value === official.effort) return i;
+        }
+        return stops.length - 1;
+      }
+      for (var j = 0; j < stops.length; j++) {
+        if (stops[j].value === 'off') return j;
+      }
+      return 0;
+    }
+    // 图例颜色按分类固定，排序后也不串色；未知分类才按序号兜底。
+    // 分类配色：每类一个固定色槽，分段条与图例圆点共用，避免整块一片紫。
+    var WBS_USAGE_CATEGORY_SLOT = {
+      systemPrompt: 1, input: 1,
+      tools: 2, cacheWrite: 2,
+      conversation: 3, cacheRead: 3,
+      mcp: 4, thinking: 5,
+      skills: 5
+    };
+    function usageSeriesColor(key, index) {
+      var slot = WBS_USAGE_CATEGORY_SLOT[key] || ((index || 0) % 5) + 1;
+      return 'var(--wbs-cat-' + slot + ')';
+    }
+    // 胶囊几何保留 agy-capsule 的填充/手柄对齐思路（MIT，见 NOTICE），
+    // 视觉层由 daddy-ui.css 收敛为 24px 轨道 + 24px 手柄 + 渐变漂移。
+    // 手柄直径必须等于轨道高度：小于轨道时填充末端的半圆会从手柄上下露出一个尖角，
+    // 看起来像胶囊右端被切了一刀（18px 手柄时代的真实缺陷）。
+    var USAGE_SLIDER_KNOB = 24;
+    var USAGE_SLIDER_STAR_COUNT = 22;
+    var USAGE_SLIDER_GOLDEN = 0.6180339887498949;
+    function usageStarHash(index, salt) {
+      var value = ((index + 1) * (salt || 1) * 2654435761) % 4294967296;
+      return ((value >>> 8) % 1000) / 1000;
+    }
+    var USAGE_SLIDER_STARS = (function () {
+      var out = [];
+      for (var i = 0; i < USAGE_SLIDER_STAR_COUNT; i++) {
+        out.push({
+          y: Math.round((8 + ((i * 8) % USAGE_SLIDER_STAR_COUNT) / (USAGE_SLIDER_STAR_COUNT - 1) * 84) * 100) / 100,
+          phase: ((i + 1) * USAGE_SLIDER_GOLDEN) % 1,
+          brightness: Math.round((0.5 + 0.5 * usageStarHash(i, 61)) * 1000) / 1000,
+        });
+      }
+      return out;
+    })();
+    // 满档粒子：移植 dsh-reasoning-glow（MIT，Copyright (c) 2026 The dsh-reasoning-glow authors）
+    // 的 18 颗上浮粒子参数，left / top / 尺寸 / 延迟基数 / 周期。
+    var USAGE_SLIDER_SPARKS = [
+      [5, 32, 2.4, 0.20, 4.8], [9, 62, 1.8, 0.70, 5.6], [14, 34, 2.8, 0.45, 4.2],
+      [19, 70, 1.6, 0.90, 5.9], [24, 44, 2.2, 0.10, 5.2], [29, 76, 2.6, 0.60, 4.6],
+      [34, 33, 1.8, 0.35, 6.1], [39, 58, 2.4, 0.80, 4.4], [44, 38, 1.6, 0.05, 5.4],
+      [50, 68, 2.8, 0.55, 4.9], [55, 34, 1.8, 0.95, 5.8], [60, 52, 2.2, 0.30, 4.3],
+      [65, 74, 1.6, 0.70, 6.2], [70, 36, 2.6, 0.15, 5.1], [75, 60, 1.8, 0.50, 4.7],
+      [81, 34, 2.2, 0.85, 5.5], [86, 66, 2.6, 0.40, 4.1], [92, 42, 1.8, 0.60, 5.0],
+    ];
+    // 填充宽度与手柄圆心共用一段位移，保证两者始终对齐。
+    function usageSliderOffset(ratio) {
+      var value = Math.max(0, Math.min(1, ratio));
+      return 'calc(' + (USAGE_SLIDER_KNOB / 2) + 'px + (100% - ' + USAGE_SLIDER_KNOB + 'px) * ' +
+        (Math.round(value * 10000) / 10000) + ')';
+    }
+    // 填充层与手柄共用同一段位移：填充右端停在手柄圆心，24px 手柄把圆角头
+    // 整块盖住。以前填充停在手柄左缘，圆角头与圆形手柄在顶端/底端各留一道
+    // 月牙形的轨道底色，拉满时看起来「没填满、有空隙」。
+    function usageSliderFillWidth(ratio) {
+      var value = Math.max(0, Math.min(1, ratio));
+      // 最低档必须真的是 0，否则白手柄盖不住左端会漏出一截颜色。
+      if (value <= 0) return '0px';
+      // 满档直接铺满整条轨道（含手柄身位），右端不留任何缝。
+      if (value >= 1) return '100%';
+      return usageSliderOffset(value);
+    }
+    // 星尘层：越接近最高档星越多、越亮、越快；低档保持干净。
+    // 单档位锁定只是不可调，不是「没有能量」：星尘照常按满档播放。
+    function syncUsageSliderStars(host, level) {
+      var stars = host.querySelector('.wbs-session-usage-slider-stars');
+      if (!stars) return;
+      // 低负载：星尘层由 CSS 整层停绘，这里不再逐颗写动画时长与位移，
+      // 22 颗星 × 两条滑条每次渲染的样式写入全部省掉。
+      if (wbsLiteModeActive()) return;
+      var energy = Math.max(0, Math.min(1, level));
+      var visible = Math.round(energy * USAGE_SLIDER_STAR_COUNT);
+      var speed = Math.max(0.35, Math.min(2, 2 * energy));
+      stars.style.opacity = energy > 0 ? String(Math.round((0.6 + 0.4 * energy) * 1000) / 1000) : '0';
+      stars.setAttribute('data-count', String(visible));
+      var nodes = stars.children;
+      for (var i = 0; i < nodes.length; i++) {
+        var node = nodes[i];
+        var meta = USAGE_SLIDER_STARS[i];
+        node.style.display = i < visible ? '' : 'none';
+        if (i >= visible) continue;
+        var spread = 0.92 + 0.16 * usageStarHash(i, 29);
+        var duration = (1.5 * 2 / speed) * spread;
+        node.style.animationDuration = duration.toFixed(3) + 's';
+        node.style.animationDelay = (-((meta.phase + usageStarHash(i, 53) * 0.03) % 1) * duration).toFixed(3) + 's';
+      }
+    }
+    // 档位刻度：只保留还没滑到的圆点，已经滑过的档位不再显示圆点。
+    function syncUsageSliderTicks(host, count, index, locked) {
+      var ticks = host.querySelector('.wbs-session-usage-slider-ticks');
+      if (!ticks) return;
+      if (locked || count <= 1) {
+        ticks.hidden = true;
+        ticks.textContent = '';
+        ticks.removeAttribute('data-count');
+        return;
+      }
+      ticks.hidden = false;
+      if (usageNumber(ticks.getAttribute('data-count')) !== count) {
+        ticks.setAttribute('data-count', String(count));
+        ticks.textContent = '';
+        for (var i = 0; i < count; i++) {
+          var tick = el('i', 'wbs-session-usage-slider-tick');
+          tick.style.left = usageSliderOffset(i / (count - 1));
+          ticks.appendChild(tick);
+        }
+      }
+      var nodes = ticks.children;
+      for (var j = 0; j < nodes.length; j++) {
+        nodes[j].className = 'wbs-session-usage-slider-tick' + (j <= index ? ' is-done' : '');
+      }
+    }
+    // 原生 range 只负责交互与键盘；可见的胶囊轨道、能量层、星尘与手柄画在同层。
+    function syncUsageSliderRail(host, input, count, index, locked, offFirst) {
+      if (!host || !input) return;
+      // 「—」占位（连档位都没有）和「只有一个档位」是两回事：前者保持空轨，
+      // 后者只是不可调，仍按满档播放星尘、粒子与渐变漂移，置灰只表达不可交互。
+      var placeholder = host.getAttribute('data-has-options') === '0';
+      // 首尾各占一端：单选或锁定时直接顶到最右，避免停在半格上。
+      var ratio = locked || count <= 1 ? 1 : index / (count - 1);
+      ratio = Math.max(0, Math.min(1, ratio));
+      // 档位、锁定与比例都没变时直接早退：轮询每秒都会重渲染，
+      // 但不该每秒把填充/能量/星尘/手柄的宽度与位移再写一遍（每次都会让样式树失效）。
+      var railKey = count + '|' + index + '|' + (locked ? 1 : 0) + '|' + (offFirst ? 1 : 0) +
+        '|' + Math.round(ratio * 10000) + '|' + (placeholder ? 1 : 0);
+      if (host.getAttribute('data-rail-key') === railKey) return;
+      host.setAttribute('data-rail-key', railKey);
+      // 低负载期间跳过了装饰层创建：关闭低负载后的第一次布局在这里补建。
+      ensureUsageSliderDecor(host);
+      var offset = usageSliderOffset(ratio);
+      var fillWidth = usageSliderFillWidth(ratio);
+      host.classList.toggle('is-disabled', !!locked);
+      var fill = host.querySelector('.wbs-session-usage-slider-fill');
+      if (fill) fill.style.width = fillWidth;
+      var energyLayer = host.querySelector('.wbs-session-usage-slider-energy');
+      if (energyLayer) energyLayer.style.width = fillWidth;
+      var stars = host.querySelector('.wbs-session-usage-slider-stars');
+      if (stars) stars.style.width = fillWidth;
+      // 粒子层跟着填充宽度走，否则满档时会有一颗粒子漂在未填充的轨道上。
+      var sparks = host.querySelector('.wbs-session-usage-slider-sparks');
+      if (sparks) sparks.style.width = fillWidth;
+      var knob = host.querySelector('.wbs-session-usage-slider-knob');
+      if (knob) knob.style.left = offset;
+      // 最低档就是「什么都没开」：轨道上不能残留任何填充色与辉光。
+      host.classList.toggle('is-empty', ratio <= 0);
+      // 有「无」档时能量从第二档起算，和 agy-capsule 的 energyStopsFor 口径一致。
+      var start = offFirst && count > 1 ? 1 / (count - 1) : 0;
+      var level = start >= 1 ? 0 : (ratio - start) / (1 - start);
+      // 单档位锁定只是不可调，不是没有能量：只有「—」占位才归零动效。
+      level = placeholder ? 0 : Math.max(0, Math.min(1, level));
+      host.style.setProperty('--wbs-slider-energy', String(Math.round(level * 1000) / 1000));
+      host.classList.toggle('is-charged', level > 0);
+      // 满档（含单档位锁定）拿星尘加速、粒子与辉光；用 ratio 判定，
+      // 不受配置模式下 input.disabled 的临时锁定干扰。
+      host.classList.toggle('is-max', !placeholder && ratio >= 1);
+      syncUsageSliderStars(host, level);
+      syncUsageSliderTicks(host, count, index, locked);
+    }
+    // 方向键与 Home/End 由原生 range 自己改值，抬起时补一次提交，避免只有 input 没有 change。
+    function usageSliderKeySteps(key) {
+      return key === 'ArrowLeft' || key === 'ArrowRight' || key === 'ArrowUp' || key === 'ArrowDown' ||
+        key === 'Home' || key === 'End' || key === 'PageUp' || key === 'PageDown';
+    }
+
+    // 会话累计积分跟客户端一样实时：进行中的那一轮只要宿主写了 usage.credit 就先加上，
+    // 这一轮结束时它变成终态记录、实时值同时退出，数字既不跳变也不会重复累加。
+    function usageLiveCredit(state) {
+      var live = state && state.live;
+      if (!live || live.addToTotal === false || live.creditKnown !== true) return 0;
+      return usageNumber(live.credit);
+    }
+    function buildUsageMetrics(state) {
+      var last = state && state.lastRecord || null;
+      var official = usageOfficialContext();
+      var used = last ? (usageNumber(last.lastTokens) || usageNumber(last.promptTokens)) : 0;
+      var limit = last ? usageNumber(last.maxAllowedSize) : 0;
+      if (official && official.limit > 0) {
+        // provider 刚挂载时 used 可能还是 0，此时保留 usage 里的已用量，
+        // 不能把已知的上下文读数覆盖成 0/“—”。
+        var officialUsed = usageNumber(official.used);
+        if (officialUsed > 0 || !used) used = officialUsed;
+        limit = official.limit;
+      } else if (!limit) limit = resolveContextLimit();
+      var contextPct = limit > 0 && used > 0 ? Math.min(100, Math.round((used / limit) * 1000) / 10) : null;
+      var speeds = [];
+      var lastTps = null;
+      var lastSpeedAt = 0;
+      var recentDurationMs = null;
+      var weightedOutput = 0;
+      var weightedSeconds = 0;
+      Object.keys(conversationUsage.timing).forEach(function (key) {
+        var item = conversationUsage.timing[key];
+        var stats = usageTimingStats(item);
+        if (!stats) return;
+        var end = item.done || item.fieldDone;
+        speeds.push(stats.tps);
+        weightedOutput += stats.output;
+        weightedSeconds += stats.seconds;
+        if (end >= lastSpeedAt) {
+          lastSpeedAt = end;
+          lastTps = stats.tps;
+          recentDurationMs = Math.round(stats.seconds * 1000);
+        }
+      });
+      // 会话平均/加权速度优先用整段会话的累计值；最近 40 条只负责「本轮/最近」与波动。
+      var totals = conversationUsage.timingTotals;
+      var averageTps = totals && totals.count > 0 ? totals.tps / totals.count : null;
+      var weightedTps = totals && totals.seconds > 0 ? totals.output / totals.seconds : null;
+      if (averageTps === null || weightedTps === null) {
+        // 累计值尚未建立时退回现有记录，避免整块显示空白。
+        averageTps = speeds.length
+          ? speeds.reduce(function (sum, value) { return sum + value; }, 0) / speeds.length : null;
+        weightedTps = weightedSeconds > 0 ? weightedOutput / weightedSeconds : null;
+      }
+      var tpsStdDev = null;
+      if (speeds.length > 1 && averageTps !== null) {
+        var variance = speeds.reduce(function (sum, value) { return sum + (value - averageTps) * (value - averageTps); }, 0) / speeds.length;
+        tpsStdDev = Math.sqrt(variance);
+      }
+      var live = state && state.live || null;
+      if (live) {
+        live = {
+          active: true,
+          phase: live.phase === 'streaming' ? 'streaming' : 'waiting',
+          startedAt: usageNumber(live.startedAt),
+          outputTokens: usageNumber(live.outputTokens),
+          modelName: live.modelName || '',
+          elapsedMs: live.startedAt ? Math.max(0, Date.now() - live.startedAt) : 0,
+          tps: null,
+        };
+        if (live.outputTokens >= 15 && live.elapsedMs > 1000) {
+          var liveTps = live.outputTokens / (live.elapsedMs / 1000);
+          if (liveTps >= 1 && liveTps <= 400) live.tps = liveTps;
+        }
+      }
+      return {
+        usedTokens: used,
+        limitTokens: limit,
+        contextPct: contextPct,
+        contextLevel: usagePercentLevel(contextPct),
+        lastTps: lastTps,
+        averageTps: averageTps,
+        weightedTps: weightedTps,
+        tpsStdDev: tpsStdDev,
+        speedLevel: usageSpeedLevel(lastTps, lastSpeedAt),
+        speedAt: lastSpeedAt,
+        recentDurationMs: recentDurationMs,
+        thinkingTokens: state ? usageNumber(state.thinkingTokens) : 0,
+        // 上下文明细直接取官方的五类分桶，和宿主面板逐项一致；
+        // 官方够不着时退回最近一次请求的输入/缓存构成。
+        breakdownParts: official ? [
+          { key: 'systemPrompt', label: '系统提示词', value: official.categories.systemPrompt },
+          { key: 'tools', label: '工具及子智能体', value: official.categories.tools },
+          { key: 'conversation', label: '对话消息', value: official.categories.conversation },
+          { key: 'mcp', label: '连接器及MCP', value: official.categories.mcp },
+          { key: 'skills', label: '技能', value: official.categories.skills },
+        ] : (last ? [
+          { key: 'input', label: '输入', value: usageNumber(last.inputTokens) },
+          { key: 'cacheRead', label: '缓存读取', value: usageNumber(last.cacheRead) },
+          { key: 'cacheWrite', label: '缓存写入', value: usageNumber(last.cacheWrite) },
+          { key: 'thinking', label: '思考', value: usageNumber(last.thinking) },
+        ] : []),
+        official: official,
+        toolSummary: state && state.toolSummary ? state.toolSummary : null,
+        cumulativeCalls: state ? usageNumber(state.calls) : 0,
+        cumulativeTokens: state ? usageNumber(state.tokens) : 0,
+        cumulativeDurationMs: state ? usageNumber(state.durationMs) : 0,
+        cumulativeCredit: state ? usageNumber(state.credit) + usageLiveCredit(state) : 0,
+        cumulativeCreditKnown: !state || state.creditKnown !== false,
+        live: live,
+        modelState: conversationUsage.modelState,
+      };
     }
     function usageSurface() {
       var selectedId = '';
@@ -4099,162 +5696,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       conversationUsage.ctrlCache = null;
       conversationUsage.ctrlCacheId = null;
       return null;
-    }
-    function hideUsagePopover() {
-      if (!conversationUsage.popover) return;
-      conversationUsage.popover.classList.remove('is-visible');
-    }
-    function usageScrollElement(surface) {
-      if (!surface || !surface.content) return null;
-      return surface.content.closest('.cr-message-list') || document.querySelector('.cr-message-list');
-    }
-    function setConversationUsageVisible(visible) {
-      visible = !!visible;
-      conversationUsage.visible = visible;
-      if (conversationUsage.summary) conversationUsage.summary.classList.toggle('is-hidden', !visible);
-      if (!visible) hideUsagePopover();
-    }
-    function updateConversationUsageScrollState() {
-      var scrollElement = conversationUsage.scrollElement;
-      if (!scrollElement || !conversationUsage.summary) {
-        setConversationUsageVisible(false);
-        return;
-      }
-      var maxScroll = scrollElement.scrollHeight - scrollElement.clientHeight;
-      var canScroll = maxScroll > 1;
-      var atBottom = canScroll && maxScroll - scrollElement.scrollTop <= 4;
-      setConversationUsageVisible(atBottom);
-    }
-    function scheduleConversationUsageScrollState() {
-      if (conversationUsage.scrollFrame != null) return;
-      var raf = window.requestAnimationFrame || function (callback) { return window.setTimeout(callback, 16); };
-      conversationUsage.scrollFrame = raf(function () {
-        conversationUsage.scrollFrame = null;
-        positionConversationUsage();
-        if (conversationUsage.popover && conversationUsage.popover.classList.contains('is-visible')) positionUsagePopover();
-        updateConversationUsageScrollState();
-      });
-    }
-    function bindConversationUsageScroll(surface) {
-      var next = usageScrollElement(surface);
-      if (conversationUsage.scrollElement === next) {
-        updateConversationUsageScrollState();
-        return;
-      }
-      if (conversationUsage.scrollElement) {
-        conversationUsage.scrollElement.removeEventListener('scroll', scheduleConversationUsageScrollState);
-      }
-      conversationUsage.scrollElement = next;
-      if (next) next.addEventListener('scroll', scheduleConversationUsageScrollState, { passive: true });
-      updateConversationUsageScrollState();
-    }
-    function unbindConversationUsageScroll() {
-      if (conversationUsage.scrollElement) {
-        conversationUsage.scrollElement.removeEventListener('scroll', scheduleConversationUsageScrollState);
-      }
-      conversationUsage.scrollElement = null;
-      if (conversationUsage.scrollFrame != null) {
-        var cancel = window.cancelAnimationFrame || window.clearTimeout;
-        cancel(conversationUsage.scrollFrame);
-        conversationUsage.scrollFrame = null;
-      }
-      setConversationUsageVisible(false);
-    }
-    function positionUsagePopover() {
-      var summary = conversationUsage.summary;
-      var popover = conversationUsage.popover;
-      if (!summary || !popover || !popover.classList.contains('is-visible')) return;
-      var rect = summary.getBoundingClientRect();
-      var left = Math.max(8, rect.left);
-      var width = Math.min(popover.offsetWidth || 320, Math.max(120, window.innerWidth - left - 8));
-      var height = popover.offsetHeight || 180;
-      var top = rect.top - height - 8;
-      if (top < 8) top = Math.min(window.innerHeight - height - 8, rect.bottom + 8);
-      popover.style.left = Math.round(left) + 'px';
-      popover.style.width = Math.round(width) + 'px';
-      popover.style.top = Math.round(Math.max(8, top)) + 'px';
-    }
-    function positionConversationUsage() {
-      var summary = conversationUsage.summary;
-      var surface = conversationUsage.surface;
-      if (!summary || !surface || !conversationUsageEnabled) return;
-      var contentRect = surface.content.getBoundingClientRect();
-      if (!contentRect || contentRect.width <= 0) return;
-      var documentRect = surface.conversation && surface.conversation.getBoundingClientRect ? surface.conversation.getBoundingClientRect() : null;
-      // 元素引用缓存（断连才重新 querySelector）
-      var geo = conversationUsage.geoEls;
-      if (!geo || !geo.inputArea || !document.contains(geo.inputArea) || (geo.bottomMask && !document.contains(geo.bottomMask)) || (geo.viewport && !document.contains(geo.viewport))) {
-        geo = {
-          inputArea: document.querySelector('.conversation-input-area,.conversation-input,.cr-input-box'),
-          viewport: surface.content.closest('.cr-message-list-viewport'),
-          bottomMask: document.querySelector('.cr-message-list__bottom-mask'),
-        };
-        conversationUsage.geoEls = geo;
-      }
-      var inputRect = geo.inputArea && geo.inputArea.getBoundingClientRect();
-      var viewportRect = geo.viewport && geo.viewport.getBoundingClientRect();
-      var maskRect = geo.bottomMask && geo.bottomMask.getBoundingClientRect();
-      var anchorRect = maskRect && maskRect.width > 0 && maskRect.height > 0 ? maskRect : inputRect;
-      var anchorBottom = anchorRect && anchorRect.bottom > 0 ? anchorRect.bottom : (viewportRect && viewportRect.bottom) || window.innerHeight;
-      // 水平基准使用真实消息文档，避免跟随外层 message-list-content 的内缩留白。
-      var alignmentRect = documentRect && documentRect.width > 0 ? documentRect : contentRect;
-      var left = alignmentRect.left;
-      var maxWidth = alignmentRect.width;
-      left = Math.max(8, left);
-      var write = {
-        left: Math.round(left),
-        maxWidth: Math.round(Math.min(maxWidth, window.innerWidth - left - 8)),
-        // 与底部保留少量间距，避免组件紧贴输入区/窗口边缘。
-        bottom: Math.round(Math.max(4, window.innerHeight - anchorBottom + 4)),
-      };
-      var last = conversationUsage.lastWrite;
-      // 几何未变化时跳过样式写入，避免每次都触发 style invalidation
-      if (last && last.left === write.left && last.maxWidth === write.maxWidth && last.bottom === write.bottom) {
-        if (conversationUsage.spacer && conversationUsage.spacer.parentNode) {
-          var sh = Math.ceil(summary.getBoundingClientRect().height || 34);
-          if (last.spacerH !== sh) {
-            conversationUsage.spacer.style.height = sh + 'px';
-            last.spacerH = sh;
-          }
-        }
-        return;
-      }
-      conversationUsage.lastWrite = write;
-      summary.style.left = write.left + 'px';
-      summary.style.width = 'max-content';
-      summary.style.maxWidth = write.maxWidth + 'px';
-      summary.style.bottom = write.bottom + 'px';
-      if (conversationUsage.spacer && conversationUsage.spacer.parentNode) {
-        var sh2 = Math.ceil(summary.getBoundingClientRect().height || 34);
-        conversationUsage.spacer.style.height = sh2 + 'px';
-        write.spacerH = sh2;
-      }
-    }
-    function showUsagePopover(event) {
-      var copyButton = conversationUsage.summary && conversationUsage.summary.querySelector('.wbs-session-usage-copy');
-      // The copy action has its own expanded state; never let the usage tooltip
-      // reappear while the pointer or keyboard focus is on that control.
-      if (copyButton && (copyButton.matches(':hover') || copyButton.matches(':focus'))) {
-        hideUsagePopover();
-        return;
-      }
-      if (event && event.target && event.target.closest && event.target.closest('.wbs-session-usage-copy')) {
-        hideUsagePopover();
-        return;
-      }
-      if (!conversationUsage.summary || !conversationUsage.popover) return;
-      if (conversationUsage.popoverTimer) clearTimeout(conversationUsage.popoverTimer);
-      conversationUsage.popover.classList.add('is-visible');
-      positionUsagePopover();
-    }
-    function scheduleHideUsagePopover() {
-      if (conversationUsage.popoverTimer) clearTimeout(conversationUsage.popoverTimer);
-      conversationUsage.popoverTimer = setTimeout(function () {
-        conversationUsage.popoverTimer = null;
-        if (conversationUsage.summary && conversationUsage.summary.matches(':hover')) return;
-        if (conversationUsage.popover && conversationUsage.popover.matches(':hover')) return;
-        hideUsagePopover();
-      }, 120);
     }
     function writeConversationClipboard(text) {
       var clipboard = window.navigator && window.navigator.clipboard;
@@ -4303,138 +5744,3866 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
     }
     function usageDetailRows(state) {
-      var models = (state && state.models || []).slice().sort(function (a, b) { return b.tokens - a.tokens; });
+      // 会话明细里的模型列表和消息卡用同一套口径：按真实对话次数排序，
+      // 但列上显示的是倍率而不是次数（原来的 `×3` 是调用次数，看起来像倍率，
+      // 和官方模型面板的「×0.11」完全不是一回事）。
+      var models = (state && state.models || []).slice().sort(function (a, b) {
+        return (usageNumber(b.calls) - usageNumber(a.calls)) || (usageNumber(b.tokens) - usageNumber(a.tokens));
+      });
       if (!models.length) return [el('div', 'wbs-session-usage-empty', wbsTranslateString('暂无已完成用量', WBS_LANGUAGE))];
       var rows = [];
       for (var i = 0; i < models.length; i++) {
         var model = models[i];
+        var info = usageModelRowInfo(model);
         var row = el('div', 'wbs-session-usage-detail-row');
-        var name = el('span', 'wbs-session-usage-model', model.modelName);
-        name.title = model.modelName;
+        var glyph = el('span', 'wbs-session-usage-model-glyph');
+        glyph.innerHTML = info.icon;
+        row.appendChild(glyph);
+        var name = el('span', 'wbs-session-usage-model', info.modelName);
+        name.title = info.note ? (info.modelName + ' · ' + info.note) : info.modelName;
         row.appendChild(name);
-        row.appendChild(el('span', 'wbs-session-usage-calls', model.calls + ' 次'));
+        var rate = el('span', 'wbs-session-usage-rate', usageModelRateText(info.meta, { rate: info.rate }) || '—');
+        if (info.discount && info.discount.active) rate.classList.add('is-discount');
+        row.appendChild(rate);
         row.appendChild(el('span', 'wbs-session-usage-tokens', formatUsageTokens(model.tokens)));
         row.appendChild(el('span', 'wbs-session-usage-credit', formatUsageCredit(model.credit, model.creditKnown)));
         rows.push(row);
       }
       return rows;
     }
-    function renderConversationUsage(state) {
-      conversationUsage.state = state || null;
-      var summary = conversationUsage.summary;
+    // 浮层顶部：上下文大数字 + 已用 / 上限，类目配色只用在分段条与图例上。
+    function renderUsageContextHero(state, metrics) {
       var popover = conversationUsage.popover;
-      if (!summary || !popover) return;
-      var main = summary.querySelector('.wbs-session-usage-main');
-      var body = popover.querySelector('.wbs-session-usage-detail-body');
-      if (!main || !body) return;
-      main.textContent = '';
-      body.textContent = '';
-      var calls = state && state.calls || 0;
-      var headline = conversationUsageHeadline(state);
-      if (headline.prefix) main.appendChild(el('span', 'wbs-session-usage-label', headline.prefix));
-      if (headline.message) {
-        main.appendChild(el('span', 'wbs-session-usage-loading', headline.message));
-      } else {
-        main.appendChild(el('span', 'wbs-session-usage-number', formatUsageTokens(state.tokens) + ' Token'));
-        main.appendChild(el('span', 'wbs-session-usage-separator', '·'));
-        main.appendChild(el('span', 'wbs-session-usage-number', formatUsageCredit(state.credit, state.creditKnown) + ' 积分'));
-        main.appendChild(el('span', 'wbs-session-usage-separator', '·'));
-        var models = state.models || [];
-        var modelLabel = models.length === 1 ? models[0].modelName + ' × ' + calls : models.length + ' 个模型';
-        main.appendChild(el('span', 'wbs-session-usage-models', modelLabel));
+      if (!popover) return;
+      metrics = metrics || buildUsageMetrics(state);
+      conversationUsage.metrics = metrics;
+      var hero = popover.querySelector('[data-usage-section="context"]');
+      if (!hero) return;
+      // 只在用户关掉这项时隐藏：新建对话还没有任何用量时也显示 0 / 窗口长度，
+      // 不能等到第一句话发出去才凭空冒出来。
+      var heroVisible = wbsUsagePlacement('context') !== 'off';
+      hero.hidden = !heroVisible;
+      hero.className = 'wbs-session-usage-hero ' + metrics.contextLevel + (metrics.contextPct === null ? ' is-unknown' : '');
+      var pct = hero.querySelector('.wbs-session-usage-hero-pct');
+      if (pct) {
+        pct.textContent = metrics.contextPct === null
+          ? formatUsageTokens(metrics.usedTokens)
+          : formatUsagePercent(metrics.contextPct);
       }
-      var total = popover.querySelector('.wbs-session-usage-detail-total');
-      if (total) total.textContent = '总计  ' + formatUsageTokens(state && state.tokens) + ' Token  ·  ' + formatUsageCredit(state && state.credit, state && state.creditKnown !== false) + ' 积分';
+      var used = hero.querySelector('.wbs-session-usage-hero-used');
+      if (used) {
+        used.textContent = metrics.limitTokens > 0
+          ? '已用 ' + formatUsageTokens(metrics.usedTokens) + ' / ' + formatUsageTokens(metrics.limitTokens)
+          : '已用 ' + formatUsageTokens(metrics.usedTokens);
+      }
+    }
+    function usageSection(popover, key) {
+      return popover && popover.querySelector('[data-usage-section="' + key + '"]');
+    }
+    function setUsageSectionHidden(popover, key, hidden) {
+      var section = usageSection(popover, key);
+      if (section) section.hidden = !!hidden;
+    }
+    // 把总占比按各项数值等比拆分，保证五项相加正好等于总占比，不会出现 123%。
+    // 口径与官方 UsageByCategoryPopover 的 distributeSegPercents 一致。
+    function usageDistributePercents(values, percentage) {
+      var total = 0;
+      var i;
+      for (i = 0; i < values.length; i++) total += Math.max(0, Number(values[i]) || 0);
+      var out = [];
+      for (i = 0; i < values.length; i++) out.push(0);
+      if (!(total > 0) || !(percentage > 0)) return out;
+      var tenths = Math.round(Math.max(0, Math.min(100, percentage)) * 10);
+      var raw = [];
+      var floors = [];
+      var used = 0;
+      for (i = 0; i < values.length; i++) {
+        var share = Math.max(0, Number(values[i]) || 0) / total * tenths;
+        raw.push(share);
+        floors.push(Math.floor(share));
+        used += Math.floor(share);
+      }
+      var remain = tenths - used;
+      var ranked = [];
+      for (i = 0; i < raw.length; i++) ranked.push({ index: i, frac: raw[i] - floors[i] });
+      ranked.sort(function (a, b) { return b.frac - a.frac; });
+      for (i = 0; i < remain && ranked.length; i++) floors[ranked[i % ranked.length].index]++;
+      for (i = 0; i < floors.length; i++) out[i] = floors[i] / 10;
+      return out;
+    }
+    // 展开项里的“设置”跳转：宿主设置挂在左下角用户菜单里。
+    // 菜单的展开状态在 React fiber 上，直接调 onOpenChange(true) 最稳；
+    // 菜单项再用原生 click 触发，设置窗口会作为独立窗口打开。
+    function openWbsHostSettings(kind) {
+      var labels = {
+        mcp: ['MCP', '连接器', '智能体'],
+        skills: ['技能', '智能体'],
+        systemPrompt: ['规则', '个性化', '记忆与进化'],
+        tools: ['智能体', '工具'],
+      };
+      var targets = labels[kind] || [];
+      var stale = ['.wbs-root', '.wbs-session-usage-popover', '.wbs-usage-slider-config', '.wbs-usage-model-menu', '.wbs-usage-launcher'];
+      var ignored = function (node) {
+        for (var i = 0; i < stale.length; i++) {
+          if (node.closest && node.closest(stale[i])) return true;
+        }
+        return false;
+      };
+      var fire = function (node) {
+        if (!node) return false;
+        var rect = node.getBoundingClientRect();
+        var opts = {
+          bubbles: true, cancelable: true, view: window, button: 0, buttons: 1,
+          clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+        };
+        var types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'];
+        for (var i = 0; i < types.length; i++) {
+          var event;
+          try { event = new PointerEvent(types[i], opts); } catch (_) { event = new MouseEvent(types[i], opts); }
+          try { node.dispatchEvent(event); } catch (_) {}
+        }
+        return true;
+      };
+      var fiberOf = function (node) {
+        if (!node) return null;
+        var names = Object.keys(node);
+        for (var i = 0; i < names.length; i++) {
+          if (names[i].indexOf('__reactFiber$') === 0) return node[names[i]];
+        }
+        return null;
+      };
+      var textOf = function (node) {
+        return String(node && node.textContent || '').replace(/\s+/g, ' ').trim();
+      };
+      var exactByText = function (words) {
+        var nodes = document.querySelectorAll('button,[role="button"],[role="tab"],[role="menuitem"],a,div,span');
+        for (var i = 0; i < nodes.length; i++) {
+          var node = nodes[i];
+          if (ignored(node)) continue;
+          var rect = node.getBoundingClientRect();
+          if (!rect.width || !rect.height) continue;
+          if (node.tagName !== 'BUTTON' && node.tagName !== 'A' &&
+            !/nav|item|menu|tab|link|entry|cell/i.test(String(node.className || ''))) continue;
+          var text = textOf(node);
+          for (var w = 0; w < words.length; w++) {
+            if (text === words[w] || text.indexOf(words[w] + '设置') === 0) {
+              if (fire(node)) return true;
+            }
+          }
+        }
+        return false;
+      };
+      var settingsOpen = function () {
+        if (document.querySelector('.settings-window-close, .settings, [class*="settings-page"], [class*="settings-container"], [data-testid*="settings"]')) return true;
+        var inputs = document.querySelectorAll('input[placeholder]');
+        for (var i = 0; i < inputs.length; i++) {
+          if (/搜索设置/.test(String(inputs[i].getAttribute('placeholder') || ''))) return true;
+        }
+        return false;
+      };
+      var openUserMenu = function () {
+        var trigger = document.querySelector('.user-menu-trigger');
+        if (!trigger) return false;
+        var fiber = fiberOf(trigger);
+        var hops = 0;
+        while (fiber && hops++ < 40) {
+          var props = fiber.memoizedProps;
+          if (props && typeof props.onOpenChange === 'function') {
+            props.onOpenChange(true);
+            return true;
+          }
+          fiber = fiber.return;
+        }
+        fire(trigger);
+        return true;
+      };
+      var clickSettingsItem = function () {
+        var items = document.querySelectorAll('.user-menu-item');
+        for (var i = 0; i < items.length; i++) {
+          if (textOf(items[i]).indexOf('设置') === 0) {
+            if (typeof items[i].click === 'function') items[i].click();
+            else fire(items[i]);
+            return true;
+          }
+        }
+        return false;
+      };
+      var switchTab = function () {
+        if (!targets.length) return;
+        exactByText(targets);
+      };
+      if (settingsOpen()) {
+        switchTab();
+        return;
+      }
+      if (clickSettingsItem()) return;
+      if (!openUserMenu()) return;
+      setTimeout(function () {
+        if (!clickSettingsItem()) setTimeout(clickSettingsItem, 260);
+      }, 420);
+    }
+    // 上下文明细只保留分类占比；整块可以折叠，不再展开单项说明。
+    function applyUsageLegendCollapse(hero) {
+      if (!hero) return;
+      var legend = hero.querySelector('.wbs-session-usage-legend');
+      var toggle = hero.querySelector('.wbs-session-usage-legend-toggle');
+      var collapsed = !!conversationUsage.legendCollapsed;
+      if (legend) legend.hidden = collapsed;
+      if (toggle) {
+        toggle.hidden = !legend || !legend.children.length;
+        toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+        toggle.classList.toggle('is-collapsed', collapsed);
+      }
+    }
+    // 上下文明细：堆叠条 + 圆点图例，五项占比按总占比等比拆分。
+    function renderUsageContextBreakdown(popover, metrics) {
+      var hero = usageSection(popover, 'context');
+      if (!hero) return;
+      var legend = hero.querySelector('.wbs-session-usage-legend');
+      if (!legend) return;
+      var parts = (metrics.breakdownParts || []).filter(function (part) { return part.value > 0; })
+        .slice()
+        .sort(function (a, b) { return b.value - a.value; });
+      var total = parts.reduce(function (sum, part) { return sum + part.value; }, 0);
+      var pct = metrics.contextPct === null ? (total > 0 ? 100 : 0) : metrics.contextPct;
+      var percents = usageDistributePercents(parts.map(function (part) { return part.value; }), pct);
+      // 读数没变就不重建图例，避免每秒刷新时圆点和文字闪一下。
+      var key = parts.map(function (part) { return part.key + ':' + part.value; }).join(',') + '|' + pct;
+      if (hero.getAttribute('data-legend-key') === key) {
+        applyUsageLegendCollapse(hero);
+        return;
+      }
+      hero.setAttribute('data-legend-key', key);
+      legend.textContent = '';
+      if (!parts.length) {
+        applyUsageLegendCollapse(hero);
+        return;
+      }
+      parts.forEach(function (part, index) {
+        var percent = percents[index] || 0;
+        var item = el('div', 'wbs-session-usage-legend-item');
+        var dot = el('i', 'wbs-session-usage-legend-dot');
+        dot.style.background = usageSeriesColor(part.key, index);
+        item.appendChild(dot);
+        item.appendChild(el('span', 'wbs-session-usage-legend-label', part.label));
+        // 分类名后面补一列 token 绝对值，读起来就是「圆点 → 分类 → 数量 → 占比」。
+        item.appendChild(el('span', 'wbs-session-usage-legend-value', formatUsageTokens(part.value)));
+        item.appendChild(el('span', 'wbs-session-usage-legend-pct', formatUsagePercent(percent)));
+        legend.appendChild(item);
+      });
+      applyUsageLegendCollapse(hero);
+    }
+    function usageWindowLabel(length) {
+      var value = usageNumber(length);
+      if (value >= 1000000) return (Math.round(value / 100000) / 10) + 'M';
+      return Math.round(value / 1000) + 'K';
+    }
+    // 宿主回包有延迟，滑条提交后的一小段时间内以本地草稿为准。
+    // 否则轮询先读到旧值会把滑条拽回去，随后宿主再追上来又跳一次。
+    var USAGE_SLIDER_DRAFT_MS = 6000;
+    function usageSliderDraft(kind) {
+      return conversationUsage.sliderDraft ? conversationUsage.sliderDraft[kind] : null;
+    }
+    function setUsageSliderDraft(kind, value, index, label) {
+      var now = Date.now();
+      var draft = {
+        value: value,
+        index: index,
+        label: label || '',
+        startedAt: now,
+        at: now,
+        attempts: 0,
+      };
+      conversationUsage.sliderDraft[kind] = draft;
+      return draft;
+    }
+    function clearUsageSliderDraft(kind, draft) {
+      if (!conversationUsage.sliderDraft) return;
+      if (!draft || conversationUsage.sliderDraft[kind] === draft) conversationUsage.sliderDraft[kind] = null;
+    }
+    function usageSliderDraftActive(kind, draft) {
+      if (!draft) return false;
+      if (conversationUsage.draggingSlider === kind) return true;
+      return Date.now() - draft.startedAt < USAGE_SLIDER_DRAFT_MS;
+    }
+    // 上下文窗口：一条从最小到最大的拖动进度条，改哪边都和宿主选择器同步。
+    // 新建对话时宿主还没吐出档位表（lengths 为空），这时也要按当前窗口长度
+    // 显示成一条锁住的滑条：模型只有一档窗口，不代表这块没有内容。
+    function renderUsageContextSelector(popover, official) {
+      var host = popover.querySelector('.wbs-session-usage-ctx');
+      if (!host) return;
+      var lengths = official && official.lengths ? official.lengths.slice() : [];
+      lengths.sort(function (a, b) { return usageNumber(a) - usageNumber(b); });
+      var sliderOff = wbsUsagePlacement('contextSlider') === 'off';
+      var input = host.querySelector('.wbs-session-usage-slider-input');
+      var valueNode = host.querySelector('.wbs-session-usage-slider-value');
+      if (!lengths.length) {
+        var fallbackLength = usageNumber(official && (official.selectedLength || official.limit));
+        if (fallbackLength > 0) lengths = [fallbackLength];
+      }
+      host.setAttribute('data-has-options', lengths.length ? '1' : '0');
+      host.hidden = sliderOff && !conversationUsage.configuring;
+      if (!lengths.length) {
+        // 连窗口长度都拿不到：留一行「—」的只读滑条占位，不留一条空白。
+        if (valueNode) valueNode.textContent = '—';
+        if (input) {
+          input.disabled = true;
+          input.setAttribute('data-locked', '1');
+          input.min = '0';
+          input.max = '1';
+          input.value = '0';
+          input.setAttribute('aria-valuetext', '上下文窗口未知');
+          syncUsageSliderRail(host, input, 1, 0, true, false);
+        }
+        return;
+      }
+      // 刚换模型：宿主还在重配档位表，这一拍忽略上一个模型的草稿值。
+      if (Date.now() - usageNumber(conversationUsage.modelSwitchAt) < 1200) clearUsageSliderDraft('context');
+      var selected = usageNumber(official.selectedLength);
+      var index = lengths.indexOf(selected);
+      if (index < 0) index = lengths.length - 1;
+      var locked = lengths.length <= 1;
+      if (locked) index = lengths.length - 1;
+      // 拖动或刚提交时以本地草稿为准；宿主回读到同一个值才解除占位。
+      // 宿主重配期间 lengths 可能短暂只剩一项，这时不能清草稿，否则会回跳到旧档。
+      var draft = usageSliderDraft('context');
+      var draftActive = draft && usageSliderDraftActive('context', draft);
+      if (draft && !locked && draftActive) {
+        var draftIndex = lengths.indexOf(usageNumber(draft.value));
+        if (draftIndex >= 0) {
+          index = draftIndex;
+        } else {
+          // 模型换了、档位表里已没有这个值，不能再拿旧值去写宿主。
+          clearUsageSliderDraft('context', draft);
+        }
+      } else if (draft && !draftActive) {
+        clearUsageSliderDraft('context', draft);
+      }
+      // input / valueNode 已在函数开头取过，这里直接复用（不重复 querySelector）。
+      if (valueNode) valueNode.textContent = usageWindowLabel(lengths[index]);
+      if (input) {
+        input.disabled = locked || !!conversationUsage.configuring;
+        input.setAttribute('data-locked', locked ? '1' : '0');
+        input.min = '0';
+        input.max = String(lengths.length > 1 ? lengths.length - 1 : 1);
+        input.value = String(lengths.length > 1 ? index : 1);
+        input.setAttribute('aria-valuetext', '上下文窗口 ' + usageWindowLabel(lengths[index]));
+        syncUsageSliderRail(host, input, lengths.length, index, locked, false);
+      }
+    }
+    // 思考强度：一条拖动进度条，最左是「无」，之后按模型档位排开。
+    // 单档模型没有可选项，滑条固定在最右并置灰。
+    function renderUsageThinking(popover, official) {
+      var section = usageSection(popover, 'thinking');
+      if (!section) return;
+      // 思考强度只留一个开关（thinkingSlider）：旧版本另有 thinking 这个重复项，
+      // 两个 key 管同一块节点，显示内容里就会重复出现两行。
+      var hidden = !official || !official.supportsThinking || wbsUsagePlacement('thinkingSlider') === 'off';
+      section.setAttribute('data-has-options', hidden ? '0' : '1');
+      setUsageSectionHidden(popover, 'thinking', hidden);
+      if (hidden) return;
+      // 换模型的同一拍里旧强度已无意义，先清掉再按新模型的档位排布。
+      if (Date.now() - usageNumber(conversationUsage.modelSwitchAt) < 1200) clearUsageSliderDraft('thinking');
+      var plan = usageThinkStops(official);
+      var stops = plan.stops;
+      var locked = plan.locked;
+      var index = locked ? stops.length - 1 : usageThinkIndex(official, stops);
+      // 思考强度同样用本地草稿顶住宿主回包，快速拖动时不再回跳。
+      var draft = usageSliderDraft('thinking');
+      var draftActive = draft && usageSliderDraftActive('thinking', draft);
+      if (draft && !locked && draftActive) {
+        var draftFound = false;
+        for (var d = 0; d < stops.length; d++) {
+          if (stops[d].value === draft.value) { index = d; draftFound = true; break; }
+        }
+        if (!draftFound) clearUsageSliderDraft('thinking', draft);
+      } else if (draft && !draftActive) {
+        clearUsageSliderDraft('thinking', draft);
+      }
+      var host = section.querySelector('.wbs-session-usage-slider');
+      var input = section.querySelector('.wbs-session-usage-slider-input');
+      var valueNode = section.querySelector('.wbs-session-usage-slider-value');
+      if (valueNode) valueNode.textContent = stops[index] ? stops[index].label : '';
+      if (input) {
+        input.disabled = locked || !!conversationUsage.configuring;
+        input.setAttribute('data-locked', locked ? '1' : '0');
+        input.min = '0';
+        input.max = String(stops.length > 1 ? stops.length - 1 : 1);
+        input.value = String(stops.length > 1 ? index : 1);
+        input.setAttribute('aria-valuetext', stops[index] ? stops[index].label : '');
+        syncUsageSliderRail(host, input, stops.length, index, locked, true);
+      }
+    }
+    // 模型选择：自绘下拉，列表按用户选择次数排序；删除只做本地隐藏，
+    // 官方新增的模型会自动出现，删除过的可在「已删除」里加回来。
+    var USAGE_MODEL_STATE_KEY = 'wbs-usage-model-state-v1';
+    function readUsageModelState() {
+      var state = { counts: {}, removed: {} };
+      var raw = null;
+      try { raw = JSON.parse(localStorage.getItem(USAGE_MODEL_STATE_KEY) || 'null'); } catch (_) { raw = null; }
+      if (raw && typeof raw === 'object') {
+        var id;
+        if (raw.counts && typeof raw.counts === 'object') {
+          for (id in raw.counts) {
+            if (!Object.prototype.hasOwnProperty.call(raw.counts, id)) continue;
+            var count = usageNumber(raw.counts[id]);
+            if (count > 0) state.counts[id] = count;
+          }
+        }
+        if (raw.removed && typeof raw.removed === 'object') {
+          for (id in raw.removed) {
+            if (Object.prototype.hasOwnProperty.call(raw.removed, id) && raw.removed[id]) state.removed[id] = 1;
+          }
+        }
+      }
+      return state;
+    }
+    function writeUsageModelState(state) {
+      try { localStorage.setItem(USAGE_MODEL_STATE_KEY, JSON.stringify(state)); } catch (_) {}
+    }
+    // 可见列表 = 官方选项去掉用户删除的；按使用次数降序，同次数保持官方顺序。
+    // 同一个 id 只出现一次（多 provider 会把同一模型报两遍，重复项看着就像列表错了）。
+    function usageModelChoices(options) {
+      var saved = readUsageModelState();
+      var all = [];
+      var seen = Object.create(null);
+      for (var i = 0; i < options.length; i++) {
+        var item = options[i];
+        if (!item || !item.id) continue;
+        var idText = String(item.id);
+        if (seen[idText]) continue;
+        seen[idText] = 1;
+        all.push({ item: item, index: i, count: usageNumber(saved.counts[idText]), removed: !!saved.removed[idText] });
+      }
+      var visible = all.filter(function (entry) { return !entry.removed; });
+      visible.sort(function (a, b) { return (b.count - a.count) || (a.index - b.index); });
+      return {
+        visible: visible,
+        removed: all.filter(function (entry) { return entry.removed; }),
+        counts: saved.counts,
+      };
+    }
+    // 切模型只走宿主真实通道：优先官方桥里包装好的 onModelChange（会带上思考档位），
+    // 它缺失时退回 model.onChange，保证列表里的每一行都真的能点动。
+    function usageSwitchModelTo(nextId) {
+      var official = conversationUsage.modelOfficial;
+      if (official && typeof official.onModelChange === 'function') {
+        official.onModelChange(nextId);
+        return true;
+      }
+      var bridge = usageProviderBridge();
+      var model = bridge && bridge.model;
+      if (!model || typeof model.onChange !== 'function') return false;
+      var selected = model.selectedModel || model.selected || model.currentModel || model.current || {};
+      var options = model.options || model.models || model.availableModels || model.modelOptions || [];
+      if (Array.isArray(options)) options = options.slice(); else options = [];
+      var nextOption = null;
+      for (var i = 0; i < options.length; i++) {
+        if (options[i] && String(options[i].id) === String(nextId)) { nextOption = options[i]; break; }
+      }
+      var supportsThinking = !!(nextOption && nextOption.supportsReasoning);
+      var isThinking = supportsThinking ? selected.isThinking !== false : false;
+      var effort = String(selected.reasoningEffort || '');
+      if (!supportsThinking) effort = '';
+      model.onChange({ id: String(nextId), isThinking: isThinking, reasoningEffort: effort });
+      return true;
+    }
+    // 同一会话内观察到的模型变化记一次使用；切会话只重置基准，不计数。
+    function noteUsageModelChange(official) {
+      var id = official && official.modelId ? String(official.modelId) : '';
+      if (!id) return;
+      var sessionId = String(conversationUsage.surface && conversationUsage.surface.id || '');
+      if (conversationUsage.lastModelSession !== sessionId) {
+        conversationUsage.lastModelSession = sessionId;
+        conversationUsage.lastModelId = id;
+        return;
+      }
+      if (conversationUsage.lastModelId === id) return;
+      conversationUsage.lastModelId = id;
+      var saved = readUsageModelState();
+      saved.counts[id] = usageNumber(saved.counts[id]) + 1;
+      writeUsageModelState(saved);
+    }
+    function closeUsageModelMenu() {
+      var menu = conversationUsage.modelMenu;
+      if (!menu) return;
+      menu.hidden = true;
+      var trigger = conversationUsage.popover && conversationUsage.popover.querySelector('.wbs-session-usage-model-trigger');
+      if (trigger) trigger.setAttribute('aria-expanded', 'false');
+    }
+    function openUsageModelMenu() {
+      var menu = conversationUsage.modelMenu;
+      var official = conversationUsage.modelOfficial;
+      if (!menu || !official || !(official.modelOptions || []).length) return;
+      menu.hidden = false;
+      menu.removeAttribute('data-sig');
+      renderUsageModelMenu(true);
+      var trigger = conversationUsage.popover && conversationUsage.popover.querySelector('.wbs-session-usage-model-trigger');
+      if (trigger) trigger.setAttribute('aria-expanded', 'true');
+    }
+    // 菜单里的每一行：官方图标、完整名称、倍率（折扣期显示折后价）、选中对勾，
+    // 右侧是删除或恢复按钮。使用次数只用来排序，不再显示成「N 次」。
+    // 名称下面那行是折扣倒计时：与消息卡的模型表同一口径（进入前 / 折扣中两种说法）。
+    function usageModelMenuRow(entry, active, removed) {
+      var name = String(entry.item.name || entry.item.id);
+      var row = el('div', 'wbs-usage-model-row' + (active ? ' is-active' : ''));
+      var pick = el('button', 'wbs-usage-model-pick');
+      pick.type = 'button';
+      pick.setAttribute('data-usage-model-pick', entry.item.id);
+      pick.setAttribute('role', 'option');
+      pick.setAttribute('aria-selected', active ? 'true' : 'false');
+      pick.setAttribute('aria-label', (removed ? '恢复 ' : '切换 ') + name);
+      var info = usageModelRowInfo({ modelId: entry.item.id, modelName: name, option: entry.item.option || null });
+      var glyph = el('span', 'wbs-usage-model-pick-glyph');
+      glyph.innerHTML = info.icon;
+      pick.appendChild(glyph);
+      var body = el('span', 'wbs-usage-model-pick-body');
+      var nameNode = el('span', 'wbs-usage-model-pick-name', name);
+      nameNode.title = name;
+      body.appendChild(nameNode);
+      if (info.note) {
+        var note = el('span', 'wbs-usage-model-pick-note');
+        note.setAttribute('data-wbs-model-note', entry.item.id);
+        note.textContent = info.note;
+        // 单行省略，完整倒计时留在 title 里（长名称不再把行撑成三行）。
+        note.title = info.note;
+        body.appendChild(note);
+      }
+      pick.appendChild(body);
+      var rateText = usageModelRateText(info.meta, { rate: info.rate });
+      if (rateText) {
+        var rateChip = el('span', 'wbs-usage-model-pick-rate', rateText);
+        rateChip.setAttribute('title', info.note || ('倍率 ' + rateText));
+        if (info.discount && info.discount.active) rateChip.classList.add('is-discount');
+        if (info.rateSource === 'reference') rateChip.classList.add('is-reference');
+        pick.appendChild(rateChip);
+      }
+      var modelCheck = el('i', 'wbs-usage-model-check');
+      modelCheck.innerHTML = usageIcon('check');
+      pick.appendChild(modelCheck);
+      row.appendChild(pick);
+      var action = el('button', removed ? 'wbs-usage-model-add' : 'wbs-usage-model-del');
+      action.innerHTML = usageIcon(removed ? 'plus' : 'trash-2');
+      action.type = 'button';
+      action.title = removed ? '恢复模型' : '删除模型';
+      action.setAttribute('aria-label', (removed ? '恢复 ' : '删除 ') + name);
+      action.setAttribute(removed ? 'data-usage-model-add' : 'data-usage-model-del', entry.item.id);
+      row.appendChild(action);
+      return row;
+    }
+    function renderUsageModelMenu(force) {
+      var menu = conversationUsage.modelMenu;
+      var official = conversationUsage.modelOfficial;
+      if (!menu || menu.hidden || !official) return;
+      var choices = usageModelChoices(official.modelOptions || []);
+      var activeId = String(official.modelId || '');
+      var sigParts = [activeId];
+      choices.visible.concat(choices.removed).forEach(function (entry) {
+        sigParts.push(entry.item.id + ':' + entry.count + ':' + (entry.removed ? 1 : 0));
+      });
+      var sig = sigParts.join('|');
+      if (!force && menu.getAttribute('data-sig') === sig) return;
+      menu.setAttribute('data-sig', sig);
+      menu.textContent = '';
+      // 行渲染出任何意外都不能让菜单停在「已展开但没定位」的状态：
+      // 那一版菜单只是个挂在 body 末尾的 div，定不到坐标就跑到视口外。
+      try {
+        choices.visible.forEach(function (entry) {
+          menu.appendChild(usageModelMenuRow(entry, entry.item.id === activeId, false));
+        });
+        if (!choices.visible.length) menu.appendChild(el('div', 'wbs-usage-model-empty', '没有可用模型'));
+        if (choices.removed.length) {
+          menu.appendChild(el('div', 'wbs-usage-model-group', '已删除'));
+          choices.removed.forEach(function (entry) {
+            menu.appendChild(usageModelMenuRow(entry, entry.item.id === activeId, true));
+          });
+        }
+      } finally {
+        positionUsageModelMenu();
+      }
+    }
+    function positionUsageModelMenu() {
+      var menu = conversationUsage.modelMenu;
+      var popover = conversationUsage.popover;
+      var trigger = popover && popover.querySelector('.wbs-session-usage-model-trigger');
+      if (!menu || menu.hidden || !trigger) return;
+      var computed = window.getComputedStyle(popover);
+      var vars = ['--wbs-usage-surface', '--wbs-usage-border-subtle', '--wbs-usage-text',
+        '--wbs-usage-text-secondary', '--wbs-usage-text-tertiary', '--wbs-usage-shadow-panel',
+        '--wbs-usage-accent', '--wbs-usage-accent-soft'];
+      for (var v = 0; v < vars.length; v++) {
+        var value = computed.getPropertyValue(vars[v]);
+        if (value) menu.style.setProperty(vars[v], value);
+      }
+      var rect = trigger.getBoundingClientRect();
+      // 200px 的宽度会把「DeepSeek-V4.1-Flash」这类名称折成三四行，21 个模型要滚很久。
+      // 下拉比触发条更宽一点（整块浮层只有 240），再按视口收口。
+      var width = Math.min(Math.max(300, Math.round(rect.width) + 120), 360, Math.max(200, window.innerWidth - 24));
+      menu.style.width = width + 'px';
+      var maxHeight = Math.max(160, Math.min(360, Math.round(window.innerHeight * 0.6)));
+      menu.style.maxHeight = maxHeight + 'px';
+      menu.style.overflow = 'auto';
+      var height = Math.min(menu.offsetHeight || 200, maxHeight);
+      // 右边界对齐触发条右侧：贴屏幕右边时菜单往左展开，但不会整块盖住小窗。
+      var left = Math.round(rect.left);
+      if (left + width > window.innerWidth - 8) left = Math.round(rect.right) - width;
+      left = Math.max(8, Math.min(left, window.innerWidth - width - 8));
+      // 小窗贴着输入框，菜单默认向上展开；上面放不下才翻到下方。
+      var top = Math.round(rect.top - height - 6);
+      if (top < 8) top = Math.max(8, Math.min(Math.round(rect.bottom + 6), window.innerHeight - height - 8));
+      menu.style.left = left + 'px';
+      menu.style.top = top + 'px';
+    }
+    function renderUsageModelSelector(popover, official) {
+      var section = popover && popover.querySelector('[data-usage-module="model"]');
+      if (!section) return;
+      var options = official && official.modelOptions || [];
+      // 「显示内容 → 模型选择」可以关掉；关掉后整行收起，列表也不再挂在 body 上。
+      var off = wbsUsagePlacement('models') === 'off';
+      section.hidden = off || !official;
+      conversationUsage.modelOfficial = official || null;
+      if (section.hidden) {
+        closeUsageModelMenu();
+        return;
+      }
+      var trigger = section.querySelector('.wbs-session-usage-model-trigger');
+      if (!trigger) return;
+      noteUsageModelChange(official);
+      var name = String(official && official.modelName || '');
+      var nameNode = trigger.querySelector('.wbs-session-usage-model-name');
+      if (nameNode && nameNode.textContent !== (name || '选择模型')) nameNode.textContent = name || '选择模型';
+      trigger.setAttribute('aria-expanded', conversationUsage.modelMenu && !conversationUsage.modelMenu.hidden ? 'true' : 'false');
+      // 没有可选列表时保留当前模型名（只读），不要整行消失让人不知道现在用的是哪个。
+      trigger.disabled = !!conversationUsage.configuring || !options.length;
+      trigger.title = !options.length ? '当前会话没有可选模型列表' : name;
+      section.title = name;
+      if (!options.length) closeUsageModelMenu();
+      if (conversationUsage.modelMenu && !conversationUsage.modelMenu.hidden) renderUsageModelMenu(false);
+    }
+    // 官方选择器/开关改完之后回读一次，保证两边同步，不乐观改写。
+    function syncUsageOfficialViews(delay) {
+      setBuildTimeout(function () {
+        if (!alive) return;
+        if (conversationUsage.popover && !conversationUsage.popover.hidden) {
+          renderUsageOverlaySections(conversationUsage.state);
+        }
+        renderConversationUsage(conversationUsage.state);
+      }, delay || 300);
+    }
+    function renderUsageModelTable(popover, state) {
+      var models = state && state.models || [];
+      // 至少有一个模型就展示明细：这里要能直接看到「哪个模型 × 几次」。
+      var hidden = wbsUsagePlacement('models') === 'off' || models.length === 0;
+      var head = popover && popover.querySelector('.wbs-session-usage-detail-head');
+      var body = popover && popover.querySelector('.wbs-session-usage-detail-body');
+      if (head) head.hidden = hidden;
+      if (body) body.hidden = hidden;
+      if (!body) return;
+      // 先用轻量字段拼签名，没变化就不重建行节点。
+      var sortedModels = models.slice().sort(function (a, b) { return b.tokens - a.tokens; });
+      var modelKeys = [];
+      for (var m = 0; m < sortedModels.length; m++) {
+        var item = sortedModels[m];
+        modelKeys.push(item.modelName + ':' + item.calls + ':' + item.tokens + ':' + item.credit + ':' + (item.creditKnown ? 1 : 0));
+      }
+      var modelSig = hidden ? 'hidden' : modelKeys.join('|');
+      if (body.getAttribute('data-model-sig') === modelSig) return;
+      body.setAttribute('data-model-sig', modelSig);
+      body.textContent = '';
+      if (hidden) return;
       var rows = usageDetailRows(state);
       for (var i = 0; i < rows.length; i++) body.appendChild(rows[i]);
-      applyI18n(summary);
-      applyI18n(popover);
-      positionConversationUsage();
-      positionUsagePopover();
     }
-    function ensureUsageNodes(surface) {
-      if (!conversationUsage.summary) {
-        var summary = el('div', 'wbs-session-usage-summary');
-        summary.id = 'wbs-session-usage-summary';
-        summary.tabIndex = 0;
-        summary.setAttribute('role', 'group');
-        summary.setAttribute('aria-label', '本会话用量');
-        summary.setAttribute('aria-describedby', 'wbs-session-usage-popover');
-        summary.appendChild(el('div', 'wbs-session-usage-main'));
+    // 进度条按分解着色：每段占窗口的百分比，剩余部分留灰底，读法与官方面板一致。
+    function renderUsageHeroBar(metrics) {
+      var popover = conversationUsage.popover;
+      if (!popover) return;
+      var hero = popover.querySelector('[data-usage-section="context"]');
+      if (!hero) return;
+      var bar = hero.querySelector('.wbs-session-usage-hero-bar');
+      if (!bar) return;
+      bar.setAttribute('role', 'progressbar');
+      bar.setAttribute('aria-label', '上下文占用');
+      bar.setAttribute('aria-valuemin', '0');
+      bar.setAttribute('aria-valuemax', '100');
+      if (metrics.contextPct !== null) {
+        bar.setAttribute('aria-valuenow', String(Math.round(metrics.contextPct)));
+        bar.setAttribute('aria-valuetext', formatUsagePercent(metrics.contextPct));
+      } else {
+        bar.removeAttribute('aria-valuenow');
+        bar.setAttribute('aria-valuetext', '未知');
+      }
+      var parts = (metrics.breakdownParts || []).filter(function (part) { return part.value > 0; })
+        .slice()
+        .sort(function (a, b) { return b.value - a.value; });
+      var total = parts.reduce(function (sum, part) { return sum + part.value; }, 0);
+      var pct = metrics.contextPct === null ? (total > 0 ? 100 : 0) : metrics.contextPct;
+      var percents = usageDistributePercents(parts.map(function (part) { return part.value; }), pct);
+      var barKey = parts.map(function (part) { return part.key + ':' + part.value; }).join(',') + '|' + pct + '|' + (metrics.contextPct || 0);
+      if (bar.getAttribute('data-bar-key') === barKey) return;
+      bar.setAttribute('data-bar-key', barKey);
+      bar.textContent = '';
+      if (!(parts.length && total > 0)) {
+        var fill = el('i', 'wbs-session-usage-hero-bar-fill');
+        fill.style.width = Math.max(0, Math.min(100, metrics.contextPct || 0)) + '%';
+        bar.appendChild(fill);
+        return;
+      }
+      parts.forEach(function (part, index) {
+        var seg = el('i', 'wbs-session-usage-hero-bar-seg');
+        // 每段宽度就是它在整窗里的占比，合计等于顶部百分比，永远不会溢出。
+        seg.style.width = Math.max(0.4, percents[index] || 0) + '%';
+        seg.style.background = usageSeriesColor(part.key, index);
+        bar.appendChild(seg);
+      });
+    }
+    function renderUsageOverlaySections(state) {
+      var popover = conversationUsage.popover;
+      if (!popover || popover.hidden) return;
+      var metrics = conversationUsage.metrics || buildUsageMetrics(state);
+      conversationUsage.metrics = metrics;
+      updateUsageLiveText();
+      renderUsageContextHero(state, metrics);
+      renderUsageContextBreakdown(popover, metrics);
+      renderUsageHeroBar(metrics);
+      renderUsageContextSelector(popover, metrics.official);
+      renderUsageModelSelector(popover, metrics.official);
+      renderUsageThinking(popover, metrics.official);
+      applyUsageLayout();
+      applyUsageSliderVisibility();
+      // 分组卡里没有任何可见内容时整卡收起，避免只留一圈空边框。
+      var controlsCard = popover.querySelector('.wbs-session-usage-controls');
+      if (controlsCard) {
+        var ctxHost = popover.querySelector('.wbs-session-usage-ctx');
+        var thinkBlock = popover.querySelector('.wbs-session-usage-think');
+        controlsCard.hidden = (!ctxHost || ctxHost.hidden) && (!thinkBlock || thinkBlock.hidden);
+      }
+      applyUsageOverlayBudget(state);
+      keepUsagePopoverInView();
+    }
+    // 高度预算：先收图例，再收模型明细并换成一行汇总，最后收缓存条；
+    // 任何视口下浮层内部都不出现纵向滚动条。
+    function applyUsageOverlayBudget(state) {
+      var popover = conversationUsage.popover;
+      if (!popover) return;
+      var head = popover.querySelector('.wbs-session-usage-detail-head');
+      var body = popover.querySelector('.wbs-session-usage-detail-body');
+      var line = popover.querySelector('.wbs-session-usage-models-line');
+      var legend = popover.querySelector('.wbs-session-usage-legend');
+      var headHidden = head ? head.hidden : true;
+      var bodyHidden = body ? body.hidden : true;
+      // 判断高度时先把三块强制展开量一次，否则收起后越量越小，明细会反复闪。
+      if (head) head.hidden = false;
+      if (body) body.hidden = false;
+      if (legend) legend.hidden = false;
+      if (line) line.hidden = true;
+      var budget = parseFloat(popover.style.maxHeight) || 0;
+      var over = budget > 0 && (popover.scrollHeight || 0) > budget;
+      // 第一档：图例最占高度，先收。
+      if (over && legend) legend.hidden = true;
+      over = budget > 0 && (popover.scrollHeight || 0) > budget;
+      // 第二档：明细表让位给一行「模型 N 个 · Token X」。
+      if (over) {
+        if (head) head.hidden = true;
+        if (body) body.hidden = true;
+        if (line && state && state.models && state.models.length) {
+          line.hidden = false;
+          // 复原旧口径：单模型写「模型名 × 次数」，多模型写「N 个模型 · N 次」。
+          var modelCalls = usageNumber(state.calls);
+          var modelLabel = state.models.length === 1
+            ? state.models[0].modelName + ' × ' + state.models[0].calls
+            : state.models.length + ' 个模型，' + modelCalls + ' 次';
+          line.textContent = modelLabel + '，Token ' + formatUsageTokens(usageNumber(state.tokens));
+        }
+      } else {
+        if (head) head.hidden = headHidden;
+        if (body) body.hidden = bodyHidden;
+      }
+      over = budget > 0 && (popover.scrollHeight || 0) > budget;
+      // 预算测量期间会强制展开图例，量完必须恢复用户手动折叠的状态。
+      if (legend) legend.hidden = over || !!conversationUsage.legendCollapsed;
+    }
+    // 会话用量入口：输入工具条里「上下文」左侧的机器人图标。
+    // 折叠小窗与拖拽落点全部移除，指标只在浮层里出现一份，屏幕不再被常驻卡片占住。
+    function usageSummaryHost() {
+      return document.querySelector('.conversation-input-area__input-stack') ||
+        document.querySelector('.conversation-input-area') ||
+        document.querySelector('.conversation-input');
+    }
+    // 宿主新版工具条是 .cr-input-toolbar__right；老布局退回兼容层的查找结果。
+    function usageToolbarHost() {
+      var modern = document.querySelector('.cr-input-toolbar__right');
+      if (modern) {
+        var rect = modern.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) return modern;
+      }
+      var compat = WBS_COMPAT && typeof WBS_COMPAT.findComposerToolbar === 'function'
+        ? WBS_COMPAT.findComposerToolbar(document) : null;
+      return compat && compat.element ? compat.element : null;
+    }
+    // 「上下文」触发器就是落点：机器人图标必须排在它左边。
+    function usageContextSlot(toolbar) {
+      if (!toolbar || !toolbar.querySelector) return null;
+      return toolbar.querySelector('.cr-context-usage-tooltip-trigger,.cr-context-usage,[data-cr-context-usage]');
+    }
+    // Lucide 0.544.0（ISC / Feather MIT，见 NOTICE）：只内嵌用到的 SVG path，不加载外部资源。
+    var USAGE_ICONS = {
+      bot: '<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>',
+      'settings-2': '<path d="M14 17H5"/><path d="M19 7h-9"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/>',
+      pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>',
+      copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+      check: '<path d="M20 6 9 17l-5-5"/>',
+      x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+      'grip-vertical': '<circle cx="9" cy="12" r="1"/><circle cx="9" cy="5" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="19" r="1"/>',
+      sparkles: '<path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><path d="M20 2v4"/><path d="M22 4h-4"/><circle cx="4" cy="20" r="2"/>',
+      plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
+      'eye-off': '<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/>',
+      'trash-2': '<path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+    };
+    function usageIcon(name, className) {
+      return '<svg class="lucide lucide-' + name + (className ? ' ' + className : '') + '" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (USAGE_ICONS[name] || '') + '</svg>';
+    }
+    var USAGE_ROBOT_SVG = usageIcon('bot');
+    function buildUsageLauncher() {
+      var launcher = el('button', 'wbs-usage-launcher');
+      launcher.type = 'button';
+      launcher.title = 'daddy小窗';
+      launcher.setAttribute('aria-label', 'daddy小窗');
+      launcher.setAttribute('aria-haspopup', 'true');
+      launcher.setAttribute('aria-controls', 'wbs-session-usage-popover');
+      launcher.setAttribute('aria-expanded', 'false');
+      // 外层容器才是可聚焦的那一个控件；里面的图标按钮不再单独占一个 Tab 位。
+      launcher.setAttribute('tabindex', '-1');
+      // 活动指示只有一条：容器外圈的呼吸环（见 ensureUsageLauncherLiveState）。
+      launcher.innerHTML = USAGE_ROBOT_SVG;
+      // 悬浮/点击都绑在整块容器上（见 bindUsageUnitInteractions）：
+      // 整块都可以点：焦点与悬浮都挂在容器上，不会只有图标那 17px 能点。
+      listen(launcher, 'focus', function () {
+        if (conversationUsage.restoringUsageFocus) return;
+        if (conversationUsage.openMode === 'hover') setUsageDetailOpen(true);
+      });
+      listen(launcher, 'blur', scheduleHideUsageDetail);
+      listen(launcher, 'keydown', function (event) {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        closeUsageDetail();
+      });
+      return launcher;
+    }
+    // 整块「图标 + 时间」就是一枚按钮：移入展开、点一下展开、再点固定、固定后再点关闭。
+    function bindUsageUnitInteractions(unit) {
+      if (!unit || unit.getAttribute('data-wbs-unit-wired') === '1') return;
+      unit.setAttribute('data-wbs-unit-wired', '1');
+      unit.setAttribute('role', 'button');
+      unit.setAttribute('tabindex', '0');
+      unit.setAttribute('aria-label', 'daddy小窗');
+      unit.setAttribute('aria-haspopup', 'true');
+      unit.setAttribute('aria-controls', 'wbs-session-usage-popover');
+      unit.setAttribute('aria-expanded', 'false');
+      listen(unit, 'mouseenter', function () {
+        if (conversationUsage.openMode !== 'hover' || conversationUsage.pinned) return;
+        if (conversationUsage.hoverTimer) clearTimeout(conversationUsage.hoverTimer);
+        conversationUsage.hoverTimer = setTimeout(function () {
+          conversationUsage.hoverTimer = null;
+          if (!conversationUsage.pinned) setUsageDetailOpen(true);
+        }, 120);
+      });
+      listen(unit, 'mouseleave', scheduleHideUsageDetail);
+      listen(unit, 'click', function (event) {
+        if (event && event.preventDefault) event.preventDefault();
+        // 关着就打开；已打开但没钉住就钉住；已钉住再点才关闭。
+        if (!conversationUsage.popover || conversationUsage.popover.hidden) {
+          setUsageDetailOpen(true);
+          return;
+        }
+        if (!conversationUsage.pinned) {
+          pinUsageDetail();
+          return;
+        }
+        closeUsageDetail();
+      });
+      listen(unit, 'keydown', function (event) {
+        if (event.key !== 'Enter' && event.key !== ' ' && event.key !== 'Escape') return;
+        event.preventDefault();
+        if (event.key === 'Escape') { closeUsageDetail(); return; }
+        if (!conversationUsage.pinned) pinUsageDetail();
+        else closeUsageDetail();
+      });
+    }
+    function ensureUsageLauncher() {
+      if (!conversationUsage.launcher) {
+        conversationUsage.launcher = buildUsageLauncher();
+        // 图标刚建出来时也要立刻拿到当前主题强调色，不能等下一拍轮询才换色。
+        applyUsageSliderStyle();
+      }
+      var launcher = conversationUsage.launcher;
+      var toolbar = usageToolbarHost();
+      if (!toolbar) {
+        launcher.hidden = true;
+        if (conversationUsage.launcherUnit) conversationUsage.launcherUnit.hidden = true;
+        return false;
+      }
+      var unit = ensureUsageUnit();
+      launcher.hidden = false;
+      unit.hidden = false;
+      var slot = usageContextSlot(toolbar);
+      if (slot && toolbar.contains(slot)) {
+        if (unit.parentNode !== slot.parentNode || unit.nextSibling !== slot) {
+          slot.parentNode.insertBefore(unit, slot);
+        }
+      } else if (unit.parentNode !== toolbar) {
+        toolbar.insertBefore(unit, toolbar.firstChild);
+      }
+      ensureUsageLauncherLiveState();
+      return true;
+    }
+    // 容器只为呼吸环服务：图标外面包一层 inline-flex，环绕的就是这一整块。
+    // 图标右侧的时间已经去掉——小窗里的「本轮」指标本来就是同一份计时，
+    // 工具条上再挂一枚秒表只是把同一个数字说了两遍。
+    function ensureUsageUnit() {
+      var launcher = conversationUsage.launcher;
+      var unit = conversationUsage.launcherUnit;
+      if (!unit || !unit.parentNode) {
+        // 旧版本留下的胶囊节点必须清掉，否则会一直挂在工具栏左侧。
+        var stale = document.querySelectorAll('.wbs-usage-live-badge');
+        for (var i = 0; i < stale.length; i++) {
+          if (stale[i].parentNode) stale[i].parentNode.removeChild(stale[i]);
+        }
+        unit = el('span', 'wbs-usage-unit');
+        conversationUsage.launcherUnit = unit;
+      }
+      if (launcher.parentNode !== unit) unit.insertBefore(launcher, unit.firstChild);
+      // 旧版本注入过的计时块必须清掉：新脚本不再创建它，不清就会一直挂在图标右侧。
+      var timers = document.querySelectorAll('.wbs-usage-launcher-timer');
+      for (var t = 0; t < timers.length; t++) {
+        if (timers[t].parentNode) timers[t].parentNode.removeChild(timers[t]);
+      }
+      var units = document.querySelectorAll('.wbs-usage-unit');
+      for (var u = 0; u < units.length; u++) {
+        if (units[u] !== unit && units[u].parentNode) units[u].parentNode.removeChild(units[u]);
+      }
+      // 悬浮/点击/键盘都挂在整块上：图标和呼吸环是同一个可点控件。
+      bindUsageUnitInteractions(unit);
+      unit.setAttribute('aria-expanded', conversationUsage.pinned ? 'true' : 'false');
+      return unit;
+    }
+    // 生成中只在图标外面加一圈呼吸环：不再挂秒表，计时只留在小窗的「本轮」里。
+    function ensureUsageLauncherLiveState() {
+      var unit = conversationUsage.launcherUnit;
+      if (!unit) return false;
+      if (!unit.querySelector('.wbs-usage-unit-ring')) {
+        var ring = el('i', 'wbs-usage-unit-ring');
+        ring.setAttribute('aria-hidden', 'true');
+        unit.appendChild(ring);
+      }
+      updateUsageLiveText();
+      return true;
+    }
+    // 浮层宽度可拖左边缘调整，钉住后仍然可以改宽；默认 320，窄窗按视口收。
+    var USAGE_POPOVER_MIN_WIDTH = 240;
+    var USAGE_POPOVER_MAX_WIDTH = 480;
+    var USAGE_POPOVER_WIDTH_KEY = 'wbs-usage-pop-width';
+    function usagePopoverWidth() {
+      // 调宽进行中优先用实时宽度，避免轮询把宽度读回旧值造成抽搐。
+      if (conversationUsage.liveWidth) return conversationUsage.liveWidth;
+      var saved = 0;
+      try { saved = usageNumber(localStorage.getItem(USAGE_POPOVER_WIDTH_KEY)); } catch (_) { saved = 0; }
+      var max = Math.max(240, Math.min(USAGE_POPOVER_MAX_WIDTH, window.innerWidth - 24));
+      var min = Math.min(USAGE_POPOVER_MIN_WIDTH, max);
+      if (!saved) return Math.min(300, max);
+      return Math.max(min, Math.min(saved, max));
+    }
+    // 右侧空白不够时退回右下角：贴视口右缘、底边压输入区上沿，像图里那样落右下。
+    function usageCornerRect(width) {
+      var host = usageSummaryHost();
+      var inputRect = host ? host.getBoundingClientRect() : null;
+      var viewWidth = Math.max(240, window.innerWidth);
+      var viewHeight = Math.max(240, window.innerHeight);
+      var margin = 12;
+      var gap = 10;
+      var cornerWidth = Math.max(240, Math.min(width, viewWidth - margin * 2));
+      var anchorTop = inputRect && inputRect.height > 0 ? inputRect.top : viewHeight - margin;
+      var bottom = Math.max(margin, Math.round(viewHeight - anchorTop + gap));
+      return {
+        left: Math.max(margin, Math.round(viewWidth - cornerWidth - margin)),
+        width: cornerWidth,
+        bottom: bottom,
+        maxHeight: Math.max(240, Math.round(viewHeight - bottom - margin)),
+      };
+    }
+    // 默认停靠区：会话内容列右侧的空白带，底边贴输入区上沿，不压住会话输出。
+    function usageDockRect(width) {
+      var surface = conversationUsage.surface;
+      var conversation = surface && surface.conversation;
+      var convRect = conversation && conversation.getBoundingClientRect ? conversation.getBoundingClientRect() : null;
+      var host = usageSummaryHost();
+      var inputRect = host ? host.getBoundingClientRect() : null;
+      var viewWidth = Math.max(240, window.innerWidth);
+      var viewHeight = Math.max(240, window.innerHeight);
+      var margin = 12;
+      var gap = 10;
+      var rights = [];
+      if (convRect && convRect.width > 0 && convRect.height > 0) rights.push(convRect.right);
+      if (inputRect && inputRect.width > 0 && inputRect.height > 0) rights.push(inputRect.right);
+      if (!rights.length) return null;
+      // 取两者里更靠右的右缘：会话列与输入框谁的右边界更靠右就以谁为准，
+      // 保证停靠位永远在全部内容之外，不会压住消息。
+      var right = Math.max.apply(null, rights);
+      var left = Math.round(right + gap);
+      // 右侧空白至少放得下最小宽度才停靠，否则退回右下角。
+      if (left + USAGE_POPOVER_MIN_WIDTH > viewWidth - margin) return null;
+      var dockWidth = Math.max(USAGE_POPOVER_MIN_WIDTH, Math.min(width, viewWidth - left - margin));
+      var anchorTop = inputRect && inputRect.height > 0
+        ? inputRect.top
+        : (convRect && convRect.height > 0 ? convRect.bottom : viewHeight - margin);
+      var bottom = Math.max(margin, Math.round(viewHeight - anchorTop + gap));
+      return {
+        left: left,
+        width: dockWidth,
+        bottom: bottom,
+        maxHeight: Math.max(240, Math.min(Math.round(viewHeight - 24), Math.round(viewHeight - bottom - margin))),
+      };
+    }
+    function usageOverlayRect(anchorRect, viewport, panelWidth) {
+      var margin = 12;
+      var gap = 8;
+      var viewWidth = Math.max(240, usageNumber(viewport && viewport.width));
+      var viewHeight = Math.max(240, usageNumber(viewport && viewport.height));
+      var width = Math.max(240, Math.min(usageNumber(panelWidth) || 320, viewWidth - margin * 2));
+      var left = Math.min(Math.max(margin, usageNumber(anchorRect && anchorRect.left)), Math.max(margin, viewWidth - width - margin));
+      var top = usageNumber(anchorRect && anchorRect.top);
+      var bottom = usageNumber(anchorRect && anchorRect.bottom);
+      var spaceAbove = top - gap - margin;
+      var spaceBelow = viewHeight - bottom - gap - margin;
+      var placement = spaceAbove < 260 && spaceBelow > spaceAbove ? 'below' : 'above';
+      var available = placement === 'above' ? spaceAbove : spaceBelow;
+      // 高度按「视口留边」与「与图标之间的空档」取小，上下都不越界。
+      var maxHeight = Math.max(240, Math.min(Math.round(viewHeight - 24), available));
+      return {
+        left: Math.round(left),
+        width: Math.round(width),
+        placement: placement,
+        top: placement === 'below' ? Math.round(bottom + gap) : null,
+        bottom: placement === 'above' ? Math.round(viewHeight - top + gap) : null,
+        maxHeight: maxHeight,
+      };
+    }
+    // 落点记忆：v3 存「像素 + 当时视口尺寸」，窗口缩小/放大/换屏（DPI 变化）时按比例换算，
+    // 小窗停在相对位置；v2 只有 left,top，读到后按当前视口接管并迁移到 v3。
+    var USAGE_POP_POS_KEY = 'wbs-usage-pop-pos-v3';
+    var USAGE_POP_POS_LEGACY_KEY = 'wbs-usage-pop-pos-v2';
+    function saveUsagePopoverPos(left, top) {
+      var pos = {
+        left: Math.round(usageNumber(left)),
+        top: Math.round(usageNumber(top)),
+        vw: Math.max(240, Math.round(window.innerWidth)),
+        vh: Math.max(240, Math.round(window.innerHeight)),
+      };
+      conversationUsage.pos = pos;
+      try { localStorage.setItem(USAGE_POP_POS_KEY, pos.left + ',' + pos.top + ',' + pos.vw + ',' + pos.vh); } catch (_) {}
+      try { localStorage.removeItem(USAGE_POP_POS_LEGACY_KEY); } catch (_) {}
+      return pos;
+    }
+    function clearUsagePopoverPos() {
+      conversationUsage.pos = null;
+      conversationUsage.dragLeft = null;
+      conversationUsage.dragTop = null;
+      try { localStorage.removeItem(USAGE_POP_POS_KEY); } catch (_) {}
+      try { localStorage.removeItem(USAGE_POP_POS_LEGACY_KEY); } catch (_) {}
+    }
+    // 只读一次：每次重定位都读 localStorage 既慢又会被旧值盖掉内存里的最新落点。
+    function ensureUsagePopoverPos() {
+      if (conversationUsage.posLoaded) return conversationUsage.pos;
+      conversationUsage.posLoaded = true;
+      var parts = null;
+      try { parts = (localStorage.getItem(USAGE_POP_POS_KEY) || '').split(','); } catch (_) { parts = null; }
+      var legacy = !(parts && parts.length >= 2 && isFinite(Number(parts[0])) && isFinite(Number(parts[1])));
+      if (legacy) {
+        try { parts = (localStorage.getItem(USAGE_POP_POS_LEGACY_KEY) || '').split(','); } catch (_) { parts = null; }
+      }
+      if (!(parts && parts.length >= 2 && isFinite(Number(parts[0])) && isFinite(Number(parts[1])))) return null;
+      var hasView = !legacy && parts.length >= 4 && isFinite(Number(parts[2])) && isFinite(Number(parts[3])) &&
+        Number(parts[2]) > 0 && Number(parts[3]) > 0;
+      var pos = {
+        left: Number(parts[0]),
+        top: Number(parts[1]),
+        vw: hasView ? Number(parts[2]) : Math.max(240, window.innerWidth),
+        vh: hasView ? Number(parts[3]) : Math.max(240, window.innerHeight),
+      };
+      conversationUsage.pos = pos;
+      // 旧格式立刻升级，避免下次又走进兼容分支。
+      try { localStorage.setItem(USAGE_POP_POS_KEY, Math.round(pos.left) + ',' + Math.round(pos.top) + ',' + Math.round(pos.vw) + ',' + Math.round(pos.vh)); } catch (_) {}
+      try { localStorage.removeItem(USAGE_POP_POS_LEGACY_KEY); } catch (_) {}
+      return pos;
+    }
+    // 按视口变化比例换算落点（纯函数，便于单测）：窗口缩到 0.58 倍宽，left 也缩到 0.58 倍。
+    // 用比例而不是固定像素，是因为换屏（DPI 150%↔100%）会让 CSS 视口宽高一起变，
+    // 固定像素会直接把小窗甩到离内容很远的位置。
+    function usageScalePopoverPos(left, top, baseWidth, baseHeight, viewWidth, viewHeight) {
+      var baseW = Math.max(1, usageNumber(baseWidth));
+      var baseH = Math.max(1, usageNumber(baseHeight));
+      return {
+        left: usageNumber(left) * (Math.max(240, usageNumber(viewWidth)) / baseW),
+        top: usageNumber(top) * (Math.max(240, usageNumber(viewHeight)) / baseH),
+      };
+    }
+    function scaledUsagePopoverPos() {
+      var pos = ensureUsagePopoverPos();
+      if (!pos) return null;
+      return usageScalePopoverPos(pos.left, pos.top, pos.vw, pos.vh, window.innerWidth, window.innerHeight);
+    }
+    // 拖拽落点统一做视口夹紧，不允许跑出屏幕。
+    function clampUsagePopover(left, top, width, height) {
+      var margin = 8;
+      var viewWidth = Math.max(240, window.innerWidth);
+      var viewHeight = Math.max(240, window.innerHeight);
+      var maxLeft = Math.max(margin, viewWidth - width - margin);
+      var maxTop = Math.max(margin, viewHeight - Math.min(height, viewHeight - margin * 2) - margin);
+      return {
+        left: Math.round(Math.min(Math.max(margin, usageNumber(left)), maxLeft)),
+        top: Math.round(Math.min(Math.max(margin, usageNumber(top)), maxTop)),
+      };
+    }
+    // 浮层锚定机器人图标：图标在输入框右下角，所以默认向上展开并右对齐视口。
+    function positionUsagePopover() {
+      var popover = conversationUsage.popover;
+      var launcher = conversationUsage.launcher;
+      if (!popover || popover.hidden) return;
+      if (conversationUsage.interacting) return;
+      var base = scaledUsagePopoverPos();
+      if (base) {
+        var width = usagePopoverWidth();
+        var height = Math.min(popover.offsetHeight || 320, window.innerHeight - 16);
+        // 夹紧结果只写内联样式与 dragLeft/dragTop（渲染缓存），不回写基准：
+        // 窗口缩小被夹到边上，放大回来还能回到用户拖的位置。
+        var dragged = clampUsagePopover(base.left, base.top, width, height);
+        conversationUsage.dragLeft = dragged.left;
+        conversationUsage.dragTop = dragged.top;
+        popover.style.left = dragged.left + 'px';
+        popover.style.top = dragged.top + 'px';
+        popover.style.bottom = 'auto';
+        popover.style.width = width + 'px';
+        // 贴底拖动时按剩余高度收缩，不能反而保底 120px 把浮层撑出视口。
+        popover.style.maxHeight = Math.max(0, Math.floor(window.innerHeight - dragged.top - 8)) + 'px';
+        popover.style.overflow = 'hidden';
+        return;
+      }
+      // 默认锚定机器人图标正上方，右下角的旧停靠逻辑只在拖动后生效。
+      var anchor = launcher && launcher.parentNode ? launcher.getBoundingClientRect() : null;
+      if (!anchor || !anchor.width) {
+        var toolbar = usageToolbarHost();
+        anchor = toolbar ? toolbar.getBoundingClientRect() : null;
+      }
+      if (!anchor || !anchor.width) return;
+      var box = usageOverlayRect(anchor, { width: window.innerWidth, height: window.innerHeight }, usagePopoverWidth());
+      // 默认停靠视口最左侧：小窗是常驻读数窗，贴着输入区中间会挡正文，
+      // 拖过一次之后位置由 wbs-usage-pop-pos-v3 记住，不再回到这里。
+      box.left = 12;
+      popover.style.left = box.left + 'px';
+      popover.style.width = box.width + 'px';
+      popover.style.maxHeight = box.maxHeight + 'px';
+      popover.style.overflow = 'hidden';
+      if (box.placement === 'below') {
+        popover.style.top = box.top + 'px';
+        popover.style.bottom = 'auto';
+      } else {
+        popover.style.top = 'auto';
+        popover.style.bottom = box.bottom + 'px';
+      }
+    }
+    // 内容长过视口时把浮层整体上移，贴底展开也不会被裁掉。
+    function keepUsagePopoverInView() {
+      var popover = conversationUsage.popover;
+      if (!popover || popover.hidden) return;
+      // 拖动或调宽期间不要自动挪位置，否则会和指针抢。
+      if (conversationUsage.interacting) return;
+      var rect = popover.getBoundingClientRect();
+      if (!rect.height) return;
+      var overflow = rect.bottom - (window.innerHeight - 8);
+      if (overflow <= 0) return;
+      var top = Math.max(8, Math.round(rect.top - overflow));
+      popover.style.top = top + 'px';
+      popover.style.bottom = 'auto';
+      // 只挪渲染位置，不改落点基准：这是内容变长后的临时上移，
+      // 视口尺寸变化会按基准重算，写回基准会让小窗越调越靠上。
+      if (conversationUsage.dragLeft !== null) conversationUsage.dragTop = top;
+    }
+    // 标题栏按住即可拖动浮层，双击回到贴边位置；钉住只表示常显，照样能拖。
+    function wireUsagePopoverDrag(popover, handle) {
+      listen(handle, 'pointerdown', function (event) {
+        if (event.button !== undefined && event.button !== 0) return;
+        if (event.target && event.target.closest && event.target.closest('button')) return;
+        // 上一次指针事件丢失时可能留下旧会话，先收尾再开新的，避免两套监听叠加拉拽。
+        if (conversationUsage.dragCleanup) {
+          var stale = conversationUsage.dragCleanup;
+          conversationUsage.dragCleanup = null;
+          stale();
+        }
+        if (conversationUsage.interactionKind === 'resize') return;
+        conversationUsage.interactionKind = '';
+        // 起点取布局坐标（computed left/top 不受动画或主题 transform 影响），
+        // rect 只做兜底；这样动画还没结束就抓取也不会先跳一下。
+        popover.classList.add('is-dragging');
+        var rect = popover.getBoundingClientRect();
+        var computed = window.getComputedStyle(popover);
+        var layoutLeft = parseFloat(computed.left);
+        var layoutTop = parseFloat(computed.top);
+        var layoutWidth = parseFloat(computed.width);
+        var layoutHeight = parseFloat(computed.height);
+        var startLeft = isFinite(layoutLeft) ? layoutLeft : rect.left;
+        var startTop = isFinite(layoutTop) ? layoutTop : rect.top;
+        var startWidth = isFinite(layoutWidth) && layoutWidth > 0 ? layoutWidth : rect.width;
+        var startHeight = Math.max(120, Math.ceil(isFinite(layoutHeight) && layoutHeight > 0 ? layoutHeight : rect.height));
+        var startX = event.clientX;
+        var startY = event.clientY;
+        var pointerId = event.pointerId;
+        var moved = false;
+        var done = false;
+        conversationUsage.interactionKind = 'drag';
+        conversationUsage.interacting = true;
+        // 起步就把当前位置和宽度锁成内联值，第一下移动不会因为锚点/宽度换算跳一格。
+        popover.style.left = Math.round(startLeft) + 'px';
+        popover.style.top = Math.round(startTop) + 'px';
+        popover.style.bottom = 'auto';
+        popover.style.width = Math.round(startWidth) + 'px';
+        popover.style.maxHeight = startHeight + 'px';
+        if (handle.setPointerCapture && pointerId !== undefined) {
+          try { handle.setPointerCapture(pointerId); } catch (_) {}
+        }
+        var move = function (ev) {
+          if (!moved && Math.abs(ev.clientX - startX) + Math.abs(ev.clientY - startY) < 3) return;
+          moved = true;
+          var box = clampUsagePopover(startLeft + (ev.clientX - startX), startTop + (ev.clientY - startY), startWidth, startHeight);
+          conversationUsage.dragLeft = box.left;
+          conversationUsage.dragTop = box.top;
+          popover.style.left = box.left + 'px';
+          popover.style.top = box.top + 'px';
+          if (ev.cancelable) ev.preventDefault();
+        };
+        var cleanup = function (persist) {
+          if (done) return;
+          done = true;
+          document.removeEventListener('pointermove', move, true);
+          document.removeEventListener('pointerup', up, true);
+          document.removeEventListener('pointercancel', cancel, true);
+          handle.removeEventListener('lostpointercapture', lost);
+          if (handle.releasePointerCapture && pointerId !== undefined) {
+            try { handle.releasePointerCapture(pointerId); } catch (_) {}
+          }
+          popover.classList.remove('is-dragging');
+          // 松手后禁掉动画兜底，避免任何入场/位移动画在释放瞬间重播。
+          popover.classList.add('no-pop-anim');
+          if (conversationUsage.interactionKind === 'drag') conversationUsage.interactionKind = '';
+          if (conversationUsage.dragCleanup === cleanup) conversationUsage.dragCleanup = null;
+          conversationUsage.interacting = false;
+          // 拖到窗口外松手收不到 mouseleave；未钉住时补一次收起检查，避免小窗永久悬浮。
+          if (!conversationUsage.pinned) scheduleHideUsageDetail();
+          if (!persist) return;
+          // 松手即落盘：记下当前像素与当前视口尺寸，之后视口变化按比例换算。
+          saveUsagePopoverPos(conversationUsage.dragLeft, conversationUsage.dragTop);
+          positionUsagePopover();
+        };
+        var up = function () { cleanup(moved); };
+        var cancel = function () { cleanup(moved); };
+        var lost = function () { cleanup(moved); };
+        conversationUsage.dragCleanup = cleanup;
+        document.addEventListener('pointermove', move, true);
+        document.addEventListener('pointerup', up, true);
+        document.addEventListener('pointercancel', cancel, true);
+        handle.addEventListener('lostpointercapture', lost);
+        if (event.cancelable) event.preventDefault();
+      });
+      listen(handle, 'dblclick', function () {
+        clearUsagePopoverPos();
+        positionUsagePopover();
+      });
+    }
+    // 钉住后左边缘出现调宽手柄：右边缘固定，往左拖变宽，松手落盘。
+    function wireUsagePopoverResize(popover, handle) {
+      listen(handle, 'pointerdown', function (event) {
+        if (!conversationUsage.pinned) return;
+        if (event.button !== undefined && event.button !== 0) return;
+        if (conversationUsage.resizeCleanup) {
+          var stale = conversationUsage.resizeCleanup;
+          conversationUsage.resizeCleanup = null;
+          stale();
+        }
+        if (conversationUsage.interactionKind === 'drag') return;
+        popover.classList.add('is-resizing');
+        var rect = popover.getBoundingClientRect();
+        var computed = window.getComputedStyle(popover);
+        var layoutWidth = parseFloat(computed.width);
+        var layoutLeft = parseFloat(computed.left);
+        var layoutTop = parseFloat(computed.top);
+        var startX = event.clientX;
+        var startWidth = isFinite(layoutWidth) && layoutWidth > 0 ? layoutWidth : rect.width;
+        var startLeft = Math.round(isFinite(layoutLeft) ? layoutLeft : rect.left);
+        var startTop = Math.round(isFinite(layoutTop) ? layoutTop : rect.top);
+        var rightEdge = startLeft + startWidth;
+        var pointerId = event.pointerId;
+        var moved = false;
+        var done = false;
+        var maxWidth = Math.max(USAGE_POPOVER_MIN_WIDTH, Math.min(USAGE_POPOVER_MAX_WIDTH, window.innerWidth - 16));
+        conversationUsage.interactionKind = 'resize';
+        conversationUsage.interacting = true;
+        if (handle.setPointerCapture && pointerId !== undefined) {
+          try { handle.setPointerCapture(pointerId); } catch (_) {}
+        }
+        var apply = function (nextWidth) {
+          // 右边缘固定往左扩；left 同时夹在视口内，松手不会再被旧 left 拉回去。
+          var nextLeft = Math.round(Math.max(8, Math.min(rightEdge - nextWidth, window.innerWidth - nextWidth - 8)));
+          conversationUsage.dragLeft = nextLeft;
+          conversationUsage.dragTop = startTop;
+          conversationUsage.liveWidth = nextWidth;
+          popover.style.left = nextLeft + 'px';
+          popover.style.top = startTop + 'px';
+          popover.style.bottom = 'auto';
+          popover.style.width = nextWidth + 'px';
+          // 调宽时同理：可用高度不足就收缩，避免小视口下压出屏幕底部。
+          popover.style.maxHeight = Math.max(0, Math.floor(window.innerHeight - startTop - 8)) + 'px';
+        };
+        var move = function (ev) {
+          var desired = startWidth + (startX - ev.clientX);
+          var edgeLimit = Math.max(USAGE_POPOVER_MIN_WIDTH, rightEdge - 8);
+          var next = Math.round(Math.max(USAGE_POPOVER_MIN_WIDTH, Math.min(maxWidth, edgeLimit, desired)));
+          if (!moved && next === Math.round(startWidth)) return;
+          moved = true;
+          apply(next);
+          if (ev.cancelable) ev.preventDefault();
+        };
+        var cleanup = function (persist) {
+          if (done) return;
+          done = true;
+          document.removeEventListener('pointermove', move, true);
+          document.removeEventListener('pointerup', up, true);
+          document.removeEventListener('pointercancel', cancel, true);
+          handle.removeEventListener('lostpointercapture', lost);
+          if (handle.releasePointerCapture && pointerId !== undefined) {
+            try { handle.releasePointerCapture(pointerId); } catch (_) {}
+          }
+          popover.classList.remove('is-resizing');
+          popover.classList.add('no-pop-anim');
+          if (conversationUsage.interactionKind === 'resize') conversationUsage.interactionKind = '';
+          if (conversationUsage.resizeCleanup === cleanup) conversationUsage.resizeCleanup = null;
+          conversationUsage.interacting = false;
+          conversationUsage.liveWidth = 0;
+          if (!conversationUsage.pinned) scheduleHideUsageDetail();
+          if (!persist) return;
+          var live = popover.getBoundingClientRect();
+          conversationUsage.dragLeft = Math.round(live.left);
+          conversationUsage.dragTop = Math.round(live.top);
+          try { localStorage.setItem(USAGE_POPOVER_WIDTH_KEY, String(Math.round(live.width))); } catch (_) {}
+          saveUsagePopoverPos(conversationUsage.dragLeft, conversationUsage.dragTop);
+          // 用最终 left/top 重新定位，避免松手跳回调宽前的位置。
+          positionUsagePopover();
+        };
+        var up = function () { cleanup(moved); };
+        var cancel = function () { cleanup(moved); };
+        var lost = function () { cleanup(moved); };
+        conversationUsage.resizeCleanup = cleanup;
+        document.addEventListener('pointermove', move, true);
+        document.addEventListener('pointerup', up, true);
+        document.addEventListener('pointercancel', cancel, true);
+        handle.addEventListener('lostpointercapture', lost);
+        if (event.cancelable) event.preventDefault();
+      });
+    }
+    // 布局顺序：模块顺序与瓦片顺序各自落盘，编辑模式拖动后立即生效。
+    var USAGE_MODULE_ORDER_KEY = 'wbs-usage-module-order-v2';
+    var USAGE_TILE_ORDER_KEY = 'wbs-usage-tile-order-v2';
+    function readUsageOrder(key, fallback) {
+      var list = null;
+      try { list = JSON.parse(localStorage.getItem(key) || 'null'); } catch (_) { list = null; }
+      if (!Array.isArray(list)) list = [];
+      var allowed = {};
+      var seen = {};
+      var clean = [];
+      for (var i = 0; i < fallback.length; i++) allowed[fallback[i]] = true;
+      // 白名单 + 去重：旧版本/损坏数据里的非法键或重复键不能进入渲染顺序。
+      for (var j = 0; j < list.length; j++) {
+        var item = list[j];
+        if (typeof item !== 'string' || !allowed[item] || seen[item]) continue;
+        seen[item] = true;
+        clean.push(item);
+      }
+      for (var k = 0; k < fallback.length; k++) {
+        if (!seen[fallback[k]]) clean.push(fallback[k]);
+      }
+      return clean;
+    }
+    function writeUsageOrder(key, list) {
+      try { localStorage.setItem(key, JSON.stringify(list)); } catch (_) {}
+    }
+    function usageTileOrder() {
+      var keys = [];
+      for (var i = 0; i < WBS_USAGE_TILES.length; i++) keys.push(WBS_USAGE_TILES[i].key);
+      return readUsageOrder(USAGE_TILE_ORDER_KEY, keys);
+    }
+    function usageModuleOrder() {
+      // 'live' 已并进机器人图标，不再参与小窗内的模块排序；
+      // readUsageOrder 会按白名单把旧版本存下的 'live' 过滤掉。
+      return readUsageOrder(USAGE_MODULE_ORDER_KEY, ['context', 'model', 'controls']);
+    }
+    function usageModuleNodes(name) {
+      var popover = conversationUsage.popover;
+      if (!popover) return [];
+      if (name === 'models') {
+        return [
+          popover.querySelector('.wbs-session-usage-detail-head'),
+          popover.querySelector('.wbs-session-usage-detail-body'),
+          popover.querySelector('.wbs-session-usage-models-line'),
+        ].filter(function (node) { return !!node; });
+      }
+      var node = popover.querySelector('[data-usage-module="' + name + '"]');
+      return node ? [node] : [];
+    }
+    function currentUsageModuleOrder() {
+      var popover = conversationUsage.popover;
+      var order = [];
+      if (!popover) return order;
+      var nodes = popover.querySelectorAll('[data-usage-module]');
+      for (var i = 0; i < nodes.length; i++) order.push(nodes[i].getAttribute('data-usage-module'));
+      return order;
+    }
+    // 滑条显隐只在这里判定：隐藏配置在退出设置后必须继续生效，
+    // 轮询刷新时也不能把已隐藏的滑条重新放出来。
+    function applyUsageSliderVisibility() {
+      var popover = conversationUsage.popover;
+      if (!popover) return;
+      var configuring = !!conversationUsage.configuring;
+      var ctx = popover.querySelector('.wbs-session-usage-ctx');
+      if (ctx) {
+        var ctxOff = wbsUsagePlacement('contextSlider') === 'off';
+        // 上下文窗口始终占位：新建对话时宿主还没给档位表，也按当前窗口长度显示
+        // 成一条锁住的滑条（渲染那侧已经补了长度回落），不再整块消失。
+        ctx.hidden = ctxOff && !configuring;
+        ctx.classList.toggle('is-off-slider', ctxOff);
+        var ctxInput = ctx.querySelector('.wbs-session-usage-slider-input');
+        if (ctxInput) {
+          ctxInput.disabled = configuring || ctxInput.getAttribute('data-locked') === '1';
+        }
+      }
+      var think = popover.querySelector('.wbs-session-usage-think');
+      if (think) {
+        var thinkOff = wbsUsagePlacement('thinkingSlider') === 'off';
+        think.hidden = (thinkOff && !configuring) || (think.getAttribute('data-has-options') === '0' && !configuring);
+        think.classList.toggle('is-off-slider', thinkOff);
+        var thinkInput = think.querySelector('.wbs-session-usage-slider-input');
+        if (thinkInput) {
+          thinkInput.disabled = configuring || thinkInput.getAttribute('data-locked') === '1';
+        }
+      }
+    }
+    // 应用顺序与置灰：可见瓦片按保存顺序在前，隐藏的自动沉到最后。
+    function applyUsageLayout() {
+      var popover = conversationUsage.popover;
+      if (!popover) return;
+      // 拖动或调宽时不重排布局，松手后再一次性应用。
+      if (conversationUsage.interacting) return;
+      var tileKeys = usageTileOrder();
+      var moduleKeys = usageModuleOrder();
+      var ctxPlace = wbsUsagePlacement('contextSlider');
+      var thinkPlace = wbsUsagePlacement('thinkingSlider');
+      var offKeys = [];
+      for (var k = 0; k < tileKeys.length; k++) {
+        if (wbsUsagePlacement(tileKeys[k]) === 'off') offKeys.push(tileKeys[k]);
+      }
+      // 顺序和显隐都没变就跳过 DOM 重排，轮询刷新只更新数值。
+      var layoutSig = tileKeys.join(',') + '|' + offKeys.join(',') + '|' + moduleKeys.join(',') + '|' +
+        (conversationUsage.configuring ? 1 : 0) + '|' + ctxPlace + '|' + thinkPlace;
+      if (conversationUsage.layoutSig === layoutSig) {
+        applyUsageSliderVisibility();
+        syncUsageSliderConfig();
+        return;
+      }
+      conversationUsage.layoutSig = layoutSig;
+      var stats = popover.querySelector('.wbs-session-usage-stats');
+      if (stats) {
+        var visible = [];
+        var hiddenTiles = [];
+        tileKeys.forEach(function (key) {
+          var node = stats.querySelector('[data-usage-tile="' + key + '"]');
+          if (!node) return;
+          if (wbsUsagePlacement(key) === 'off') hiddenTiles.push(node);
+          else visible.push(node);
+        });
+        visible.concat(hiddenTiles).forEach(function (node) { stats.appendChild(node); });
+        Array.prototype.forEach.call(stats.querySelectorAll('[data-usage-tile]'), function (node) {
+          node.classList.toggle('is-off', wbsUsagePlacement(node.getAttribute('data-usage-tile')) === 'off');
+        });
+      }
+      moduleKeys.forEach(function (name) {
+        usageModuleNodes(name).forEach(function (node) { popover.appendChild(node); });
+      });
+      applyUsageSliderVisibility();
+      syncUsageSliderConfig();
+    }
+    // 五套主题只有这一份视觉参数：设置预览、正式胶囊、小窗强调色、消息用量卡
+    // 全部从这张表取值（applyUsageSliderStyle 写内联变量）。CSS 里不再有
+    // [data-usage-slider-style=…] 的逐主题配色——两套来源就是「预览是翡翠绿、
+    // 真胶囊还是紫色」这种不一致的根因（daddy-ui.css 与 inject.js 各写过一份）。
+    var USAGE_SLIDER_THEMES = [
+      {
+        key: 'codex', name: 'Codex', tag: '翡翠绿',
+        accent: '#10a37f', accentDark: '#2dd4a0',
+        fill: 'linear-gradient(90deg,#064e3b 0%,#0f766e 32%,#10a37f 64%,#5eead4 100%)',
+        energy: 'linear-gradient(90deg,#053b2d 0%,#0b5f56 34%,#0d8f74 72%,#5eead4 100%)',
+        rail: 'linear-gradient(90deg,#064e3b,#10a37f 52%,#5eead4)',
+        star: '#d1fae5',
+      },
+      {
+        key: 'gemini', name: 'Gemini', tag: '靛蓝',
+        accent: '#6366f1', accentDark: '#818cf8',
+        fill: 'linear-gradient(90deg,#312e81 0%,#4f46e5 34%,#6366f1 68%,#a5b4fc 100%)',
+        energy: 'linear-gradient(90deg,#251f66 0%,#4338ca 34%,#5b57e8 72%,#a5b4fc 100%)',
+        rail: 'linear-gradient(90deg,#312e81,#6366f1 52%,#a5b4fc)',
+        star: '#e0e7ff',
+      },
+      {
+        key: 'claude', name: 'Claude', tag: '暖陶',
+        accent: '#d97757', accentDark: '#f4b183',
+        fill: 'linear-gradient(90deg,#7c2d12 0%,#b45309 34%,#d97757 68%,#f5b48d 100%)',
+        energy: 'linear-gradient(90deg,#5c200c 0%,#9a3f0c 34%,#c9663f 72%,#f5b48d 100%)',
+        rail: 'linear-gradient(90deg,#7c2d12,#d97757 52%,#f5b48d)',
+        star: '#ffedd5',
+      },
+      {
+        key: 'deepseek', name: 'DeepSeek', tag: '深海蓝',
+        accent: '#4d6bfe', accentDark: '#7aa2ff',
+        fill: 'linear-gradient(90deg,#1e3a8a 0%,#2563eb 32%,#4d6bfe 66%,#93c5fd 100%)',
+        energy: 'linear-gradient(90deg,#172554 0%,#1d4ed8 32%,#3b5dfa 72%,#93c5fd 100%)',
+        rail: 'linear-gradient(90deg,#1e3a8a,#4d6bfe 52%,#93c5fd)',
+        star: '#dbeafe',
+      },
+      {
+        key: 'kimi', name: 'Kimi', tag: '银灰',
+        accent: '#71717a', accentDark: '#d4d4d8',
+        fill: 'linear-gradient(90deg,#18181b 0%,#3f3f46 34%,#71717a 70%,#d4d4d8 100%)',
+        energy: 'linear-gradient(90deg,#0b0b0d 0%,#2b2b31 34%,#55555d 72%,#d4d4d8 100%)',
+        rail: 'linear-gradient(90deg,#18181b,#71717a 52%,#d4d4d8)',
+        star: '#f4f4f5',
+      },
+    ];
+    // 预览复用正式滑条的 DOM、尺寸、分层与关键帧，并停在 68% 展示完整纹理。
+    function usageSliderItemHtml(theme, active) {
+      var stars = '';
+      for (var i = 0; i < 8; i++) {
+        stars += '<span class="wbs-session-usage-slider-star" style="top:' + (18 + (i % 4) * 18) +
+          '%;animation-duration:' + (2.4 + (i % 3) * .45) + 's;animation-delay:-' + (i * .31).toFixed(2) + 's">' +
+          '<i class="wbs-session-usage-slider-star-dot" style="--wbs-star-b:' + (.55 + (i % 3) * .2) + '"></i></span>';
+      }
+      var previewOffset = usageSliderOffset(.68);
+      var previewFill = usageSliderFillWidth(.68);
+      return '<button type="button" class="wbs-usage-slider-config-item is-' + theme.key + (active ? ' is-active' : '') +
+        '" data-usage-slider-style-opt="' + theme.key + '" aria-pressed="' + (active ? 'true' : 'false') +
+        '" style="--wbs-usage-accent:' + theme.accent + ';--wbs-ui-accent:' + theme.accent + '">' +
+        '<span class="wbs-usage-slider-item-head"><span class="wbs-usage-slider-item-name">' + theme.name +
+        '</span><span class="wbs-usage-slider-item-tag">' + theme.tag + '</span><i class="wbs-usage-slider-item-check">' + usageIcon('check') + '</i></span>' +
+        '<span class="wbs-usage-slider-item-slider wbs-session-usage-slider is-preview" data-usage-slider-style="' + theme.key + '" aria-hidden="true" style="--wbs-slider-color:' + theme.accent + ';--wbs-usage-accent:' + theme.accent + ';--wbs-slider-fill:' + theme.fill + ';--wbs-slider-star:' + theme.star + ';--wbs-preview-star:' + theme.star + ';--wbs-slider-energy:1">' +
+        '<span class="wbs-session-usage-slider-track wbs-usage-slider-item-capsule">' +
+        '<i class="wbs-session-usage-slider-fill wbs-usage-slider-item-fill" style="width:' + previewFill + '"></i>' +
+        '<i class="wbs-session-usage-slider-energy wbs-usage-slider-item-sheen" style="width:' + previewFill + ';opacity:1"></i>' +
+        '<span class="wbs-session-usage-slider-stars" style="width:' + previewFill + ';opacity:.9">' + stars + '</span>' +
+        '<i class="wbs-session-usage-slider-knob wbs-usage-slider-item-knob" style="left:' + previewOffset + '"></i>' +
+        '</span></span></button>';
+    }
+    function renderUsageSliderConfig() {
+      var panel = conversationUsage.sliderConfig;
+      if (!panel || panel.hidden) return;
+      var kind = panel.getAttribute('data-kind') || 'context';
+      var current = wbsUsagePref('sliderStyle');
+      var hidden = wbsUsagePlacement(kind === 'context' ? 'contextSlider' : 'thinkingSlider') === 'off';
+      // 内容没变就跳过重建，轮询不会把面板推倒重来。
+      var sig = kind + '|' + current + '|' + (hidden ? 1 : 0);
+      if (panel.getAttribute('data-sig') === sig) return;
+      panel.setAttribute('data-sig', sig);
+      var html = '<div class="wbs-usage-slider-config-head"><span class="wbs-usage-slider-config-title">' + usageIcon('sparkles') + '主题样式</span>' +
+        '<button type="button" class="wbs-usage-slider-config-close" data-usage-slider-config-close="1" aria-label="关闭">' + usageIcon('x') + '</button></div>' +
+        '<div class="wbs-usage-slider-config-list">';
+      for (var i = 0; i < USAGE_SLIDER_THEMES.length; i++) {
+        html += usageSliderItemHtml(USAGE_SLIDER_THEMES[i], current === USAGE_SLIDER_THEMES[i].key && !hidden);
+      }
+      html += '<button type="button" class="wbs-usage-slider-config-item is-hidden' + (hidden ? ' is-active' : '') +
+        '" data-usage-slider-hide="1"><span class="wbs-usage-slider-item-head"><span class="wbs-usage-slider-item-name">隐藏</span>' +
+        '<i class="wbs-usage-slider-item-check">' + usageIcon('eye-off') + '</i></span>' +
+        '<span class="wbs-usage-slider-item-capsule is-off"><i class="wbs-usage-slider-item-fill"></i><i class="wbs-usage-slider-item-knob"></i></span></button></div>';
+      panel.innerHTML = html;
+      positionUsageSliderConfig();
+    }
+    function syncUsageSliderConfig() {
+      if (!conversationUsage.sliderConfig || conversationUsage.sliderConfig.hidden) return;
+      renderUsageSliderConfig();
+    }
+    // 面板优先贴在小窗左侧，左边放不下就翻到右侧，纵向对齐小窗顶部。
+    function positionUsageSliderConfig() {
+      var panel = conversationUsage.sliderConfig;
+      var popover = conversationUsage.popover;
+      if (!panel || panel.hidden || !popover) return;
+      var computed = window.getComputedStyle(popover);
+      var vars = ['--wbs-usage-surface', '--wbs-usage-surface-raised', '--wbs-usage-border',
+        '--wbs-usage-border-subtle', '--wbs-usage-text', '--wbs-usage-text-secondary',
+        '--wbs-usage-text-tertiary', '--wbs-usage-shadow-panel',
+        '--wbs-usage-accent', '--wbs-usage-accent-soft'];
+      for (var v = 0; v < vars.length; v++) {
+        var value = computed.getPropertyValue(vars[v]);
+        if (value) panel.style.setProperty(vars[v], value);
+      }
+      var rect = popover.getBoundingClientRect();
+      var width = Math.max(240, Math.min(popover.clientWidth - 32, window.innerWidth - 24));
+      panel.style.width = width + 'px';
+      // 高度按视口收，列表内部滚动，不把面板顶出屏幕。
+      var maxHeight = Math.max(220, Math.min(Math.round(window.innerHeight * 0.72), 560));
+      panel.style.maxHeight = maxHeight + 'px';
+      panel.style.overflow = 'hidden';
+      var height = Math.min(panel.offsetHeight || 320, maxHeight);
+      var gap = 12;
+      var left = rect.left - width - gap;
+      if (left < 8) left = rect.right + gap;
+      if (left + width > window.innerWidth - 8) left = Math.max(8, window.innerWidth - width - 8);
+      var top = Math.max(8, Math.min(rect.top + 40, window.innerHeight - height - 8));
+      panel.style.left = Math.round(left) + 'px';
+      panel.style.top = Math.round(top) + 'px';
+    }
+    function openUsageSliderConfig(kind) {
+      var panel = conversationUsage.sliderConfig;
+      if (!panel) return;
+      panel.setAttribute('data-kind', kind);
+      panel.hidden = false;
+      panel.removeAttribute('data-sig');
+      renderUsageSliderConfig();
+      positionUsageSliderConfig();
+    }
+    // 设置浮层与两个 body 级菜单都属于小窗交互面，点它们不能触发「外部点击退出」。
+    function usageSettingsContains(target) {
+      if (!target) return false;
+      var nodes = [conversationUsage.popover, conversationUsage.sliderConfig,
+        conversationUsage.modelMenu, conversationUsage.launcher, conversationUsage.launcherUnit];
+      for (var i = 0; i < nodes.length; i++) {
+        if (nodes[i] && typeof nodes[i].contains === 'function' && nodes[i].contains(target)) return true;
+      }
+      return !!(target.closest && target.closest('.wbs-session-usage-popover,.wbs-usage-slider-config,.wbs-usage-model-menu,.wbs-usage-unit,.wbs-usage-launcher'));
+    }
+    // 设置模式：模块抓手拖动整组、瓦片拖动换位或点击置灰、点滑条换胶囊样式。
+    function wireUsageConfigMode(popover, configButton, configBar, sliderConfig, controls) {
+      if (!configButton || !configBar || !sliderConfig || !controls) {
+        try {
+          console.error('[wbs-usage] wire config missing', {
+            configButton: !!configButton, configBar: !!configBar,
+            sliderConfig: !!sliderConfig, controls: !!controls,
+          });
+        } catch (_) {}
+        return;
+      }
+      var setMode = function (on) {
+        on = !!on;
+        if (conversationUsage.configuring === on) return;
+        conversationUsage.configuring = on;
+        popover.classList.toggle('is-configuring', on);
+        configBar.hidden = !on;
+        configButton.setAttribute('aria-pressed', on ? 'true' : 'false');
+        configButton.title = on ? '退出设置' : '设置';
+        configButton.setAttribute('aria-label', configButton.title);
+        // 退出设置只改变编辑状态，不关闭小窗，也不改变钉住状态。
+        if (!on) sliderConfig.hidden = true;
+        if (on) closeUsageModelMenu();
+        applyUsageLayout();
+        // 进入设置时，「进行中」这条要作为可置灰的开关露出来；退出时按真实状态收起。
+        updateUsageLiveText();
+      };
+      conversationUsage.setConfigMode = setMode;
+      // 视口变化时重新贴边，面板不会跑到屏幕外。
+      listen(window, 'resize', function () {
+        if (!sliderConfig.hidden) positionUsageSliderConfig();
+      });
+      listen(configButton, 'click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        setMode(!conversationUsage.configuring);
+      });
+      // 外部点击只退出设置，保留小窗与钉住状态；点击本身继续交给宿主。
+      listen(document, 'pointerdown', function (event) {
+        if (!conversationUsage.configuring || usageSettingsContains(event.target)) return;
+        setMode(false);
+      }, true);
+      // Esc 优先退出设置；没有处于设置模式时才让浮层按原有逻辑关闭。
+      listen(document, 'keydown', function (event) {
+        if (event.key !== 'Escape' || !conversationUsage.configuring) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setMode(false);
+      }, true);
+      // 点滑条区弹出该滑条的样式面板；两条滑条共用同一个「主题样式」面板。
+      listen(controls, 'click', function (event) {
+        if (!conversationUsage.configuring) return;
+        if (event.target.closest('.wbs-session-usage-think')) openUsageSliderConfig('thinking');
+        else if (event.target.closest('.wbs-session-usage-ctx')) openUsageSliderConfig('context');
+      });
+      // 点小窗里的其它位置或页面空白处，样式面板直接收起。
+      listen(document, 'pointerdown', function (event) {
+        if (sliderConfig.hidden) return;
+        if (sliderConfig.contains(event.target)) return;
+        sliderConfig.hidden = true;
+      }, true);
+      listen(document, 'keydown', function (event) {
+        if (event.key === 'Escape' && !conversationUsage.configuring && !sliderConfig.hidden) sliderConfig.hidden = true;
+      });
+      listen(sliderConfig, 'click', function (event) {
+        if (event.target.closest('[data-usage-slider-config-close]')) {
+          sliderConfig.hidden = true;
+          return;
+        }
+        var kind = sliderConfig.getAttribute('data-kind') === 'thinking' ? 'thinkingSlider' : 'contextSlider';
+        var styleButton = event.target.closest('[data-usage-slider-style-opt]');
+        if (styleButton) {
+          setWbsUsagePref('sliderStyle', styleButton.getAttribute('data-usage-slider-style-opt'));
+          setWbsUsagePlacement(kind, 'pop');
+          applyUsageSliderStyle();
+          syncUsageSliderConfig();
+          applyUsageLayout();
+          return;
+        }
+        if (event.target.closest('[data-usage-slider-hide]')) {
+          setWbsUsagePlacement(kind, 'off');
+          applyUsageLayout();
+        }
+      });
+      var stats = popover.querySelector('.wbs-session-usage-stats');
+      // 拖拽统一用 fixed 幽灵节点跟手，真实布局只在松手时重排，避免抽搐。
+      function usageDragGhost(node, event) {
+        var rect = node.getBoundingClientRect();
+        var ghost = node.cloneNode(true);
+        ghost.classList.add('wbs-usage-drag-ghost');
+        ghost.style.left = rect.left + 'px';
+        ghost.style.top = rect.top + 'px';
+        ghost.style.width = rect.width + 'px';
+        ghost.style.height = rect.height + 'px';
+        var computed = window.getComputedStyle(node);
+        if (computed.backgroundColor && computed.backgroundColor !== 'rgba(0, 0, 0, 0)') ghost.style.background = computed.backgroundColor;
+        ghost.style.color = computed.color;
+        document.body.appendChild(ghost);
+        return {
+          offsetX: event.clientX - rect.left,
+          offsetY: event.clientY - rect.top,
+          move: function (ev) {
+            ghost.style.left = (ev.clientX - this.offsetX) + 'px';
+            ghost.style.top = (ev.clientY - this.offsetY) + 'px';
+          },
+          remove: function () {
+            if (ghost.parentNode) ghost.parentNode.removeChild(ghost);
+          },
+        };
+      }
+      // 指标瓦片已移到消息末尾，小窗里不存在 stats 时跳过整套瓦片拖拽。
+      if (stats) listen(stats, 'pointerdown', function (event) {
+        if (!conversationUsage.configuring) return;
+        var tile = event.target.closest('.wbs-usage-tile');
+        if (!tile) return;
+        var startX = event.clientX;
+        var startY = event.clientY;
+        var dragging = false;
+        var drag = null;
+        var targetKey = null;
+        var beforeTarget = false;
+        var clearTargets = function () {
+          Array.prototype.forEach.call(stats.querySelectorAll('.is-drop-target'), function (node) {
+            node.classList.remove('is-drop-target');
+          });
+        };
+        var move = function (ev) {
+          if (!dragging) {
+            if (Math.abs(ev.clientX - startX) < 6 && Math.abs(ev.clientY - startY) < 6) return;
+            dragging = true;
+            tile.classList.add('is-drag-source');
+            drag = usageDragGhost(tile, ev);
+          }
+          drag.move(ev);
+          clearTargets();
+          targetKey = null;
+          var nodes = stats.querySelectorAll('[data-usage-tile]');
+          for (var i = 0; i < nodes.length; i++) {
+            if (nodes[i] === tile) continue;
+            var rect = nodes[i].getBoundingClientRect();
+            if (rect.width <= 0) continue;
+            if (ev.clientX >= rect.left && ev.clientX <= rect.right && ev.clientY >= rect.top && ev.clientY <= rect.bottom) {
+              nodes[i].classList.add('is-drop-target');
+              targetKey = nodes[i].getAttribute('data-usage-tile');
+              beforeTarget = ev.clientY < rect.top + rect.height / 2;
+              break;
+            }
+          }
+        };
+        var up = function () {
+          document.removeEventListener('pointermove', move);
+          document.removeEventListener('pointerup', up);
+          if (drag) drag.remove();
+          tile.classList.remove('is-drag-source');
+          clearTargets();
+          if (!dragging) {
+            var key = tile.getAttribute('data-usage-tile');
+            setWbsUsagePlacement(key, wbsUsagePlacement(key) === 'off' ? 'pop' : 'off');
+            applyUsageLayout();
+            return;
+          }
+          var order = [];
+          Array.prototype.forEach.call(stats.querySelectorAll('[data-usage-tile]'), function (node) {
+            order.push(node.getAttribute('data-usage-tile'));
+          });
+          if (targetKey) {
+            var fromKey = tile.getAttribute('data-usage-tile');
+            var at = order.indexOf(fromKey);
+            order.splice(at, 1);
+            var targetAt = order.indexOf(targetKey);
+            order.splice(beforeTarget ? targetAt : targetAt + 1, 0, fromKey);
+          }
+          writeUsageOrder(USAGE_TILE_ORDER_KEY, order);
+          applyUsageLayout();
+        };
+        document.addEventListener('pointermove', move);
+        document.addEventListener('pointerup', up);
+        if (event.cancelable) event.preventDefault();
+      });
+      // 模块抓手：整组拖动换位，瓦片列表作为整体一起移动。
+      listen(popover, 'pointerdown', function (event) {
+        if (!conversationUsage.configuring) return;
+        var grip = event.target.closest('.wbs-usage-module-grip');
+        if (!grip) return;
+        var module = grip.closest('[data-usage-module]');
+        if (!module) return;
+        var name = module.getAttribute('data-usage-module');
+        var group = usageModuleNodes(name);
+        if (!group.length) return;
+        var startY = event.clientY;
+        var dragging = false;
+        var wrapper = null;
+        var offsetY = 0;
+        var offsetX = 14;
+        var targetName = null;
+        var clearTargets = function () {
+          Array.prototype.forEach.call(popover.querySelectorAll('[data-usage-module].is-drop-target'), function (node) {
+            node.classList.remove('is-drop-target');
+          });
+        };
+        var move = function (ev) {
+          if (!dragging) {
+            if (Math.abs(ev.clientY - startY) < 6) return;
+            dragging = true;
+            group.forEach(function (node) { node.classList.add('is-drag-source'); });
+            var firstRect = group[0].getBoundingClientRect();
+            var lastRect = group[group.length - 1].getBoundingClientRect();
+            wrapper = document.createElement('div');
+            for (var c = 0; c < group.length; c++) wrapper.appendChild(group[c].cloneNode(true));
+            wrapper.className = 'wbs-usage-drag-ghost wbs-usage-module-ghost';
+            wrapper.style.left = firstRect.left + 'px';
+            wrapper.style.top = firstRect.top + 'px';
+            wrapper.style.width = firstRect.width + 'px';
+            wrapper.style.height = (lastRect.bottom - firstRect.top) + 'px';
+            document.body.appendChild(wrapper);
+            offsetY = ev.clientY - firstRect.top;
+          }
+          wrapper.style.left = (ev.clientX - offsetX) + 'px';
+          wrapper.style.top = (ev.clientY - offsetY) + 'px';
+          clearTargets();
+          targetName = null;
+          var groups = currentUsageModuleOrder();
+          for (var g = 0; g < groups.length; g++) {
+            if (groups[g] === name) continue;
+            var probe = usageModuleNodes(groups[g]);
+            if (!probe.length) continue;
+            var rect = probe[0].getBoundingClientRect();
+            if (rect.height <= 0) continue;
+            if (ev.clientY >= rect.top && ev.clientY <= rect.bottom) {
+              probe[0].classList.add('is-drop-target');
+              targetName = groups[g];
+              break;
+            }
+          }
+        };
+        var up = function () {
+          document.removeEventListener('pointermove', move);
+          document.removeEventListener('pointerup', up);
+          group.forEach(function (node) { node.classList.remove('is-drag-source'); });
+          clearTargets();
+          if (wrapper && wrapper.parentNode) wrapper.parentNode.removeChild(wrapper);
+          if (dragging && targetName) {
+            var order = currentUsageModuleOrder();
+            var from = order.indexOf(name);
+            var to = order.indexOf(targetName);
+            if (from >= 0 && to >= 0) {
+              order.splice(from, 1);
+              order.splice(to, 0, name);
+              writeUsageOrder(USAGE_MODULE_ORDER_KEY, order);
+            }
+          }
+          applyUsageLayout();
+        };
+        document.addEventListener('pointermove', move);
+        document.addEventListener('pointerup', up);
+        if (event.cancelable) event.preventDefault();
+      });
+    }
+    // 「进行中」只落在输入框那一整块上：图标染上状态色 + 外层呼吸环。
+    // 悬浮提示固定为「daddy小窗」，不再带「进行中 12s」的秒表——那个数字
+    // 每秒变一次，鼠标停在图标上会一直闪；本轮耗时在小窗里已经有一份。
+    function usageLiveHidden(live) {
+      return !live;
+    }
+    function updateUsageLiveText() {
+      var live = conversationUsage.state && conversationUsage.state.live;
+      var hidden = usageLiveHidden(live);
+      var unit = conversationUsage.launcherUnit;
+      if (unit) unit.classList.toggle('is-live', !hidden);
+      var launcher = conversationUsage.launcher;
+      if (launcher) {
+        launcher.classList.toggle('is-live', !hidden);
+        var label = wbsTranslateString('daddy小窗', WBS_LANGUAGE);
+        if (launcher.title !== label) launcher.title = label;
+        launcher.setAttribute('aria-label', label);
+      }
+    }
+    function startUsageTicker() {
+      if (conversationUsage.tickTimer || !alive) return;
+      var metrics = conversationUsage.metrics;
+      var popoverOpen = !!(conversationUsage.popover && !conversationUsage.popover.hidden);
+      // 只有生成中或浮层展开时才轮询；空闲时官方读数不会变，没必要每秒走一遍 fiber。
+      if (!(metrics && metrics.live) && !popoverOpen) return;
+      conversationUsage.tickTimer = setInterval(function () {
+        if (!alive) { stopUsageTicker(); return; }
+        // 后台页不跑秒表；低负载下实际刷新降到 2 秒一次（心跳仍是 1 秒，
+        // 拨开关后下一次 tick 立即按新节奏执行，不用重建定时器）。
+        if (document.visibilityState === 'hidden') return;
+        var tickNow = Date.now();
+        if (wbsLiteModeActive() && tickNow - (conversationUsage.tickAt || 0) < 2000) return;
+        conversationUsage.tickAt = tickNow;
+        var current = conversationUsage.metrics;
+        var open = !!(conversationUsage.popover && !conversationUsage.popover.hidden);
+        // 每秒都走一次签名比对：生成中签名里有「第几秒」，所以必刷新；
+        // 空闲时签名不变，这里等于一次空转，不会全量重建 DOM。
+        maybeRenderUsage(conversationUsage.messages);
+        // 生成结束且浮层已关时再多刷一拍就停表。
+        if (!(current && current.live) && !open) stopUsageTicker();
+      }, 1000);
+    }
+    function stopUsageTicker() {
+      if (conversationUsage.tickTimer) {
+        clearInterval(conversationUsage.tickTimer);
+        conversationUsage.tickTimer = null;
+      }
+    }
+    // 明细常驻 body，悬停图标与浮层任意一侧都算在悬浮区内；
+    // 点击图标固定，固定后移出不收起、点外部也不收起，只能靠图钉、图标或 Esc 解除。
+    function setUsageDetailOpen(open, options) {
+      var detail = conversationUsage.popover;
+      if (!detail) return;
+      var launcher = conversationUsage.launcher;
+      if (open) {
+        if (!conversationUsageEnabled || !launcher || launcher.hidden) return;
+        if (conversationUsage.closeTimer) {
+          clearTimeout(conversationUsage.closeTimer);
+          conversationUsage.closeTimer = null;
+        }
+        detail.classList.remove('is-closing');
+        // 重新打开时恢复入场动画：拖动/调宽留下的 no-pop-anim 只在本次显示内有效。
+        if (detail.hidden) detail.classList.remove('no-pop-anim');
+        detail.removeAttribute('aria-hidden');
+        detail.hidden = false;
+        launcher.setAttribute('aria-expanded', 'true');
+        if (conversationUsage.launcherUnit) conversationUsage.launcherUnit.setAttribute('aria-expanded', 'true');
+        // 持久化的钉住状态在每次打开时恢复。
+        applyUsagePinState(conversationUsage.pinned);
+        positionUsagePopover();
+        renderUsageOverlaySections(conversationUsage.state);
+        startUsageTicker();
+        return;
+      }
+      if (detail.hidden || detail.classList.contains('is-closing')) return;
+      // 收起时一并退出设置模式，下次打开是普通视图。
+      if (conversationUsage.setConfigMode) conversationUsage.setConfigMode(false);
+      // 小窗收起时，挂在 body 上的模型菜单与样式面板一并消失。
+      closeUsageModelMenu();
+      if (conversationUsage.sliderConfig) conversationUsage.sliderConfig.hidden = true;
+      var restoreFocus = detail.contains(document.activeElement);
+      // 显式关闭才取消钉住并落盘；宿主短暂重建导致程序化收起时保留用户选择。
+      if (!options || !options.preservePinned) {
+        conversationUsage.pinned = false;
+        try { localStorage.setItem('wbs-usage-pinned', '0'); } catch (_) {}
+        applyUsagePinState(false);
+      }
+      if (launcher) launcher.setAttribute('aria-expanded', 'false');
+      if (conversationUsage.launcherUnit) conversationUsage.launcherUnit.setAttribute('aria-expanded', 'false');
+      detail.setAttribute('aria-hidden', 'true');
+      // 收起前清掉禁动画类，退场动画照常播放。
+      detail.classList.remove('no-pop-anim');
+      var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (reduceMotion) {
+        detail.hidden = true;
+      } else {
+        detail.classList.add('is-closing');
+        conversationUsage.closeTimer = setTimeout(function () {
+          conversationUsage.closeTimer = null;
+          detail.classList.remove('is-closing');
+          detail.hidden = true;
+        }, 140);
+      }
+      if (restoreFocus && launcher) {
+        conversationUsage.restoringUsageFocus = true;
+        launcher.focus();
+        conversationUsage.restoringUsageFocus = false;
+      }
+      // 不在这里停表：还在生成时浮层里的计时必须继续走，
+      // 计时器自己会在 live 消失且浮层关闭后退出。
+    }
+    // 图钉状态同时落在浮层与入口上：钉住后常显、禁止拖动，左边缘可调宽。
+    function applyUsagePinState(pinned) {
+      var popover = conversationUsage.popover;
+      var launcher = conversationUsage.launcher;
+      if (popover) {
+        popover.classList.toggle('is-pinned', !!pinned);
+        var pin = popover.querySelector('.wbs-session-usage-pin');
+        if (pin) {
+          pin.setAttribute('aria-pressed', pinned ? 'true' : 'false');
+          pin.title = pinned ? '取消钉住' : '钉住小窗';
+          pin.setAttribute('aria-label', pin.title);
+        }
+      }
+      if (launcher) {
+        launcher.classList.toggle('is-pinned', !!pinned);
+        launcher.setAttribute('aria-expanded', pinned ? 'true' : launcher.getAttribute('aria-expanded') || 'false');
+      }
+      if (conversationUsage.launcherUnit) {
+        conversationUsage.launcherUnit.classList.toggle('is-pinned', !!pinned);
+        conversationUsage.launcherUnit.setAttribute('aria-expanded', pinned ? 'true' : (conversationUsage.popover && !conversationUsage.popover.hidden ? 'true' : 'false'));
+      }
+    }
+    function pinUsageDetail() {
+      var launcher = conversationUsage.launcher;
+      if (!launcher) return;
+      conversationUsage.pinned = true;
+      try { localStorage.setItem('wbs-usage-pinned', '1'); } catch (_) {}
+      launcher.setAttribute('aria-expanded', 'true');
+      applyUsagePinState(true);
+      setUsageDetailOpen(true);
+    }
+    function unpinUsageDetail() {
+      conversationUsage.pinned = false;
+      try { localStorage.setItem('wbs-usage-pinned', '0'); } catch (_) {}
+      applyUsagePinState(false);
+      // 解除钉住不直接收起：悬浮模式等指针离开，点击模式留到点外部或 Esc。
+      if (conversationUsage.launcher) conversationUsage.launcher.setAttribute('aria-expanded', 'true');
+      if (conversationUsage.openMode === 'hover') scheduleHideUsageDetail();
+    }
+    // 显式关闭（Esc、点外部、再点图标）才真正收起浮层。
+    function closeUsageDetail() {
+      conversationUsage.pinned = false;
+      try { localStorage.setItem('wbs-usage-pinned', '0'); } catch (_) {}
+      applyUsagePinState(false);
+      setUsageDetailOpen(false);
+    }
+    // 图钉只切换固定状态，永远不带关闭语义；关闭只由图标、Esc 与点外部触发。
+    function toggleUsagePinned() {
+      if (conversationUsage.pinned) unpinUsageDetail();
+      else pinUsageDetail();
+    }
+    // 图标点击：已钉住时只解除；未钉住时展开并钉住，已展开则关闭。
+    function toggleUsageDetailPin() {
+      var popover = conversationUsage.popover;
+      if (!popover) return;
+      if (conversationUsage.pinned) { unpinUsageDetail(); return; }
+      if (!popover.hidden) { closeUsageDetail(); return; }
+      pinUsageDetail();
+    }
+    // 强调色的半透明版本：主题表只给十六进制，这里算成 rgba 供按钮底色使用。
+    function usageAccentSoft(hex, alpha) {
+      var text = String(hex || '').replace('#', '');
+      if (text.length === 3) text = text.charAt(0) + text.charAt(0) + text.charAt(1) + text.charAt(1) + text.charAt(2) + text.charAt(2);
+      var num = parseInt(text, 16);
+      if (!isFinite(num)) return 'rgba(139,92,246,' + (alpha || 0.14) + ')';
+      return 'rgba(' + ((num >> 16) & 255) + ',' + ((num >> 8) & 255) + ',' + (num & 255) + ',' + (alpha || 0.14) + ')';
+    }
+    // 宿主的深浅色标记不统一：WorkDaddy 自己写 data-wbs-theme-id，
+    // CodeDaddy 跟 VS Code 走 cb-dark / data-vscode-theme-name。都拿不到时按
+    // 浮层实际背景亮度兜底——主题色要在深色底上提亮一档（翡翠绿 #10a37f 在
+    // #202126 上偏暗，深色主题用 #2dd4a0）。
+    function usageThemeDark() {
+      try {
+        var html = document.documentElement;
+        var themeId = String(html.getAttribute('data-wbs-theme-id') || '');
+        if (themeId === 'dark' || themeId === 'cyber-purple' || themeId === 'nebula') return true;
+        if (String(html.getAttribute('data-theme') || '') === 'dark') return true;
+        if (/\bcb-dark\b/.test(String(html.className || ''))) return true;
+        var name = document.body ? String(document.body.getAttribute('data-vscode-theme-name') || '') : '';
+        if (/dark/i.test(name)) return true;
+        var popover = conversationUsage.popover;
+        // 低负载：属性标记拿不到深浅色时不再读计算样式兜底，
+        // getComputedStyle 会触发布局/样式重算，是空闲轮询里最重的一步。
+        if (!popover || wbsLiteModeActive()) return false;
+        var bg = window.getComputedStyle(popover).backgroundColor || '';
+        var match = bg.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i);
+        if (!match) return false;
+        var luminance = (Number(match[1]) * 0.299 + Number(match[2]) * 0.587 + Number(match[3]) * 0.114) / 255;
+        return luminance < 0.5;
+      } catch (_) { return false; }
+    }
+    // 主题变量一次性写到浮层根节点：填充、能量层、星点、强调色、顶部光束、
+    // 光晕与瓦片底色都由这一处派生，任何地方都不再各自写一份配色。
+    function usageThemeVars(theme, dark) {
+      var isDark = typeof dark === 'boolean' ? dark : usageThemeDark();
+      var accent = isDark && theme.accentDark ? theme.accentDark : theme.accent;
+      return {
+        '--wbs-slider-color': accent,
+        '--wbs-slider-fill': theme.fill,
+        '--wbs-slider-energy-bg': theme.energy,
+        '--wbs-slider-star': theme.star,
+        '--wbs-usage-accent': accent,
+        '--wbs-usage-accent-soft': usageAccentSoft(accent, 0.14),
+        '--wbs-usage-theme-rail': theme.rail,
+        '--wbs-usage-theme-glow': usageAccentSoft(accent, 0.13),
+        '--wbs-usage-theme-glow-soft': usageAccentSoft(accent, 0.06),
+        '--wbs-usage-theme-tint': usageAccentSoft(accent, 0.10),
+        '--wbs-usage-theme-tint-soft': usageAccentSoft(accent, 0.05),
+      };
+    }
+    function usageApplyThemeVars(node, vars) {
+      if (!node || !node.style) return;
+      for (var key in vars) {
+        if (!Object.prototype.hasOwnProperty.call(vars, key)) continue;
+        node.style.setProperty(key, vars[key]);
+      }
+    }
+    // 滑条样式落在浮层根节点：胶囊 / 光环 / 分段共用同一套结构与交互。
+    // 主题变量同时铺到工具条机器人、模型菜单、样式面板与消息用量卡，
+    // 保证「选了哪套主题，哪一个入口就是哪个颜色」，而不是只有浮层内部换色。
+    // 深浅色判定带 1 秒缓存：轮询每秒都会经过这里，getComputedStyle 兜底
+    // 在拿不到宿主主题标记时是强制样式重算，不能每拍都做一次。
+    function usageThemeDarkCached() {
+      var now = Date.now();
+      var cached = conversationUsage.darkCache;
+      if (cached && now - cached.at < 1000) return cached.value;
+      var value = usageThemeDark();
+      conversationUsage.darkCache = { value: value, at: now };
+      return value;
+    }
+    function applyUsageSliderStyle() {
+      var style = wbsUsagePref('sliderStyle');
+      var theme = null;
+      for (var i = 0; i < USAGE_SLIDER_THEMES.length; i++) {
+        if (USAGE_SLIDER_THEMES[i].key === style) { theme = USAGE_SLIDER_THEMES[i]; break; }
+      }
+      if (!theme) theme = USAGE_SLIDER_THEMES[0];
+      var popover = conversationUsage.popover;
+      var dark = usageThemeDarkCached();
+      // 主题、深浅色与目标节点都没变时跳过整段样式写入：
+      // 800ms 轮询每拍都会调到这儿，重复写 CSS 变量会持续制造样式失效。
+      var styleSig = theme.key + '|' + (dark ? 1 : 0) + '|' + (popover ? 1 : 0) +
+        '|' + (conversationUsage.launcher ? 1 : 0) + '|' + (conversationUsage.launcherUnit ? 1 : 0) +
+        '|' + (conversationUsage.modelMenu ? 1 : 0) + '|' + (conversationUsage.sliderConfig ? 1 : 0);
+      if (conversationUsage.styleSig === styleSig) return;
+      conversationUsage.styleSig = styleSig;
+      conversationUsage.cardAccent = null;
+      var vars = usageThemeVars(theme, dark);
+      // 主题强调色挂到根节点：暂存按钮、快捷短语面板这些浮层之外的 UI
+      // 也要跟主题（含深浅色）一起变色，不能各自去猜一个紫色。
+      try {
+        var rootEl = document.documentElement;
+        if (rootEl) {
+          rootEl.style.setProperty('--wbs-theme-accent', vars['--wbs-usage-accent']);
+          rootEl.style.setProperty('--wbs-theme-accent-soft', vars['--wbs-usage-accent-soft']);
+          rootEl.style.setProperty('--wbs-theme-fill', vars['--wbs-slider-fill']);
+          rootEl.setAttribute('data-wbs-theme-accent', theme.key);
+        }
+      } catch (_) {}
+      if (!popover) return;
+      popover.setAttribute('data-usage-slider-style', theme.key);
+      popover.setAttribute('data-usage-theme-name', theme.name.toUpperCase());
+      usageApplyThemeVars(popover, vars);
+      // 外部节点（机器人、菜单、面板）在浮层之外，只取用得上的一小部分变量。
+      var targets = [conversationUsage.launcher, conversationUsage.launcherUnit,
+        conversationUsage.modelMenu, conversationUsage.sliderConfig];
+      for (var t = 0; t < targets.length; t++) {
+        usageApplyThemeVars(targets[t], {
+          '--wbs-usage-accent': vars['--wbs-usage-accent'],
+          '--wbs-usage-accent-soft': vars['--wbs-usage-accent-soft'],
+          '--wbs-slider-color': vars['--wbs-slider-color'],
+          '--wbs-slider-fill': vars['--wbs-slider-fill'],
+          '--wbs-slider-star': vars['--wbs-slider-star'],
+        });
+      }
+      // 标题栏不再挂主题名胶囊（纯装饰，深色下看着就是一块白边小黑块），
+      // 主题身份由浮层根节点的 data-usage-theme-name 表达。
+      // 会话指标卡（每条回答末尾）是独立节点，不继承浮层变量：换主题必须顺手
+      // 把强调色刷下去，否则胶囊变翡翠绿、下面的用量卡还是上一套颜色。
+      var cards = document.querySelectorAll('.wbs-message-usage');
+      for (var c = 0; c < cards.length; c++) {
+        cards[c].style.setProperty('--wbs-message-accent', vars['--wbs-usage-accent']);
+      }
+    }
+    function collapseUsageDetailIfIdle() {
+      var launcher = conversationUsage.launcher;
+      var popover = conversationUsage.popover;
+      if (!launcher || conversationUsage.pinned) return;
+      // 拖动/调宽期间指针可能短暂离开浮层；这一拍先延后，结束后必须再检查一次。
+      if (conversationUsage.interacting) {
+        scheduleHideUsageDetail();
+        return;
+      }
+      // 设置模式开着时不自动收起，否则拖动/点击都会被打断。
+      if (conversationUsage.configuring) return;
+      var modelMenu = conversationUsage.modelMenu;
+      if (modelMenu && !modelMenu.hidden && (modelMenu.matches(':hover') || modelMenu.contains(document.activeElement))) return;
+      var unit = conversationUsage.launcherUnit;
+      if (unit && (unit.matches(':hover') || unit.contains(document.activeElement))) return;
+      if (launcher.matches(':hover') || (popover && popover.matches(':hover'))) return;
+      if (popover && popover.contains(document.activeElement)) return;
+      if (launcher.contains(document.activeElement)) return;
+      setUsageDetailOpen(false);
+    }
+    function scheduleHideUsageDetail() {
+      if (conversationUsage.hoverTimer) clearTimeout(conversationUsage.hoverTimer);
+      conversationUsage.hoverTimer = setTimeout(function () {
+        conversationUsage.hoverTimer = null;
+        collapseUsageDetailIfIdle();
+      }, 160);
+    }
+    // 数据瓦片：速度和会话统计共用一套排版，标签在上、数值在下。
+    function usageTile(key, label) {
+      var tile = el('div', 'wbs-usage-tile');
+      tile.setAttribute('data-usage-tile', key);
+      tile.appendChild(el('span', 'wbs-usage-tile-label', label));
+      tile.appendChild(el('span', 'wbs-usage-tile-value', '—'));
+      return tile;
+    }
+    // 本轮 / 平均速度，会话积分、耗时、次数与总 Token 都在这一块补齐。
+    function renderUsageStats(popover, metrics, state) {
+      var stats = popover.querySelector('.wbs-session-usage-stats');
+      if (!stats) return;
+      var average = metrics.weightedTps !== null ? metrics.weightedTps : metrics.averageTps;
+      var turn = latestUsageTurn(state);
+      var turnDuration = 0;
+      if (turn) {
+        var wallMs = turn.finishedAt > 0 && turn.userStartedAt > 0 && turn.finishedAt > turn.userStartedAt
+          ? turn.finishedAt - turn.userStartedAt : 0;
+        turnDuration = wallMs > 0 ? wallMs : usageNumber(turn.durationMs);
+        if (!turnDuration && turn.finishedAt > turn.startedAt) turnDuration = turn.finishedAt - turn.startedAt;
+      }
+      var turnSpeed = turn ? usageTurnSpeedValue(turn) : null;
+      if (turnSpeed === null) turnSpeed = metrics.lastTps;
+      var values = {
+        turnDuration: turnDuration > 0 ? formatUsageDuration(turnDuration) : '',
+        turnSpeed: turnSpeed !== null ? formatUsageSpeed(turnSpeed) : '',
+        turnTokens: turn && turn.tokens > 0 ? formatUsageTokens(turn.tokens) : '',
+        turnCredit: turn && turn.creditKnown ? formatUsageCredit(turn.credit, true) : '',
+        sessionDuration: metrics.cumulativeDurationMs > 0 ? formatUsageDuration(metrics.cumulativeDurationMs) : '',
+        sessionTokens: metrics.cumulativeTokens > 0 ? formatUsageTokens(metrics.cumulativeTokens) : '',
+        // 会话总积分只要宿主回报过就算 0 也显示，避免用户以为没统计。
+        sessionCredit: metrics.cumulativeCreditKnown ? formatUsageCredit(metrics.cumulativeCredit, metrics.cumulativeCreditKnown) : '',
+        averageSpeed: average !== null ? formatUsageSpeed(average) : '',
+      };
+      var any = false;
+      WBS_USAGE_TILES.forEach(function (tile) {
+        var node = stats.querySelector('[data-usage-tile="' + tile.key + '"]');
+        if (!node) return;
+        var text = values[tile.key] || '';
+        var visible = !!text && wbsUsagePlacement(tile.key) !== 'off';
+        // 设置模式下八块都露出来，置灰的也要能点回来。
+        node.hidden = !visible && !conversationUsage.configuring;
+        if (!visible) return;
+        var value = node.querySelector('.wbs-usage-tile-value');
+        if (value) value.textContent = text;
+        any = true;
+      });
+      stats.hidden = !any && !conversationUsage.configuring;
+    }
+    function renderConversationUsage(state) {
+      conversationUsage.state = state || null;
+      var popover = conversationUsage.popover;
+      var launcher = conversationUsage.launcher;
+      if (!popover || !launcher) return;
+      var metrics = buildUsageMetrics(state);
+      conversationUsage.metrics = metrics;
+      // 生成中在图标右上角点一颗脉冲点，收起状态也能看出正在跑。
+      launcher.classList.toggle('is-live', !!metrics.live);
+      popover.classList.toggle('is-pinned', !!conversationUsage.pinned);
+      launcher.classList.toggle('is-pinned', !!conversationUsage.pinned);
+      // 钉住样式画在整块上，所以这块容器也要跟着切。
+      if (conversationUsage.launcherUnit) conversationUsage.launcherUnit.classList.toggle('is-pinned', !!conversationUsage.pinned);
+      applyUsageSliderStyle();
+      // 有无会话只影响数据，不影响入口：空会话、首页输入框同样显示机器人。
+      var ready = conversationUsageEnabled && ensureUsageLauncher();
+      launcher.hidden = !ready;
+      if (conversationUsage.launcherUnit) conversationUsage.launcherUnit.hidden = !ready;
+      if (!ready) {
+        if (conversationUsage.setConfigMode) conversationUsage.setConfigMode(false);
+        if (!popover.hidden) setUsageDetailOpen(false, { preservePinned: true });
+        launcher.classList.remove('is-live');
+        if (conversationUsage.launcherUnit) conversationUsage.launcherUnit.classList.remove('is-live');
+        stopUsageTicker();
+        removeUsageMessageCards();
+        return;
+      }
+      if (!popover.hidden) renderUsageOverlaySections(state);
+      // 进行中提示在图标与浮层各有一处，浮层收起时也要刷新（否则只有展开才走计时）。
+      ensureUsageLauncherLiveState();
+      startUsageTicker();
+      applyI18n(launcher);
+      applyI18n(popover);
+    }
+    // 本轮生成速度：优先用请求起止耗时，太短时退回累计耗时，避免慢请求算出假高速。
+    function usageTurnSpeedValue(turn) {
+      if (!turn) return null;
+      var duration = usageNumber(turn.durationMs);
+      var started = usageNumber(turn.startedAt);
+      // 流式期间还没有 finishedAt，用「现在」当终点，速度才是一条会动的读数。
+      var finished = usageNumber(turn.finishedAt) || (turn.streaming ? Date.now() : 0);
+      if ((!duration || duration < 300) && started > 0 && finished > started) duration = finished - started;
+      if (duration < 300) return null;
+      var output = usageNumber(turn.outputTokens);
+      if (!output) return null;
+      var speed = output / (duration / 1000);
+      if (!isFinite(speed) || speed <= 0 || speed > 2000) return null;
+      return speed;
+    }
+    // 最近一条已完成的轮次，用于「本轮」四块瓦片。
+    function latestUsageTurn(state) {
+      var turns = state && state.turns || [];
+      for (var i = turns.length - 1; i >= 0; i--) {
+        if (turns[i] && turns[i].calls) return turns[i];
+      }
+      return null;
+    }
+    // ===== 每条回答末尾的指标卡 =====
+    // 每条回答都有一张「本轮指标」；「会话指标」与模型表挂在最后一轮。
+    // 流式中的这一轮用 liveTurn 先出卡，不再等回答写完才出现。
+    function usageMessageTurn(state, messageId) {
+      var turns = state && state.turns || [];
+      if (!messageId) return null;
+      for (var i = 0; i < turns.length; i++) {
+        if (turns[i] && turns[i].lastAssistantId === messageId) return turns[i];
+      }
+      if (state && state.liveTurn && state.liveTurn.lastAssistantId === messageId) return state.liveTurn;
+      return null;
+    }
+    function usageMessageDuration(turn) {
+      if (!turn) return 0;
+      // 流式期间「耗时」是已经跑了多久，每秒都在涨，不是 0。
+      var finished = usageNumber(turn.finishedAt) || (turn.streaming ? Date.now() : 0);
+      var userStarted = usageNumber(turn.userStartedAt);
+      var wall = finished > 0 && userStarted > 0 && finished > userStarted ? finished - userStarted : 0;
+      var duration = wall > 0 ? wall : usageNumber(turn.durationMs);
+      if (!duration && finished > usageNumber(turn.startedAt)) duration = finished - usageNumber(turn.startedAt);
+      return duration;
+    }
+    function usageMessageStat(label, value, key) {
+      var stat = el('span', 'wbs-message-usage-stat');
+      if (key) stat.setAttribute('data-wbs-stat', key);
+      stat.appendChild(el('span', 'wbs-message-usage-stat-label', label));
+      stat.appendChild(el('strong', 'wbs-message-usage-stat-value', value || '—'));
+      return stat;
+    }
+    function usageMessageStatLine(turn, metrics, last, prefix) {
+      var line = el('div', 'wbs-message-usage-line');
+      var speed = usageTurnSpeedValue(turn);
+      if (speed === null && last && metrics) speed = metrics.lastTps;
+      line.appendChild(usageMessageStat('Token', formatUsageTokens(turn.tokens), prefix + '-token'));
+      line.appendChild(usageMessageStat('积分', turn.creditKnown ? formatUsageCredit(turn.credit, true) : '—', prefix + '-credit'));
+      line.appendChild(usageMessageStat('速度', speed !== null ? formatUsageSpeed(speed) : '—', prefix + '-speed'));
+      var duration = usageMessageDuration(turn);
+      line.appendChild(usageMessageStat('耗时', duration > 0 ? formatUsageDuration(duration) : '—', prefix + '-duration'));
+      return line;
+    }
+    function usageMessageModels(state) {
+      var models = state && state.models || [];
+      // 排序看真实对话次数（越常用的模型越靠前），但次数本身不上表：
+      // 用户要的是「谁用得最多」，不是每行多一个要读的数字。
+      return models.slice().sort(function (a, b) {
+        return (usageNumber(b.calls) - usageNumber(a.calls)) || (usageNumber(b.tokens) - usageNumber(a.tokens));
+      });
+    }
+    // ===== 模型倍率 / 夜间折扣 / 官方图标 =====
+    // 倍率只认官方：宿主模型目录（provider options 里的倍率字段）优先，其次读
+    // 官方模型选择面板上直接印着的「×0.11」。都读不到才退回参考表，并明确标注
+    // 「参考」——倍率随活动变，写死一张表等于自己造一份假数据。
+    var WBS_MODEL_RATE_KEYS = ['credits', 'credit', 'creditMultiplier', 'creditRatio', 'creditRate',
+      'multiplier', 'ratio', 'rate', 'priceRatio', 'costRatio', 'points', 'creditCost', 'creditPerCall'];
+    var WBS_MODEL_RATE_CONTAINERS = ['pricing', 'price', 'cost', 'credit', 'credits', 'billing',
+      'meta', 'extra', 'attributes', 'config'];
+    // 官方公开倍率（2026-12 整理）。只在读不到官方字段时兜底，界面标「参考」。
+    var WBS_MODEL_RATE_REFERENCE = [
+      { test: /hy\s*4|hy4|hy-4/i, rate: 0 },
+      { test: /deepseek.*flash/i, rate: 0.06 },
+      { test: /deepseek.*pro/i, rate: 0.16 },
+      { test: /minimax.*m3/i, rate: 0.25 },
+      { test: /kimi.*k2\.6/i, rate: 0.52 },
+      { test: /glm.*5\.[12]/i, rate: 0.79 },
+      { test: /kimi.*k3/i, rate: 1.62 },
+    ];
+    // 夜间折扣窗口按官方公开规则：DeepSeek 两个版本「工作日 09–12、14–18 原价，
+    // 其余全部 5 折」；GLM-5.2 每天 23:00–08:00。比例未知时不编数字，只报「折扣中」。
+    var WBS_DISCOUNT_RULES = [
+      {
+        key: 'deepseek-offpeak',
+        test: /deepseek/i,
+        ratio: 0.5,
+        window: function (date) {
+          var day = date.getDay();
+          var hour = date.getHours() + date.getMinutes() / 60;
+          var weekday = day >= 1 && day <= 5;
+          var peak = weekday && ((hour >= 9 && hour < 12) || (hour >= 14 && hour < 18));
+          return { active: !peak, ratio: 0.5 };
+        },
+      },
+      {
+        key: 'glm-night',
+        test: /glm.?5\.2|glm5\.2|glm-5v/i,
+        ratio: null,
+        window: function (date) {
+          var hour = date.getHours();
+          return { active: hour >= 23 || hour < 8, ratio: null };
+        },
+      },
+    ];
+    function usageFiniteRate(value) {
+      // 只接受真数字或纯数字字符串：usageNumber 会把 'abc' 也算成 0，
+      // 那会让一个根本读不到倍率的模型被显示成「免费」。
+      var num;
+      if (typeof value === 'number') num = value;
+      // 宿主的模型目录把倍率写成 "x0.35" / "×0.35"，数字前面带一个倍数符号；
+      // 只认纯数字的话，整个目录的倍率都会被当成「读不到」。
+      else if (typeof value === 'string' && /^\s*[x×*]\s*\d+(\.\d+)?\s*$/i.test(value)) {
+        num = Number(value.replace(/[x×*\s]/gi, ''));
+      } else if (typeof value === 'string' && /^\s*\d+(\.\d+)?\s*$/.test(value)) num = Number(value);
+      else return null;
+      if (!isFinite(num) || num < 0) return null;
+      // 倍率是「相对 1.0 的倍数」，超过 100 的一定是 token 数或积分余额。
+      if (num > 100) return null;
+      return num;
+    }
+    // 深度受限地在对象里找倍率字段：模型目录的字段名各版本不一致，
+    // 但都落在 credits / multiplier / ratio 这几个词根上。
+    function usageRateFromObject(value, depth) {
+      if (!value || typeof value !== 'object' || depth > 2) return null;
+      var keys;
+      try { keys = Object.keys(value); } catch (_) { return null; }
+      for (var i = 0; i < keys.length; i++) {
+        var key = keys[i];
+        var lower = key.toLowerCase();
+        if (WBS_MODEL_RATE_KEYS.indexOf(key) >= 0 || WBS_MODEL_RATE_KEYS.indexOf(lower) >= 0) {
+          var direct = usageFiniteRate(value[key]);
+          if (direct !== null) return direct;
+          if (value[key] && typeof value[key] === 'object') {
+            var nested = usageFiniteRate(value[key].rate || value[key].ratio || value[key].multiplier || value[key].credits);
+            if (nested !== null) return nested;
+          }
+        }
+        if (WBS_MODEL_RATE_CONTAINERS.indexOf(lower) >= 0 && value[key] && typeof value[key] === 'object') {
+          var inner = usageRateFromObject(value[key], depth + 1);
+          if (inner !== null) return inner;
+        }
+      }
+      return null;
+    }
+    // 官方模型面板（下拉）里每一项都印着倍率：直接读它，比猜字段更准，
+    // 也让「官方调价后自动跟上」这件事不依赖我们改代码。
+    function usageOfficialModelNodes() {
+      var seeds = ['[role="listbox"]', '[role="menu"]', '[data-radix-popper-content-wrapper]',
+        '[class*="model-select" i]', '[class*="modelSelect" i]', '[class*="model-list" i]'];
+      var nodes = [];
+      for (var i = 0; i < seeds.length; i++) {
+        var found = document.querySelectorAll(seeds[i]);
+        for (var j = 0; j < found.length && j < 6; j++) nodes.push(found[j]);
+      }
+      return nodes;
+    }
+    function usageNormalizeModelName(text) {
+      return String(text || '').replace(/\s+/g, '').toLowerCase();
+    }
+    function usageModelNodeText(node) {
+      if (!node) return '';
+      var text = String(node.textContent || '');
+      return text.replace(/\s+/g, ' ').trim();
+    }
+    // 从官方面板抓「倍率 + 折扣标签」两件事，结果按模型 id 缓存在内存里。
+    // 抓不到就返回 null，由调用方退回参考表，绝不影响正常渲染。
+    // 命中的节点可能有多个（外层容器也包含模型名），取文本最短的那个才是这一行本身；
+    // 否则会把整个下拉里第一个 ×N 当成这个模型的倍率。
+    function usageScanOfficialModelMeta(modelId, modelName) {
+      if (!modelId && !modelName) return null;
+      var want = usageNormalizeModelName(modelName || modelId);
+      if (!want) return null;
+      var nodes = usageOfficialModelNodes();
+      var best = null;
+      var bestLength = Infinity;
+      for (var i = 0; i < nodes.length; i++) {
+        var items = nodes[i].querySelectorAll('[role="option"],[role="menuitem"],li,button,div');
+        for (var j = 0; j < items.length && j < 80; j++) {
+          var item = items[j];
+          var text = usageModelNodeText(item);
+          // 一行模型项不会超过这个长度；再长就是整个下拉容器了。
+          if (!text || text.length > 160) continue;
+          var normalized = usageNormalizeModelName(text);
+          if (normalized.indexOf(want) < 0) continue;
+          if (text.length >= bestLength) continue;
+          best = { item: item, text: text };
+          bestLength = text.length;
+        }
+      }
+      if (!best) return null;
+      var text = best.text;
+      var rateMatch = text.match(/(?:×|x)\s*(\d+(?:\.\d+)?)/i) || text.match(/(\d+(?:\.\d+)?)\s*(?:×|x)(?![a-z])/i);
+      var meta = {
+        rate: rateMatch ? Number(rateMatch[1]) : null,
+        discount: /夜间折扣|限时免费|off.?peak|discount/i.test(text),
+        discountLabel: (/夜间折扣/.test(text) ? '夜间折扣' : (/限时免费/.test(text) ? '限时免费' : '')),
+      };
+      // 这里不再顺手抓下拉里的图标节点：那一行里通常还有「选中对勾」（lucide-check），
+      // 取第一个 svg 往往就取到它，于是模型图标变成一枚大对勾。
+      // 图标统一走模型目录的 option.icon（见 usageIconFromOption），那儿拿到的才是品牌标。
+      if (meta.rate === null && !meta.discount) return null;
+      return meta;
+    }
+    function usageModelMeta(modelId, modelName) {
+      var key = String(modelId || modelName || '');
+      var cache = conversationUsage.modelMeta || (conversationUsage.modelMeta = Object.create(null));
+      var cached = cache[key];
+      if (cached && Date.now() - cached.at < 30000) return cached.value;
+      var value = usageScanOfficialModelMeta(modelId, modelName) || null;
+      // 模型目录（宿主 provider 的 options）里的 credits 是最直接的一份倍率，
+      // 按 id 精确匹配、不依赖官方下拉有没有展开过，优先级高于从下拉文本里抓的读数。
+      var option = usageOptionById(modelId);
+      var catalogRate = option ? usageRateFromObject(option, 0) : null;
+      if (catalogRate !== null) {
+        value = Object.assign({ discount: false, discountLabel: '' }, value || {}, { rate: catalogRate });
+      }
+      cache[key] = { at: Date.now(), value: value };
+      return value;
+    }
+    function usageReferenceRate(modelName) {
+      var name = String(modelName || '');
+      for (var i = 0; i < WBS_MODEL_RATE_REFERENCE.length; i++) {
+        if (WBS_MODEL_RATE_REFERENCE[i].test.test(name)) return WBS_MODEL_RATE_REFERENCE[i].rate;
+      }
+      return null;
+    }
+    function usageDiscountRule(modelId, modelName) {
+      var name = String(modelName || '') + ' ' + String(modelId || '');
+      for (var i = 0; i < WBS_DISCOUNT_RULES.length; i++) {
+        if (WBS_DISCOUNT_RULES[i].test.test(name)) return WBS_DISCOUNT_RULES[i];
+      }
+      return null;
+    }
+    function usageCountdownText(ms) {
+      var total = Math.max(0, Math.round(ms / 1000));
+      if (total < 60) return '不到 1 分钟';
+      var minutes = Math.round(total / 60);
+      if (minutes < 60) return minutes + ' 分钟';
+      var hours = Math.floor(minutes / 60);
+      var rest = minutes % 60;
+      if (hours < 24) return rest ? (hours + ' 小时 ' + rest + ' 分') : (hours + ' 小时');
+      return Math.round(hours / 24) + ' 天';
+    }
+    // 折扣态：active 表示此刻在折扣窗口里，until 是「下一次状态翻转」的时刻。
+    // 进了折扣期按 ratio 折算倍率，退出就恢复原价——所以倍率必须跟着窗口算，
+    // 不能缓存在页面里当常量。
+    function usageDiscountState(modelId, modelName, now) {
+      var rule = usageDiscountRule(modelId, modelName);
+      if (!rule) return null;
+      var at = usageNumber(now) || Date.now();
+      // 按分钟缓存：同一分钟内折扣窗口与翻转时刻不会变，空闲轮询不必
+      // 每次都做最多 1500 次分钟级边界探测。缓存键带分钟号，跨分钟自动
+      // 失效；单测显式传入不同 now 时也各自落在不同键上，互不串值。
+      var minute = Math.floor(at / 60000);
+      var cacheKey = rule.key + '|' + String(modelId || '') + '|' + String(modelName || '') + '|' + minute;
+      var cache = conversationUsage.discountCache || (conversationUsage.discountCache = Object.create(null));
+      var cached = cache[cacheKey];
+      if (cached) return cached;
+      var date = new Date(at);
+      var current = rule.window(date);
+      var until = 0;
+      var probe = new Date(date.getTime());
+      // 逐分钟向前探边界（最多 25 小时，跨周末也够）：规则本身是「时段」，
+      // 解析式子写死在代码里反而更容易和官方口径错位。
+      for (var step = 1; step <= 1500; step++) {
+        probe = new Date(date.getTime() + step * 60000);
+        var next = rule.window(probe);
+        if (next.active !== current.active) { until = probe.getTime(); break; }
+      }
+      if (!until) until = date.getTime() + 24 * 3600000;
+      var value = {
+        key: rule.key,
+        active: current.active,
+        ratio: current.ratio !== null && current.ratio !== undefined ? current.ratio : rule.ratio,
+        until: until,
+      };
+      // 缓存上限：模型数量有限，但防止异常 id 把字典撑大。
+      var keys = Object.keys(cache);
+      if (keys.length > 120) {
+        for (var ci = 0; ci < keys.length; ci++) {
+          if (keys[ci] !== cacheKey) delete cache[keys[ci]];
+        }
+      }
+      cache[cacheKey] = value;
+      return value;
+    }
+    // 宿主模型目录里每个模型都带 icon：要么是 ModelIcon（props.url 指向官方 CDN
+    // 或安装目录里的品牌图），要么是品牌图标组件（DeepSeekIcon / KimiIcon / HunyuanIcon…）。
+    // React 元素本身就是 { type, props } 的普通对象，纯函数组件直接调用后就能序列化成
+    // 静态 SVG —— 不必等官方下拉展开再去抓 DOM（那条路上抓到的是「选中对勾」）。
+    // 只允许 SVG 的一小撮标签与属性，避免把宿主任意字符串原样 innerHTML 进页面。
+    var USAGE_ICON_TAGS = { svg: 1, g: 1, path: 1, rect: 1, circle: 1, ellipse: 1, line: 1,
+      polygon: 1, polyline: 1, defs: 1, clipPath: 1, mask: 1, title: 1, img: 1 };
+    var USAGE_ICON_ATTRS = { d: 1, fill: 1, 'fill-rule': 1, 'fill-opacity': 1, 'clip-path': 1,
+      'clip-rule': 1, transform: 1, viewBox: 1, width: 1, height: 1, xmlns: 1, r: 1, cx: 1,
+      cy: 1, x: 1, y: 1, rx: 1, ry: 1, points: 1, stroke: 1, 'stroke-width': 1,
+      'stroke-linecap': 1, 'stroke-linejoin': 1, opacity: 1, id: 1, src: 1, alt: 1 };
+    var USAGE_ICON_URL = /^(?:https?:|file:|data:image\/)/i;
+    // 单色档位图标（currentColor 的 SVG）当图片加载会变黑，必须走 mask 才好跟随文字色。
+    var USAGE_ICON_MASK_SRC = /\/model-icon\/wb-[A-Za-z0-9_-]+\.svg(?:[?#\s"']|$)/i;
+    function usageIconAttrName(key) {
+      if (key === 'className') return 'class';
+      if (key === 'viewBox' || key === 'preserveAspectRatio') return key;
+      return String(key).replace(/[A-Z]/g, function (ch) { return '-' + ch.toLowerCase(); });
+    }
+    function usageIconMarkup(node, depth) {
+      if (!node || depth > 8) return '';
+      if (typeof node === 'string') return node;
+      if (typeof node === 'number') return String(node);
+      if (Array.isArray(node)) {
+        var joined = '';
+        for (var n = 0; n < node.length; n++) joined += usageIconMarkup(node[n], depth);
+        return joined;
+      }
+      if (typeof node !== 'object') return '';
+      var type = node.type;
+      var props = node.props || {};
+      if (type && typeof type === 'object') {
+        // memo / forwardRef 外面包了一层，真正干活的是里面那个函数。
+        if (typeof type.render === 'function') {
+          try { return usageIconMarkup(type.render(props, null), depth + 1); } catch (_e) { return ''; }
+        }
+        if (type.type) return usageIconMarkup(Object.assign({}, node, { type: type.type }), depth + 1);
+        return '';
+      }
+      if (typeof type === 'function') {
+        var rendered;
+        try {
+          // class 组件不能当函数调用，new 出来再取 render()；函数组件带 hook 会抛错，
+          // 抛错时安静返回空串，行里退回首字母牌，绝不影响菜单本身。
+          rendered = type.prototype && type.prototype.isReactComponent
+            ? new type(props).render() : type(props);
+        } catch (_e) { return ''; }
+        return usageIconMarkup(rendered, depth + 1);
+      }
+      if (typeof type !== 'string' || !USAGE_ICON_TAGS[type]) return '';
+      var attrs = '';
+      var keys = Object.keys(props);
+      for (var i = 0; i < keys.length; i++) {
+        var key = keys[i];
+        if (key === 'children' || key === 'key' || key === 'ref') continue;
+        var value = props[key];
+        var kind = typeof value;
+        if (value === null || value === undefined || kind === 'object' || kind === 'function' || kind === 'boolean') continue;
+        var name = usageIconAttrName(key);
+        if (!USAGE_ICON_ATTRS[name]) continue;
+        attrs += ' ' + name + '="' + String(value)
+          .replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;') + '"';
+      }
+      if (type === 'img') return '<img' + attrs + '>';
+      return '<' + type + attrs + '>' + usageIconMarkup(props.children, depth + 1) + '</' + type + '>';
+    }
+    // 返回 { type: 'img', src } 或 { type: 'svg', markup }；都拿不到才交给首字母牌。
+    function usageIconFromOption(option) {
+      var icon = option && option.icon;
+      if (!icon || typeof icon !== 'object') return null;
+      var url = icon.props && icon.props.url;
+      if (typeof url === 'string' && USAGE_ICON_URL.test(url)) return { type: 'img', src: url };
+      var markup = usageIconMarkup(icon, 0);
+      if (!markup) return null;
+      if (/^<img\b/i.test(markup)) {
+        var src = markup.match(/\ssrc="([^"]+)"/i);
+        return src && USAGE_ICON_URL.test(src[1]) ? { type: 'img', src: src[1] } : null;
+      }
+      return /^<svg\b/i.test(markup) ? { type: 'svg', markup: markup } : null;
+    }
+    // 图标组件的名字：memo / forwardRef 会套几层，一直拆到真正的那个函数。
+    function usageIconComponentName(icon) {
+      var type = icon && icon.type;
+      var depth = 0;
+      while (type && typeof type === 'object' && depth++ < 4) type = type.type || type.render;
+      return typeof type === 'function' ? String(type.name || '') : '';
+    }
+    // 用户自建的第三方模型（custom-local:kimi-k3.1-pro）宿主只给一个通用方块图标；
+    // 同名的标准模型就在同一个列表里，借它的品牌标过来，两行才不会一个鲸鱼一个方块。
+    function usageSiblingOption(option) {
+      var id = String(option && option.id || '');
+      var at = id.indexOf(':');
+      if (at < 0) return null;
+      var tail = id.slice(at + 1);
+      if (!tail) return null;
+      var options = conversationUsage.rawModelOptions || [];
+      for (var i = 0; i < options.length; i++) {
+        var other = options[i];
+        if (!other || other === option || String(other.id) !== tail) continue;
+        // 对方也只是通用图标就没必要借，避免方块换方块。
+        if (/^Default/.test(usageIconComponentName(other.icon))) continue;
+        return other;
+      }
+      return null;
+    }
+    // 目录里按 id 找模型对象：明细行只带 id/name，图标与倍率还要回目录里取。
+    function usageOptionById(modelId) {
+      var text = String(modelId || '');
+      if (!text) return null;
+      var options = conversationUsage.rawModelOptions || [];
+      for (var i = 0; i < options.length; i++) {
+        if (options[i] && String(options[i].id) === text) return options[i];
+      }
+      return null;
+    }
+    // 序列化一次就存住：菜单一次重绘要画 21 行，图标不该每次都重建。
+    // provider 每次读出来都是新对象，所以按 id + 图标来源签名缓存，不比对元素身份。
+    function usageOptionIcon(option) {
+      if (!option || !option.icon) return null;
+      var cache = conversationUsage.modelIcons || (conversationUsage.modelIcons = Object.create(null));
+      var key = String(option.id || '');
+      var props = option.icon.props || {};
+      var type = option.icon.type;
+      var signature = (typeof props.url === 'string' ? props.url : '') + '|' +
+        (typeof type === 'function' ? (type.name || 'fn') : (type && type.type && type.type.name || 'obj'));
+      var hit = cache[key];
+      if (hit && hit.signature === signature && Date.now() - hit.at < 5 * 60000) return hit.value;
+      var value = usageIconFromOption(option);
+      // 宿主对自建模型只给通用方块：能从同名标准模型借到品牌标就借。
+      if (!value || /^Default/.test(usageIconComponentName(option.icon))) {
+        var sibling = usageSiblingOption(option);
+        var borrowed = sibling ? usageIconFromOption(sibling) : null;
+        if (borrowed) value = borrowed;
+      }
+      cache[key] = { signature: signature, value: value, at: Date.now() };
+      return value;
+    }
+    function usageModelIconHtml(icon, modelName, modelId) {
+      if (icon && icon.type === 'img' && USAGE_ICON_URL.test(icon.src)) {
+        var iconSrc = icon.src.replace(/"/g, '&quot;');
+        // 宿主的「工作强度」档位图标（wb-fast / wb-balanced / wb-primary）是 currentColor
+        // 单色 SVG。走 <img> 时 SVG 是独立文档，currentColor 解析成初始值黑色，深色主题下
+        // 就成了一排黑图标。这类图标改走 CSS mask，颜色由 background-color:currentColor
+        // 决定，跟随所在行的文字色，深浅主题都正确；彩色品牌图标仍原样走 img。
+        if (USAGE_ICON_MASK_SRC.test(icon.src)) {
+          return '<i class="wbs-message-usage-model-icon is-mask" aria-hidden="true" style="--wbs-icon-mask:url(&quot;' + iconSrc + '&quot;)"></i>';
+        }
+        return '<img class="wbs-message-usage-model-icon" src="' + iconSrc + '" alt="" loading="lazy">';
+      }
+      if (icon && icon.type === 'svg') {
+        return '<i class="wbs-message-usage-model-icon is-svg">' + icon.markup + '</i>';
+      }
+      // 目录里实在没有图标（例如用户自建的第三方模型）才用首字母牌，颜色仍是主题色。
+      var letter = String(modelName || modelId || '?').replace(/[^0-9A-Za-z\u4e00-\u9fa5]/g, '').charAt(0).toUpperCase() || '?';
+      return '<i class="wbs-message-usage-model-icon is-letter">' + letter + '</i>';
+    }
+    function usageModelRateText(meta, rateInfo) {
+      if (!rateInfo) return '';
+      // 没有官方倍率、参考表也没命中时 rate 是 null（不是 0）。以前这里直接
+      // rateInfo.rate.toFixed(...) 会抛 TypeError，把整张模型菜单的渲染带崩：
+      // 菜单撑开了但没定位，停在小窗外面，看起来就是「点模型没反应」。
+      var rate = rateInfo.rate;
+      if (rate === null || rate === undefined || rate === '' || !isFinite(Number(rate))) return '';
+      rate = Number(rate);
+      if (rate === 0) return '免费';
+      return '×' + (rate % 1 === 0 ? rate.toFixed(0) : String(Number(rate.toFixed(3))));
+    }
+    // 一行需要的全部信息：官方图标、完整模型名、倍率（折扣期按折后价）、
+    // 折扣倒计时（进入前 / 折扣中两种口径）。
+    function usageModelRowInfo(item) {
+      var modelId = String(item.modelId || '');
+      var modelName = String(item.modelName || item.modelId || '未知模型');
+      var meta = usageModelMeta(modelId, modelName);
+      var rate = meta && meta.rate !== null && meta.rate !== undefined ? meta.rate : null;
+      var rateSource = rate !== null ? 'official' : 'none';
+      if (rate === null) {
+        var reference = usageReferenceRate(modelName);
+        if (reference !== null) { rate = reference; rateSource = 'reference'; }
+      }
+      var discount = usageDiscountState(modelId, modelName, Date.now());
+      var shown = rate;
+      if (rate !== null && discount && discount.active && discount.ratio) {
+        shown = Math.round(rate * discount.ratio * 1000) / 1000;
+      }
+      var note = '';
+      var tag = '';
+      if (discount) {
+        tag = '夜间折扣';
+        if (discount.active) {
+          note = (discount.ratio ? ('已按 ' + Math.round(discount.ratio * 100) + '% 计价，') : '') +
+            '还有 ' + usageCountdownText(discount.until - Date.now()) + ' 结束';
+        } else {
+          // 倒计时必须是句首字面量（「预计 …」），翻译器只从每个位置的首字符
+          // 找 key：以 {time} 开头的模板永远匹配不到，英文界面就会剩半句中文。
+          note = '预计 ' + usageCountdownText(discount.until - Date.now()) + '后进入' +
+            (discount.ratio ? (' ' + Math.round(discount.ratio * 100) + '% 折扣') : '折扣时段');
+        }
+      }
+      // 图标永远从模型目录取（item 里带了就直接用，明细行只有 id 就回目录查），
+      // 目录里没有才退回首字母牌。
+      var option = item.option || usageOptionById(modelId);
+      return {
+        modelId: modelId,
+        modelName: modelName,
+        meta: meta,
+        rate: shown,
+        rateSource: rateSource,
+        originalRate: rate,
+        discount: discount,
+        tag: tag,
+        note: note,
+        icon: usageModelIconHtml(option ? usageOptionIcon(option) : null, modelName, modelId),
+      };
+    }
+    function usageMessageModelCell(kind, text) {
+      var cell = el('span', 'wbs-message-usage-model-cell wbs-message-usage-model-num');
+      cell.setAttribute('data-wbs-cell', kind);
+      cell.textContent = text;
+      return cell;
+    }
+    function usageMessageModelRow(item, index) {
+      var info = usageModelRowInfo(item);
+      var row = el('div', 'wbs-message-usage-model-row');
+      row.setAttribute('data-wbs-model-row', String(index));
+      var iconCell = el('span', 'wbs-message-usage-model-cell wbs-message-usage-model-glyph');
+      iconCell.innerHTML = info.icon;
+      row.appendChild(iconCell);
+      var nameCell = el('span', 'wbs-message-usage-model-cell wbs-message-usage-model-name');
+      nameCell.setAttribute('data-wbs-cell', 'name');
+      nameCell.appendChild(el('span', 'wbs-message-usage-model-title', info.modelName));
+      row.appendChild(nameCell);
+      var rateCell = usageMessageModelCell('rate', usageModelRateText(info.meta, { rate: info.rate }));
+      if (info.rateSource === 'reference') rateCell.classList.add('is-reference');
+      if (info.discount && info.discount.active) rateCell.classList.add('is-discount');
+      if (info.originalRate !== null && info.discount && info.discount.active && info.rate !== info.originalRate) {
+        rateCell.setAttribute('title', '原价 ×' + info.originalRate + '，折扣期按 ×' + info.rate + ' 计价');
+      }
+      row.appendChild(rateCell);
+      row.appendChild(usageMessageModelCell('tokens', formatUsageTokens(item.tokens)));
+      row.appendChild(usageMessageModelCell('credit', item.creditKnown ? formatUsageCredit(item.credit, true) : '—'));
+      // 角标与倒计时单独占第二行、横跨「名称 → 积分」：挤在名字右边会把
+      // DeepSeek-V4.1-Flash 这类长名字顶成三四行，整行高度失控。
+      if (info.tag || info.note) {
+        var meta = el('div', 'wbs-message-usage-model-meta');
+        if (info.tag) {
+          var tag = el('span', 'wbs-message-usage-model-tag', info.tag);
+          if (info.discount && info.discount.active) tag.classList.add('is-active');
+          meta.appendChild(tag);
+        }
+        if (info.note) meta.appendChild(el('span', 'wbs-message-usage-model-note', info.note));
+        row.appendChild(meta);
+      }
+      return row;
+    }
+    function usageMessageModelTable(models) {
+      var table = el('div', 'wbs-message-usage-models');
+      var head = el('div', 'wbs-message-usage-model-row wbs-message-usage-model-head');
+      head.appendChild(el('span', 'wbs-message-usage-model-cell wbs-message-usage-model-glyph'));
+      head.appendChild(el('span', 'wbs-message-usage-model-cell', '模型'));
+      ['倍率', 'Token', '积分'].forEach(function (label) {
+        head.appendChild(el('span', 'wbs-message-usage-model-cell wbs-message-usage-model-num', label));
+      });
+      table.appendChild(head);
+      models.forEach(function (item, index) {
+        table.appendChild(usageMessageModelRow(item, index));
+      });
+      return table;
+    }
+    // 「会话指标」展开键：以前只能悬浮偷看，浮层被正文挡住就等于没有，
+    // 现在给一枚常驻的展开按钮，点一下把会话指标与模型表留在卡片上。
+    function buildUsageMessageMore() {
+      var more = el('button', 'wbs-message-usage-more');
+      more.type = 'button';
+      more.setAttribute('aria-expanded', 'false');
+      more.setAttribute('aria-label', '会话指标');
+      more.title = '会话指标';
+      more.appendChild(el('i', 'wbs-message-usage-more-chevron'));
+      listen(more, 'click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        var card = more.closest ? more.closest('.wbs-message-usage') : more.parentNode && more.parentNode.parentNode;
+        if (!card) return;
+        var open = !card.classList.contains('is-open');
+        card.classList.toggle('is-open', open);
+        more.setAttribute('aria-expanded', open ? 'true' : 'false');
+      });
+      return more;
+    }
+    function buildUsageMessageCard(turn, state, metrics, last, accent) {
+      var card = el('div', 'wbs-message-usage');
+      card.setAttribute('data-wbs-message-usage', turn.lastAssistantId || '__live__');
+      card.style.setProperty('--wbs-message-accent', accent || '#4d6bfe');
+      card.classList.toggle('is-streaming', !!turn.streaming);
+      var head = el('div', 'wbs-message-usage-head');
+      var title = el('span', 'wbs-message-usage-title');
+      title.setAttribute('title', '本轮实时指标，展开看会话指标与模型分布');
+      title.appendChild(el('i', 'wbs-message-usage-dot'));
+      title.appendChild(el('span', 'wbs-message-usage-title-text', '本轮指标'));
+      head.appendChild(title);
+      var model = el('span', 'wbs-message-usage-model');
+      model.setAttribute('data-wbs-card-model', '1');
+      if (turn.modelName) model.textContent = turn.modelName;
+      else model.hidden = true;
+      head.appendChild(model);
+      // 整张卡只有一个开关（设置里的「会话指标」）：打开就三块全在，
+      // 关掉连卡都不渲染，不存在「只留标题」的中间态。
+      if (last) head.appendChild(buildUsageMessageMore());
+      card.appendChild(head);
+      card.appendChild(usageMessageStatLine(turn, metrics, last, 'turn'));
+      if (last) {
+        // 会话指标与模型列表不进默认布局：默认只留本轮四个数字，
+        // 展开（或悬浮）时把这块浮在卡片上方（absolute），高度不变，
+        // 滚动与每秒刷新都不会把正文顶来顶去。
+        var pop = el('div', 'wbs-message-usage-pop');
+        var session = el('div', 'wbs-message-usage-session');
+        session.appendChild(el('span', 'wbs-message-usage-subhead', '会话指标'));
+        var average = metrics && metrics.weightedTps !== null ? metrics.weightedTps : (metrics ? metrics.averageTps : null);
+        var sessionLine = el('div', 'wbs-message-usage-line');
+        sessionLine.appendChild(usageMessageStat('Token', metrics ? formatUsageTokens(metrics.cumulativeTokens) : '—', 'session-token'));
+        sessionLine.appendChild(usageMessageStat('积分', metrics && metrics.cumulativeCreditKnown ? formatUsageCredit(metrics.cumulativeCredit, true) : '—', 'session-credit'));
+        sessionLine.appendChild(usageMessageStat('速度', average !== null && average !== undefined ? formatUsageSpeed(average) : '—', 'session-speed'));
+        sessionLine.appendChild(usageMessageStat('耗时', metrics && metrics.cumulativeDurationMs > 0 ? formatUsageDuration(metrics.cumulativeDurationMs) : '—', 'session-duration'));
+        session.appendChild(sessionLine);
+        var models = usageMessageModels(state);
+        if (models.length) session.appendChild(usageMessageModelTable(models));
+        pop.appendChild(session);
+        card.appendChild(pop);
+      }
+      return card;
+    }
+    // 模型明细的结构签名只在「最后一轮」需要：会话指标与模型表只挂最后一张卡。
+    // 之前每张历史卡都会把整张模型表重新算一遍（含图标序列化、折扣窗口探测），
+    // 长会话里 90% 的计算都是白做的。现在每拍只算一次，且只算最后一轮。
+    function usageMessageModelSig(state) {
+      var models = usageMessageModels(state);
+      var parts = [];
+      for (var i = 0; i < models.length; i++) {
+        var info = usageModelRowInfo(models[i]);
+        // 图标 / 倍率 / 折扣态一旦从「未知」变成「已知」，或折扣窗口翻转，
+        // 就要重建一次；只是数字变（token、积分、倒计时）走原地补丁。
+        parts.push([
+          String(info.modelId || info.modelName || ''),
+          info.rate === null ? '' : String(info.rate),
+          info.rateSource,
+          info.icon.length,
+          info.tag,
+          info.discount && info.discount.active ? '1' : '0',
+        ].join(':'));
+      }
+      return parts.join(',');
+    }
+    // 结构签名只决定要不要重建节点；数字变化走原地改文本，避免 replaceChild 造成
+    // 高度跳动（流式输出时每秒一次，长会话里会明显抽搐）。
+    function usageMessageCardStructure(turn, last, modelSig) {
+      return [
+        turn.lastAssistantId || '__live__',
+        last ? 1 : 0,
+        last ? (modelSig || '') : '',
+      ].join('|');
+    }
+    // 卡片强调色 5 秒缓存：每拍 getComputedStyle 会强制样式重算，
+    // 主题切换时 applyUsageSliderStyle 会主动清空缓存。
+    function usageCardAccent() {
+      var now = Date.now();
+      var cached = conversationUsage.cardAccent;
+      if (cached && now - cached.at < 5000) return cached.value;
+      var accent = '#4d6bfe';
+      var popover = conversationUsage.popover;
+      if (popover) {
+        var accentValue = window.getComputedStyle(popover).getPropertyValue('--wbs-usage-accent');
+        if (accentValue) accent = accentValue.trim() || accent;
+      }
+      conversationUsage.cardAccent = { value: accent, at: now };
+      return accent;
+    }
+    function usageMessageSetText(node, value) {
+      if (!node) return;
+      var next = value === null || value === undefined || value === '' ? '—' : String(value);
+      if (node.textContent !== next) node.textContent = next;
+    }
+    function usageMessageStatValue(card, key) {
+      return card.querySelector('[data-wbs-stat="' + key + '"] .wbs-message-usage-stat-value');
+    }
+    function patchUsageMessageCard(card, turn, state, metrics, last) {
+      // 流式 → 完成只换一个类，不重建节点，卡片不会在回答写完的瞬间闪一下。
+      card.classList.toggle('is-streaming', !!turn.streaming);
+      var model = card.querySelector('[data-wbs-card-model]');
+      if (model) {
+        if (turn.modelName) {
+          model.hidden = false;
+          usageMessageSetText(model, turn.modelName);
+        } else {
+          model.hidden = true;
+        }
+      }
+      var speed = usageTurnSpeedValue(turn);
+      if (speed === null && last && metrics) speed = metrics.lastTps;
+      var duration = usageMessageDuration(turn);
+      usageMessageSetText(usageMessageStatValue(card, 'turn-token'), formatUsageTokens(turn.tokens));
+      usageMessageSetText(usageMessageStatValue(card, 'turn-credit'), turn.creditKnown ? formatUsageCredit(turn.credit, true) : '—');
+      usageMessageSetText(usageMessageStatValue(card, 'turn-speed'), speed !== null ? formatUsageSpeed(speed) : '—');
+      usageMessageSetText(usageMessageStatValue(card, 'turn-duration'), duration > 0 ? formatUsageDuration(duration) : '—');
+      if (!last || !metrics) return;
+      var average = metrics.weightedTps !== null ? metrics.weightedTps : metrics.averageTps;
+      usageMessageSetText(usageMessageStatValue(card, 'session-token'), formatUsageTokens(metrics.cumulativeTokens));
+      usageMessageSetText(usageMessageStatValue(card, 'session-credit'), metrics.cumulativeCreditKnown ? formatUsageCredit(metrics.cumulativeCredit, true) : '—');
+      usageMessageSetText(usageMessageStatValue(card, 'session-speed'), average !== null && average !== undefined ? formatUsageSpeed(average) : '—');
+      usageMessageSetText(usageMessageStatValue(card, 'session-duration'), metrics.cumulativeDurationMs > 0 ? formatUsageDuration(metrics.cumulativeDurationMs) : '—');
+      var models = usageMessageModels(state);
+      for (var i = 0; i < models.length; i++) {
+        var row = card.querySelector('[data-wbs-model-row="' + i + '"]');
+        if (!row) continue;
+        var item = models[i];
+        var info = usageModelRowInfo(item);
+        usageMessageSetText(row.querySelector('[data-wbs-cell="name"] .wbs-message-usage-model-title'), info.modelName);
+        usageMessageSetText(row.querySelector('[data-wbs-cell="rate"]'), usageModelRateText(info.meta, { rate: info.rate }));
+        // 倒计时每秒都在走：只改这一行文本，角标与列宽不动。
+        usageMessageSetText(row.querySelector('.wbs-message-usage-model-note'), info.note);
+        usageMessageSetText(row.querySelector('[data-wbs-cell="tokens"]'), formatUsageTokens(item.tokens));
+        usageMessageSetText(row.querySelector('[data-wbs-cell="credit"]'), item.creditKnown ? formatUsageCredit(item.credit, true) : '—');
+        var rateCell = row.querySelector('[data-wbs-cell="rate"]');
+        if (rateCell) rateCell.classList.toggle('is-discount', !!(info.discount && info.discount.active));
+      }
+    }
+    function removeUsageMessageCards() {
+      var cards = document.querySelectorAll('.wbs-message-usage');
+      for (var i = 0; i < cards.length; i++) {
+        if (cards[i].parentNode) cards[i].parentNode.removeChild(cards[i]);
+      }
+      // 卡片被清空后允许下一次（包括后台首次注入）重新挂载一轮。
+      conversationUsage.cardsMounted = false;
+    }
+    // 滚动期间不往消息流里插节点：宿主虚拟列表正在换行，插入一条卡片会让
+    // 可视区整体跳一下，就是用户说的「一滚就抽搐」。滚动停下后再补一次。
+    var usageScrollBusyUntil = 0;
+    function scheduleUsageCardSync() {
+      if (conversationUsage.cardSyncTimer) return;
+      conversationUsage.cardSyncTimer = setTimeout(function () {
+        conversationUsage.cardSyncTimer = null;
+        syncMessageUsageCards(conversationUsage.state);
+      }, 240);
+    }
+    function ensureUsageScrollGate() {
+      if (conversationUsage.scrollGateBound) return;
+      conversationUsage.scrollGateBound = true;
+      listen(document, 'scroll', function (event) {
+        var target = event.target;
+        if (target && target.nodeType === 1 && target.closest &&
+          target.closest('.wbs-session-usage-popover,.wbs-usage-slider-config,.wbs-usage-model-menu')) return;
+        usageScrollBusyUntil = Date.now() + 220;
+        scheduleUsageCardSync();
+      }, true);
+    }
+    function syncMessageUsageCards(state) {
+      // 主题设置里关掉「会话指标」后不再渲染，已有卡片也一并移除。
+      if (!messageUsageEnabled) {
+        removeUsageMessageCards();
+        return;
+      }
+      // 页面不可见时虚拟列表不可见，补卡只会白烧 CPU；重新可见时
+      // syncConversationUsage 会立即补一轮（见 visibilitychange 监听）。
+      // 首次挂载例外：允许在后台完成一次补卡，之后才按隐藏状态停掉。
+      if (document.visibilityState === 'hidden' && conversationUsage.cardsMounted) {
+        if (conversationUsage.perf) conversationUsage.perf.cardSkippedHidden++;
+        return;
+      }
+      if (conversationUsage.perf) conversationUsage.perf.cardSyncs++;
+      ensureUsageScrollGate();
+      if (Date.now() < usageScrollBusyUntil) {
+        scheduleUsageCardSync();
+        return;
+      }
+      // 消息节点：优先带 id 的；当前会话新生成的消息可能还没有 data-message-id，
+      // 这时退回全部 .cr-agent，再按位置对齐（最新对最新），否则本会话一张卡都不出。
+      var agents = Array.prototype.slice.call(document.querySelectorAll('.cr-agent[data-message-id]'));
+      if (!agents.length) agents = Array.prototype.slice.call(document.querySelectorAll('.cr-agent'));
+      // 流式中的那一轮同样要出卡，所以「至少有一轮」的判据要算上 liveTurn。
+      if (!state || ((!state.turns || !state.turns.length) && !state.liveTurn)) {
+        removeUsageMessageCards();
+        return;
+      }
+      var turns = (state.turns || []).filter(function (turn) { return !!turn; });
+      var metrics = conversationUsage.metrics || buildUsageMetrics(state);
+      var lastTurn = latestUsageTurn(state);
+      var accent = usageCardAccent();
+      var byId = Object.create(null);
+      for (var ai = 0; ai < agents.length; ai++) {
+        var agentId = agents[ai].getAttribute('data-message-id');
+        if (agentId && !byId[agentId]) byId[agentId] = agents[ai];
+      }
+      // 先按 id 一一配对；一条都对不上（整段消息都没有 id）时按顺序从末尾对齐。
+      var assignments = [];
+      var assignedAgents = [];
+      for (var ti = 0; ti < turns.length; ti++) {
+        var matchAgent = byId[turns[ti].lastAssistantId] || null;
+        if (!matchAgent) continue;
+        assignments.push({ agent: matchAgent, turn: turns[ti] });
+        assignedAgents.push(matchAgent);
+      }
+      if (!assignments.length && turns.length && agents.length) {
+        var pairCount = Math.min(turns.length, agents.length);
+        for (var pi = 0; pi < pairCount; pi++) {
+          assignments.push({
+            agent: agents[agents.length - 1 - pi],
+            turn: turns[turns.length - 1 - pi],
+          });
+          assignedAgents.push(agents[agents.length - 1 - pi]);
+        }
+      }
+      // 流式轮次：有的宿主在生成期间还不给消息 id，这时挂到最后一条回答上；
+      // 它永远抢到「会话指标」那一块，回答写完后卡片原地变成完成态。
+      var liveTurn = state.liveTurn || null;
+      if (liveTurn) {
+        var liveAgent = liveTurn.lastAssistantId ? byId[liveTurn.lastAssistantId] : null;
+        if (!liveAgent) {
+          var freeAgents = agents.filter(function (node) { return assignedAgents.indexOf(node) < 0; });
+          liveAgent = freeAgents.length ? freeAgents[freeAgents.length - 1] : (agents.length ? agents[agents.length - 1] : null);
+        }
+        if (liveAgent) {
+          assignments = assignments.filter(function (entry) { return entry.agent !== liveAgent; });
+          assignments.push({ agent: liveAgent, turn: liveTurn });
+        }
+      }
+      var lastAgent = null;
+      if (liveTurn) {
+        lastAgent = assignments.length && assignments[assignments.length - 1].turn === liveTurn
+          ? assignments[assignments.length - 1].agent : null;
+        if (!lastAgent) {
+          for (var la = 0; la < assignments.length; la++) {
+            if (assignments[la].turn === liveTurn) { lastAgent = assignments[la].agent; break; }
+          }
+        }
+      } else if (lastTurn) {
+        for (var lb = 0; lb < assignments.length; lb++) {
+          if (assignments[lb].turn === lastTurn) { lastAgent = assignments[lb].agent; break; }
+        }
+        if (!lastAgent && assignments.length) lastAgent = assignments[assignments.length - 1].agent;
+      }
+      // 模型明细只服务最后一张卡：每拍算一次，历史卡直接复用空签名，
+      // 不再为每条回答重复序列化图标 / 探测折扣窗口。
+      var modelSig = lastAgent ? usageMessageModelSig(state) : '';
+      // 卡片按「挂在哪条回答上」去重：每个 agent 只留一张，别人的孤儿卡清掉。
+      var agentForTurn = [];
+      for (var ia = 0; ia < assignments.length; ia++) agentForTurn.push(assignments[ia].agent);
+      var orphanCards = document.querySelectorAll('.wbs-message-usage');
+      for (var c = 0; c < orphanCards.length; c++) {
+        var owner = orphanCards[c].parentNode;
+        while (owner && owner.nodeType === 1 && agentForTurn.indexOf(owner) < 0 && !owner.classList.contains('cr-agent')) {
+          owner = owner.parentNode;
+        }
+        if (agentForTurn.indexOf(owner) < 0) {
+          if (orphanCards[c].parentNode) orphanCards[c].parentNode.removeChild(orphanCards[c]);
+        }
+      }
+      for (var a = 0; a < agents.length; a++) {
+        var agent = agents[a];
+        var turn = null;
+        for (var aj = 0; aj < assignments.length; aj++) {
+          if (assignments[aj].agent === agent) { turn = assignments[aj].turn; break; }
+        }
+        var existing = agent.querySelectorAll('.wbs-message-usage');
+        for (var x = 1; x < existing.length; x++) {
+          if (existing[x].parentNode) existing[x].parentNode.removeChild(existing[x]);
+        }
+        var card = existing[0] || null;
+        if (!turn) {
+          if (card && card.parentNode) card.parentNode.removeChild(card);
+          continue;
+        }
+        // 会话指标块只挂最新一轮：有流式轮次时是它，否则是最后一条完成的轮次。
+        // 两处同时成立过就会出现两张卡都带会话指标，所以这里取其一。
+        var last = agent === lastAgent;
+        var body = agent.querySelector('.cr-agent__body') || agent;
+        var footer = body.querySelector('.conversation-finished-footer');
+        var structure = usageMessageCardStructure(turn, last, modelSig);
+        if (!card || card.getAttribute('data-wbs-card-sig') !== structure) {
+          if (conversationUsage.perf) conversationUsage.perf.cardRebuilds++;
+          var next = buildUsageMessageCard(turn, state, metrics, last, accent);
+          next.setAttribute('data-wbs-card-sig', structure);
+          if (card && card.parentNode) card.parentNode.replaceChild(next, card);
+          card = next;
+        } else {
+          // 数字变了只改文本，不换节点：卡片高度稳定，滚动时不会抽搐。
+          patchUsageMessageCard(card, turn, state, metrics, last);
+        }
+        // footer 外面还包了一层操作栏容器；卡片插到这一整块之前，正文之后、操作栏之上。
+        var footerBlock = footer;
+        while (footerBlock && footerBlock.parentNode && footerBlock.parentNode !== body) footerBlock = footerBlock.parentNode;
+        if (footerBlock && footerBlock.parentNode === body) {
+          if (card.parentNode !== body || card.nextSibling !== footerBlock) body.insertBefore(card, footerBlock);
+        } else if (card.parentNode !== body) {
+          body.appendChild(card);
+        }
+      }
+      conversationUsage.cardsMounted = true;
+    }
+    // 星尘与粒子是纯装饰层：低负载下延迟到关闭低负载后再建，
+    // 避免在低负载用户的浮层里常驻 40 个不参与显示的子节点。
+    function buildUsageStars(stars) {
+      for (var i = 0; i < USAGE_SLIDER_STAR_COUNT; i++) {
+        var star = el('span', 'wbs-session-usage-slider-star');
+        star.style.top = USAGE_SLIDER_STARS[i].y + '%';
+        var dot = el('i', 'wbs-session-usage-slider-star-dot');
+        dot.style.setProperty('--wbs-star-b', String(USAGE_SLIDER_STARS[i].brightness));
+        star.appendChild(dot);
+        stars.appendChild(star);
+      }
+    }
+    // 满档粒子层：只在最高档显现，18 颗白色粒子各自上浮、摆动、明暗呼吸。
+    function buildUsageSparks(sparks) {
+      sparks.setAttribute('aria-hidden', 'true');
+      for (var s = 0; s < USAGE_SLIDER_SPARKS.length; s++) {
+        var sparkSpec = USAGE_SLIDER_SPARKS[s];
+        var spark = el('i', 'wbs-session-usage-slider-spark');
+        spark.style.left = sparkSpec[0] + '%';
+        spark.style.top = sparkSpec[1] + '%';
+        spark.style.width = sparkSpec[2] + 'px';
+        spark.style.height = sparkSpec[2] + 'px';
+        spark.style.animationDelay = '-' + (sparkSpec[3] * sparkSpec[4]).toFixed(2) + 's';
+        spark.style.animationDuration = sparkSpec[4] + 's';
+        sparks.appendChild(spark);
+      }
+    }
+    // 关闭低负载后按需补建；只有空的装饰容器才会重建，常态下零开销。
+    function ensureUsageSliderDecor(host) {
+      if (!host || wbsLiteModeActive()) return;
+      var stars = host.querySelector('.wbs-session-usage-slider-stars');
+      if (stars && !stars.children.length) buildUsageStars(stars);
+      var sparks = host.querySelector('.wbs-session-usage-slider-sparks');
+      if (sparks && !sparks.children.length) buildUsageSparks(sparks);
+    }
+    // 单条滑条骨架：标题与档位文字常驻，轨道上是填充 / 能量层 / 星尘 / 刻度 / 手柄。
+    function buildUsageSlider(sectionClass, dataAttr, title, ariaLabel) {
+      var slider = el('div', 'wbs-session-usage-slider ' + sectionClass);
+      slider.setAttribute(dataAttr, '');
+      var head = el('div', 'wbs-session-usage-slider-head');
+      head.appendChild(el('span', 'wbs-session-usage-slider-title', title));
+      var value = el('span', 'wbs-session-usage-slider-value', '—');
+      head.appendChild(value);
+      slider.appendChild(head);
+      var track = el('div', 'wbs-session-usage-slider-track');
+      track.appendChild(el('i', 'wbs-session-usage-slider-fill'));
+      var energy = el('i', 'wbs-session-usage-slider-energy');
+      track.appendChild(energy);
+      var stars = el('span', 'wbs-session-usage-slider-stars');
+      if (!wbsLiteModeActive()) buildUsageStars(stars);
+      track.appendChild(stars);
+      var sparks = el('span', 'wbs-session-usage-slider-sparks');
+      if (!wbsLiteModeActive()) buildUsageSparks(sparks);
+      track.appendChild(sparks);
+      var ticks = el('span', 'wbs-session-usage-slider-ticks');
+      ticks.hidden = true;
+      track.appendChild(ticks);
+      track.appendChild(el('i', 'wbs-session-usage-slider-knob'));
+      var input = el('input', 'wbs-session-usage-slider-input');
+      input.type = 'range';
+      input.min = '0';
+      input.max = '0';
+      input.step = '1';
+      input.value = '0';
+      input.setAttribute('aria-label', ariaLabel);
+      track.appendChild(input);
+      slider.appendChild(track);
+      return { root: slider, track: track, input: input, value: value };
+    }
+    // 档位文字变化时做一次上浮，和 agy-capsule 的数值反馈一致。
+    function bumpUsageSliderValue(node) {
+      if (!node) return;
+      // 低负载下跳过强制回流与上浮动画，只保留文字更新。
+      if (wbsLiteModeActive()) {
+        node.classList.remove('is-changing');
+        return;
+      }
+      node.classList.remove('is-changing');
+      node.getBoundingClientRect();
+      node.classList.add('is-changing');
+      setTimeout(function () { node.classList.remove('is-changing'); }, 260);
+    }
+    function ensureUsageNodes() {
+      if (!conversationUsage.popover) {
+        var popover = el('div', 'wbs-session-usage-popover');
+        popover.id = 'wbs-session-usage-popover';
+        popover.setAttribute('role', 'region');
+        popover.setAttribute('aria-label', 'daddy小窗明细');
+        popover.hidden = true;
+        var detailTitleRow = el('div', 'wbs-session-usage-detail-title-row');
+        // 标题栏只留「daddy小窗 + 状态点」与右侧三个操作：
+        // 左边那排圆点矩阵、标题后面那枚空主题名胶囊都是纯装饰，已去掉。
+        var detailTitle = el('div', 'wbs-session-usage-detail-title', 'daddy小窗');
+        detailTitleRow.appendChild(detailTitle);
+        var titleActions = el('div', 'wbs-session-usage-title-actions');
+        // 设置模式入口：图钉左边的齿轮，点开后可拖动排序、点击置灰、选胶囊样式。
+        var configButton = el('button', 'wbs-session-usage-config');
+        configButton.type = 'button';
+        configButton.title = '设置';
+        configButton.setAttribute('aria-label', '设置');
+        configButton.setAttribute('aria-pressed', 'false');
+        configButton.innerHTML = usageIcon('settings-2');
+        titleActions.appendChild(configButton);
+        // 图钉：只切换固定显示，钉住后仍可拖动，左边缘出现调宽手柄。
+        var pinButton = el('button', 'wbs-session-usage-pin');
+        pinButton.type = 'button';
+        pinButton.title = '钉住小窗';
+        pinButton.setAttribute('aria-label', '钉住小窗');
+        pinButton.setAttribute('aria-pressed', 'false');
+        pinButton.innerHTML = usageIcon('pin');
+        titleActions.appendChild(pinButton);
+        // 复制整个会话从旧折叠卡搬到这里，功能不丢。
         var copyButton = el('button', 'wbs-session-usage-copy');
         copyButton.type = 'button';
         copyButton.title = '复制整个会话';
         copyButton.setAttribute('aria-label', '复制整个会话');
-        copyButton.innerHTML = '<span class="wbs-session-usage-copy-icon" aria-hidden="true"><svg class="wbs-session-usage-copy-glyph" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="wbs-session-usage-check-glyph" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg></span>';
-        copyButton.appendChild(el('span', 'wbs-session-usage-copy-label', '复制整个会话'));
-        summary.appendChild(copyButton);
-        conversationUsage.summary = summary;
-        listen(copyButton, 'mouseenter', hideUsagePopover);
-        listen(copyButton, 'focusin', hideUsagePopover);
-        listen(copyButton, 'mouseleave', function (event) {
-          var next = event.relatedTarget;
-          if (next && summary.contains(next) && !(next.closest && next.closest('.wbs-session-usage-copy'))) showUsagePopover();
+        copyButton.innerHTML = '<span class="wbs-session-usage-copy-icon" aria-hidden="true">' + usageIcon('copy', 'wbs-session-usage-copy-glyph') + usageIcon('check', 'wbs-session-usage-check-glyph') + '</span>';
+        titleActions.appendChild(copyButton);
+        detailTitleRow.appendChild(titleActions);
+        detailTitleRow.title = '按住标题可拖动，双击回到原位';
+        popover.appendChild(detailTitleRow);
+        // 设置模式提示条：只留一句必要性说明，去掉图标与退出提示（Esc 与点外部本就可用）。
+        var configBar = el('div', 'wbs-usage-config-bar');
+        configBar.hidden = true;
+        configBar.appendChild(el('span', 'wbs-usage-config-text', '拖动排序，点滑条换样式'));
+        popover.appendChild(configBar);
+        // 滑条样式面板：挂在 body 上，才能贴在小窗左侧或右侧，不被浮层的裁剪与模糊影响。
+        var stalePanel = document.querySelector('.wbs-usage-slider-config');
+        if (stalePanel && stalePanel.parentNode) stalePanel.parentNode.removeChild(stalePanel);
+        var sliderConfig = el('div', 'wbs-usage-slider-config');
+        sliderConfig.hidden = true;
+        document.body.appendChild(sliderConfig);
+        conversationUsage.sliderConfig = sliderConfig;
+        // 钉住后浮层左边缘的调宽手柄。
+        var resizeHandle = el('span', 'wbs-session-usage-resize');
+        resizeHandle.setAttribute('aria-hidden', 'true');
+        popover.appendChild(resizeHandle);
+        // 进行中的状态只在工具条那一整块里表达（图标呼吸环 + 计时），
+        // 小窗里不再重复一条「进行中 12s」的提示条。
+        // 上下文做成大数字 + 分段条 + 圆点图例，直接对齐宿主「上下文用量」面板。
+        var hero = el('div', 'wbs-session-usage-hero');
+        hero.setAttribute('data-usage-section', 'context');
+        hero.appendChild(el('div', 'wbs-session-usage-hero-label', '上下文占用'));
+        var heroHead = el('div', 'wbs-session-usage-hero-head');
+        heroHead.appendChild(el('strong', 'wbs-session-usage-hero-pct', '—'));
+        var heroMeta = el('div', 'wbs-session-usage-hero-meta');
+        heroMeta.appendChild(el('span', 'wbs-session-usage-hero-used'));
+        heroMeta.appendChild(el('span', 'wbs-session-usage-hero-limit'));
+        heroHead.appendChild(heroMeta);
+        hero.appendChild(heroHead);
+        hero.appendChild(el('div', 'wbs-session-usage-hero-bar'));
+        // 上下文明细整块折叠：默认展开，点标题收放，不再逐项展开。
+        var legendToggle = el('button', 'wbs-session-usage-legend-toggle');
+        legendToggle.type = 'button';
+        legendToggle.setAttribute('aria-expanded', 'true');
+        legendToggle.appendChild(el('span', 'wbs-session-usage-legend-toggle-label', '上下文明细'));
+        legendToggle.appendChild(el('i', 'wbs-session-usage-legend-toggle-chevron'));
+        hero.appendChild(legendToggle);
+        hero.appendChild(el('div', 'wbs-session-usage-legend'));
+        popover.appendChild(hero);
+        listen(legendToggle, 'click', function () {
+          conversationUsage.legendCollapsed = !conversationUsage.legendCollapsed;
+          applyUsageLegendCollapse(hero);
+        });
+
+        // 模型选择：自绘触发条 + 挂在 body 的下拉菜单，切换仍走宿主 onChange。
+        var modelSection = el('div', 'wbs-session-usage-model');
+        var modelLabel = el('span', 'wbs-session-usage-model-label', '模型');
+        var modelField = el('span', 'wbs-session-usage-model-field');
+        var modelTrigger = el('button', 'wbs-session-usage-model-trigger');
+        modelTrigger.type = 'button';
+        modelTrigger.setAttribute('aria-haspopup', 'listbox');
+        modelTrigger.setAttribute('aria-expanded', 'false');
+        modelTrigger.setAttribute('aria-label', '选择模型');
+        modelTrigger.appendChild(el('span', 'wbs-session-usage-model-name', '选择模型'));
+        modelField.appendChild(modelTrigger);
+        modelField.appendChild(el('i', 'wbs-session-usage-model-chevron'));
+        modelSection.appendChild(modelLabel);
+        modelSection.appendChild(modelField);
+        popover.appendChild(modelSection);
+        var staleModelMenu = document.querySelector('.wbs-usage-model-menu');
+        if (staleModelMenu && staleModelMenu.parentNode) staleModelMenu.parentNode.removeChild(staleModelMenu);
+        var modelMenu = el('div', 'wbs-usage-model-menu');
+        modelMenu.hidden = true;
+        modelMenu.setAttribute('role', 'listbox');
+        document.body.appendChild(modelMenu);
+        conversationUsage.modelMenu = modelMenu;
+        listen(modelTrigger, 'click', function (event) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (conversationUsage.configuring) return;
+          if (!modelMenu.hidden) {
+            closeUsageModelMenu();
+            return;
+          }
+          openUsageModelMenu();
+        });
+        listen(modelMenu, 'click', function (event) {
+          var pick = event.target.closest('[data-usage-model-pick]');
+          if (pick) {
+            var nextModelId = pick.getAttribute('data-usage-model-pick');
+            if (nextModelId) {
+              // 换模型等于换了一整套上下文档位与思考档位：旧草稿必须立刻作废，
+              // 否则新模型会先显示上一个模型的窗口长度和思考强度（同步错位的根因）。
+              clearUsageSliderDraft('context');
+              clearUsageSliderDraft('thinking');
+              conversationUsage.modelSwitchAt = Date.now();
+              conversationUsage.lastSig = '';
+              var switched = usageSwitchModelTo(nextModelId);
+              // 菜单先收起，再按宿主回包节奏补两次重绘，模型名/窗口/强度一起翻新。
+              closeUsageModelMenu();
+              if (switched) {
+                syncUsageOfficialViews(120);
+                syncUsageOfficialViews(420);
+              }
+              return;
+            }
+            closeUsageModelMenu();
+            return;
+          }
+          var del = event.target.closest('[data-usage-model-del]');
+          if (del) {
+            var saved = readUsageModelState();
+            saved.removed[del.getAttribute('data-usage-model-del')] = 1;
+            writeUsageModelState(saved);
+            renderUsageModelMenu(true);
+            return;
+          }
+          var add = event.target.closest('[data-usage-model-add]');
+          if (add) {
+            var restored = readUsageModelState();
+            delete restored.removed[add.getAttribute('data-usage-model-add')];
+            writeUsageModelState(restored);
+            renderUsageModelMenu(true);
+          }
+        });
+        // 菜单悬停同样算在小窗悬浮区内，避免移进菜单就被收起。
+        listen(modelMenu, 'mouseenter', function () {
+          if (conversationUsage.hoverTimer) {
+            clearTimeout(conversationUsage.hoverTimer);
+            conversationUsage.hoverTimer = null;
+          }
+        });
+        listen(modelMenu, 'mouseleave', scheduleHideUsageDetail);
+        listen(document, 'pointerdown', function (event) {
+          if (modelMenu.hidden) return;
+          var target = event.target;
+          if (modelMenu.contains(target)) return;
+          if (modelTrigger.contains(target)) return;
+          closeUsageModelMenu();
+        }, true);
+        listen(document, 'keydown', function (event) {
+          if (event.key === 'Escape' && !modelMenu.hidden) closeUsageModelMenu();
+        });
+        listen(window, 'resize', function () {
+          if (!modelMenu.hidden) positionUsageModelMenu();
+        });
+
+        var controls = el('div', 'wbs-session-usage-controls');
+        var ctxSlider = buildUsageSlider('wbs-session-usage-ctx', 'data-usage-ctx-slider', '上下文窗口', '上下文窗口');
+        controls.appendChild(ctxSlider.root);
+        var thinking = el('div', 'wbs-session-usage-think');
+        thinking.setAttribute('data-usage-section', 'thinking');
+        var thinkSlider = buildUsageSlider('wbs-session-usage-effort', 'data-usage-think-slider', '思考强度', '思考强度');
+        thinking.appendChild(thinkSlider.root);
+        controls.appendChild(thinking);
+        popover.appendChild(controls);
+
+        // 指标瓦片与模型明细已搬到每条回答消息末尾，小窗只保留上下文与生成设置。
+        // 设置模式：每个模块各带抓手，可整体拖动排序。
+        var modulePairs = [['context', hero], ['model', modelSection], ['controls', controls]];
+        for (var mp = 0; mp < modulePairs.length; mp++) {
+          var moduleNode = modulePairs[mp][1];
+          moduleNode.setAttribute('data-usage-module', modulePairs[mp][0]);
+          var moduleGrip = el('span', 'wbs-usage-module-grip');
+          moduleGrip.innerHTML = usageIcon('grip-vertical');
+          moduleGrip.setAttribute('aria-hidden', 'true');
+          moduleNode.insertBefore(moduleGrip, moduleNode.firstChild);
+        }
+        wireUsageConfigMode(popover, configButton, configBar, sliderConfig, controls);
+        applyUsagePinState(conversationUsage.pinned);
+
+        conversationUsage.popover = popover;
+        mountPersistentOverlay(popover);
+        listen(popover, 'mouseenter', function () {
+          if (conversationUsage.hoverTimer) {
+            clearTimeout(conversationUsage.hoverTimer);
+            conversationUsage.hoverTimer = null;
+          }
+        });
+        listen(popover, 'mouseleave', scheduleHideUsageDetail);
+        listen(popover, 'focusout', scheduleHideUsageDetail);
+        listen(popover, 'keydown', function (event) {
+          if (event.key === 'Escape') { event.preventDefault(); closeUsageDetail(); }
+        });
+        // 未钉住时点外部收起；钉住后点外部不生效，避免写会话时误触关掉常显小窗。
+        // 样式面板与拖拽幽灵挂在 body 上，点它们不算点外部。
+        listen(document, 'pointerdown', function (event) {
+          var popoverNode = conversationUsage.popover;
+          if (!popoverNode || popoverNode.hidden || conversationUsage.pinned) return;
+          var target = event.target;
+          if (target && target.closest && (target.closest('.wbs-usage-slider-config') || target.closest('.wbs-usage-model-menu'))) return;
+          var launcherNode = conversationUsage.launcher;
+          var unitNode = conversationUsage.launcherUnit;
+          // 整块「图标 + 时间」都算入口：点时间不能被当成点外部，否则刚点的
+          // 「固定」会先被 pointerdown 收起、click 再展开，永远钉不住。
+          if ((launcherNode && launcherNode.contains(target)) || (unitNode && unitNode.contains(target)) || popoverNode.contains(target)) return;
+          closeUsageDetail();
+        });
+        listen(pinButton, 'click', function (event) {
+          event.preventDefault();
+          event.stopPropagation();
+          toggleUsagePinned();
         });
         listen(copyButton, 'click', function (event) {
           event.preventDefault();
           event.stopPropagation();
           copyConversation(copyButton);
         });
-        listen(summary, 'mouseenter', showUsagePopover);
-        listen(summary, 'mouseleave', scheduleHideUsagePopover);
-        listen(summary, 'focusin', showUsagePopover);
-        listen(summary, 'focusout', scheduleHideUsagePopover);
+        applyUsageSliderStyle();
+        var ctxCommitTimer = null;
+        var thinkCommitTimer = null;
+        // 同一个值在 180ms 内只提交一次，避免 keyup 与 change 各打一次宿主接口。
+        var usageCommitOnce = function (kind, value) {
+          var last = conversationUsage.lastSliderCommit;
+          var now = Date.now();
+          if (last && last.kind === kind && last.value === value && now - last.at < 180) return true;
+          conversationUsage.lastSliderCommit = { kind: kind, value: value, at: now };
+          return false;
+        };
+        var applyCtxLength = function (length) {
+          var official = usageOfficialContext();
+          if (!official || !official.onContextWindow || !(length > 0)) return false;
+          official.onContextWindow(length);
+          syncUsageOfficialViews(300);
+          return true;
+        };
+        var ctxLengths = function () {
+          var official = usageOfficialContext();
+          var lengths = official && official.lengths ? official.lengths.slice() : [];
+          lengths.sort(function (a, b) { return usageNumber(a) - usageNumber(b); });
+          return lengths;
+        };
+        // 宿主回包慢时再补一两次，仍不认就以宿主为准，避免永久卡在本地值。
+        var verifyCtxDraft = function (draft) {
+          if (!draft) return;
+          setTimeout(function () {
+            if (!alive || !draft) return;
+            if (usageSliderDraft('context') !== draft) return;
+            var official = usageOfficialContext();
+            if (usageNumber(official && official.selectedLength) === usageNumber(draft.value)) {
+              // 连续两次读到同一个值才算宿主真的应用，挡住重配期间的短暂乐观值。
+              if (!draft.confirmedAt) {
+                draft.confirmedAt = Date.now();
+                verifyCtxDraft(draft);
+                return;
+              }
+              // 宿主已确认；这里不再用旧快照重绘，避免把刚稳住的滑条又写回旧档。
+              clearUsageSliderDraft('context', draft);
+              return;
+            }
+            draft.confirmedAt = 0;
+            if (conversationUsage.draggingSlider === 'context') {
+              if (Date.now() - draft.startedAt > USAGE_SLIDER_DRAFT_MS) {
+                clearUsageSliderDraft('context', draft);
+                renderUsageOverlaySections(conversationUsage.state);
+                return;
+              }
+              verifyCtxDraft(draft);
+              return;
+            }
+            var lengths = ctxLengths();
+            if (!lengths.length) {
+              // 宿主正在重配，档位表暂时为空；继续等，不能当成“宿主拒绝了”。
+              if (Date.now() - draft.startedAt > USAGE_SLIDER_DRAFT_MS) {
+                clearUsageSliderDraft('context', draft);
+                renderUsageOverlaySections(conversationUsage.state);
+                return;
+              }
+              verifyCtxDraft(draft);
+              return;
+            }
+            if (lengths.indexOf(usageNumber(draft.value)) < 0) {
+              clearUsageSliderDraft('context', draft);
+              renderUsageOverlaySections(conversationUsage.state);
+              return;
+            }
+            draft.attempts = (draft.attempts || 0) + 1;
+            if (draft.attempts > 6 || Date.now() - draft.startedAt > USAGE_SLIDER_DRAFT_MS) {
+              clearUsageSliderDraft('context', draft);
+              renderUsageOverlaySections(conversationUsage.state);
+              return;
+            }
+            applyCtxLength(draft.value);
+            verifyCtxDraft(draft);
+          }, 600);
+        };
+        // 拖动与方向键只改本地预览，change 才提交给宿主，避免连续调宿主接口。
+        var submitCtx = function () {
+          ctxSlider.track.classList.remove('is-dragging');
+          conversationUsage.draggingSlider = '';
+          if (ctxSlider.input.disabled) return;
+          var lengths = ctxLengths();
+          if (lengths.length <= 1) return;
+          var draft = usageSliderDraft('context');
+          var draftIndex = draft ? lengths.indexOf(usageNumber(draft.value)) : -1;
+          var index = draftIndex >= 0 ? draftIndex : usageNumber(ctxSlider.input.value);
+          var length = usageNumber(lengths[index]);
+          if (!(length > 0)) return;
+          if (usageCommitOnce('context', length)) return;
+          var nextDraft = setUsageSliderDraft('context', length, index, usageWindowLabel(length));
+          if (!applyCtxLength(length)) {
+            clearUsageSliderDraft('context', nextDraft);
+            return;
+          }
+          verifyCtxDraft(nextDraft);
+        };
+        var queueCtxCommit = function () {
+          if (ctxCommitTimer) clearTimeout(ctxCommitTimer);
+          ctxCommitTimer = setTimeout(submitCtx, 80);
+        };
+        listen(ctxSlider.input, 'input', function () {
+          var lengths = ctxLengths();
+          var index = usageNumber(ctxSlider.input.value);
+          if (lengths.length > 1 && lengths[index] !== undefined) {
+            var length = usageNumber(lengths[index]);
+            var label = usageWindowLabel(length);
+            // 本地先记草稿，后续轮询渲染不会把拖动中的档位拉回旧值。
+            setUsageSliderDraft('context', length, index, label);
+            if (ctxSlider.value.textContent !== label) {
+              ctxSlider.value.textContent = label;
+              bumpUsageSliderValue(ctxSlider.value);
+            }
+          }
+          syncUsageSliderRail(ctxSlider.root, ctxSlider.input, lengths.length || 1, index, ctxSlider.input.disabled, false);
+        });
+        listen(ctxSlider.input, 'change', queueCtxCommit);
+        listen(ctxSlider.input, 'keyup', function (event) {
+          if (!usageSliderKeySteps(event.key)) return;
+          queueCtxCommit();
+        });
+        listen(ctxSlider.input, 'pointerdown', function () {
+          conversationUsage.draggingSlider = 'context';
+          ctxSlider.track.classList.add('is-dragging');
+        });
+        listen(ctxSlider.input, 'pointercancel', function () {
+          conversationUsage.draggingSlider = '';
+          ctxSlider.track.classList.remove('is-dragging');
+        });
+        listen(window, 'pointerup', function () {
+          if (conversationUsage.draggingSlider === 'context') conversationUsage.draggingSlider = '';
+          ctxSlider.track.classList.remove('is-dragging');
+        });
+        var applyThinkStop = function (stop) {
+          var official = usageOfficialContext();
+          if (!official || !stop) return false;
+          if (stop.value === 'off') {
+            if (!official.onThinking) return false;
+            official.onThinking(false);
+          } else if (stop.value === 'on') {
+            if (!official.onThinking) return false;
+            official.onThinking(true);
+          } else {
+            if (!official.onEffort) return false;
+            official.onEffort(stop.value);
+          }
+          syncUsageOfficialViews(300);
+          return true;
+        };
+        var hostThinkState = function () {
+          var official = usageOfficialContext();
+          var plan = usageThinkStops(official);
+          var hostIndex = plan.locked ? plan.stops.length - 1 : usageThinkIndex(official, plan.stops);
+          var stop = plan.stops[hostIndex];
+          return { plan: plan, stop: stop, value: stop ? stop.value : '' };
+        };
+        var verifyThinkDraft = function (draft) {
+          if (!draft) return;
+          setTimeout(function () {
+            if (!alive || !draft) return;
+            if (usageSliderDraft('thinking') !== draft) return;
+            var host = hostThinkState();
+            if (host.value === draft.value) {
+              if (!draft.confirmedAt) {
+                draft.confirmedAt = Date.now();
+                verifyThinkDraft(draft);
+                return;
+              }
+              clearUsageSliderDraft('thinking', draft);
+              return;
+            }
+            draft.confirmedAt = 0;
+            if (conversationUsage.draggingSlider === 'thinking') {
+              if (Date.now() - draft.startedAt > USAGE_SLIDER_DRAFT_MS) {
+                clearUsageSliderDraft('thinking', draft);
+                renderUsageOverlaySections(conversationUsage.state);
+                return;
+              }
+              verifyThinkDraft(draft);
+              return;
+            }
+            if (!host.plan.stops.length || host.plan.locked) {
+              if (Date.now() - draft.startedAt > USAGE_SLIDER_DRAFT_MS) {
+                clearUsageSliderDraft('thinking', draft);
+                renderUsageOverlaySections(conversationUsage.state);
+                return;
+              }
+              verifyThinkDraft(draft);
+              return;
+            }
+            draft.attempts = (draft.attempts || 0) + 1;
+            if (draft.attempts > 6 || Date.now() - draft.startedAt > USAGE_SLIDER_DRAFT_MS) {
+              clearUsageSliderDraft('thinking', draft);
+              renderUsageOverlaySections(conversationUsage.state);
+              return;
+            }
+            var stop = null;
+            for (var s = 0; s < host.plan.stops.length; s++) {
+              if (host.plan.stops[s].value === draft.value) { stop = host.plan.stops[s]; break; }
+            }
+            if (!stop) {
+              clearUsageSliderDraft('thinking', draft);
+              renderUsageOverlaySections(conversationUsage.state);
+              return;
+            }
+            applyThinkStop(stop);
+            verifyThinkDraft(draft);
+          }, 600);
+        };
+        var submitThink = function () {
+          thinkSlider.track.classList.remove('is-dragging');
+          conversationUsage.draggingSlider = '';
+          if (thinkSlider.input.disabled) return;
+          var plan = usageThinkStops(usageOfficialContext());
+          var draft = usageSliderDraft('thinking');
+          var index = -1;
+          if (draft) {
+            for (var s = 0; s < plan.stops.length; s++) {
+              if (plan.stops[s].value === draft.value) { index = s; break; }
+            }
+          }
+          if (index < 0) index = usageNumber(thinkSlider.input.value);
+          var stop = plan.stops[index];
+          if (!stop) return;
+          if (usageCommitOnce('thinking', stop.value)) return;
+          var nextDraft = setUsageSliderDraft('thinking', stop.value, index, stop.label);
+          if (!applyThinkStop(stop)) {
+            clearUsageSliderDraft('thinking', nextDraft);
+            return;
+          }
+          verifyThinkDraft(nextDraft);
+        };
+        var queueThinkCommit = function () {
+          if (thinkCommitTimer) clearTimeout(thinkCommitTimer);
+          thinkCommitTimer = setTimeout(submitThink, 80);
+        };
+        listen(thinkSlider.input, 'input', function () {
+          var plan = usageThinkStops(usageOfficialContext());
+          var index = usageNumber(thinkSlider.input.value);
+          var stop = plan.stops[index];
+          if (stop) {
+            setUsageSliderDraft('thinking', stop.value, index, stop.label);
+            if (thinkSlider.value.textContent !== stop.label) {
+              thinkSlider.value.textContent = stop.label;
+              bumpUsageSliderValue(thinkSlider.value);
+            }
+          }
+          syncUsageSliderRail(thinkSlider.root, thinkSlider.input, plan.stops.length, index, thinkSlider.input.disabled, true);
+        });
+        listen(thinkSlider.input, 'change', queueThinkCommit);
+        listen(thinkSlider.input, 'keyup', function (event) {
+          if (!usageSliderKeySteps(event.key)) return;
+          queueThinkCommit();
+        });
+        listen(thinkSlider.input, 'pointerdown', function () {
+          conversationUsage.draggingSlider = 'thinking';
+          thinkSlider.track.classList.add('is-dragging');
+        });
+        listen(thinkSlider.input, 'pointercancel', function () {
+          conversationUsage.draggingSlider = '';
+          thinkSlider.track.classList.remove('is-dragging');
+        });
+        listen(window, 'pointerup', function () {
+          if (conversationUsage.draggingSlider === 'thinking') conversationUsage.draggingSlider = '';
+          thinkSlider.track.classList.remove('is-dragging');
+        });
+        listen(window, 'resize', function () { positionUsagePopover(); });
+        wireUsagePopoverDrag(popover, detailTitleRow);
+        wireUsagePopoverResize(popover, resizeHandle);
       }
-      if (!conversationUsage.popover) {
-        var popover = el('div', 'wbs-session-usage-popover');
-        popover.id = 'wbs-session-usage-popover';
-        popover.setAttribute('role', 'tooltip');
-        var detailTitleRow = el('div', 'wbs-session-usage-detail-title-row');
-        detailTitleRow.appendChild(el('div', 'wbs-session-usage-detail-title', '本会话用量明细'));
-        detailTitleRow.appendChild(el('div', 'wbs-session-usage-detail-total'));
-        popover.appendChild(detailTitleRow);
-        popover.appendChild(el('div', 'wbs-session-usage-detail-note', '用量统计会随会话完成逐步更新。'));
-        var detailHead = el('div', 'wbs-session-usage-detail-head');
-        detailHead.appendChild(el('span', '', '模型'));
-        detailHead.appendChild(el('span', '', '调用'));
-        detailHead.appendChild(el('span', '', 'Token'));
-        detailHead.appendChild(el('span', '', '积分'));
-        popover.appendChild(detailHead);
-        popover.appendChild(el('div', 'wbs-session-usage-detail-body'));
-        conversationUsage.popover = popover;
-        document.body.appendChild(popover);
-        listen(popover, 'mouseenter', showUsagePopover);
-        listen(popover, 'mouseleave', scheduleHideUsagePopover);
+      ensureUsageLauncher();
+      if (conversationUsage.popover && !conversationUsage.popover.hidden) positionUsagePopover();
+    }
+
+    // 官方读数需要沿 React fiber 向上找 provider，成本不低；800ms 同步与
+    // store 订阅都很频繁，这里做 2 秒缓存，既保证改窗口后能很快生效，
+    // 又避免每次 tick 都遍历一遍 fiber 树。
+    // 低负载下放宽 fiber 读数缓存，减少空闲时向上找 provider 的次数。
+    function usageOfficialCacheTtl() {
+      return wbsLiteModeActive() ? 5000 : 2000;
+    }
+    function usageOfficialContextCached() {
+      var now = Date.now();
+      if (conversationUsage.officialCacheAt && now - conversationUsage.officialCacheAt < usageOfficialCacheTtl()) {
+        return conversationUsage.officialCache;
       }
-      if (!conversationUsage.spacer) {
-        var spacer = el('div', 'wbs-session-usage-spacer');
-        spacer.setAttribute('aria-hidden', 'true');
-        conversationUsage.spacer = spacer;
-      }
-      if (surface && surface.content && conversationUsage.spacer.parentNode !== surface.content) {
-        surface.content.appendChild(conversationUsage.spacer);
-      }
-      // fixed 元素必须挂在 body 下；消息网格祖先带 transform，会改变 fixed 的坐标系。
-      // 走统一挂载入口：低负载模式靠 data-wbs-panel-overlay 关毛玻璃，
-      // CodeDaddy 也靠它拿到面板的深色变量。
-      if (conversationUsage.summary.parentNode !== document.body && document.body) {
-        mountPersistentOverlay(conversationUsage.summary);
-      }
+      conversationUsage.officialCache = usageOfficialContext();
+      conversationUsage.officialCacheAt = now;
+      return conversationUsage.officialCache;
     }
     // 变更签名：流式期间 store 频繁触发，只有消息数/末条状态变化才重算（800ms tick 与 subscribe 共用）
     function usageSignature(messages) {
-      if (!Array.isArray(messages) || !messages.length) return '0';
+      // 官方读数字段单独进签名：用户从宿主选择器改窗口或思考强度时，
+      // 消息没有变化也要重渲，折叠行和浮层才不会停在旧值。
+      var official = usageOfficialContextCached();
+      // 模型身份 / 档位表 / 思考档位都要进签名：用户在宿主自己的选择器里换模型时，
+      // 消息没有变化，但模型名、上下文档位与思考强度整套都变了，不进签名就不会重绘。
+      var officialSig = official
+        ? official.modelId + ':' + (official.modelOptions || []).length + ':' +
+          (official.lengths || []).join(',') + ':' + (official.efforts || []).join(',') + ':' +
+          (official.supportsThinking ? 1 : 0) + ':' + (official.canDisableThinking ? 1 : 0) + ':' +
+          official.used + ':' + official.limit + ':' + official.selectedLength + ':' +
+          official.categories.systemPrompt + ':' + official.categories.conversation + ':' +
+          official.categories.tools + ':' + official.categories.mcp + ':' + official.categories.skills + ':' +
+          (official.isThinking ? 1 : 0) + ':' + official.effort
+        : '';
+      if (!Array.isArray(messages) || !messages.length) return '0|' + officialSig;
       var last = messages[messages.length - 1] || {};
       var usage = last.usage || {};
+      // 积分/思考/完成时间可能比 token 晚一拍写入同一条消息；不进签名会让
+      // 本轮积分、思考强度与耗时停在旧值，直到下一条消息才刷新。
+      // 流式期间秒表与耗时每秒都要走：把「第几秒」也打进签名，
+      // 600ms/1s 的 tick 才会真的重算一次 liveTurn，而不是停在上一帧。
+      var liveTick = conversationUsage.state && conversationUsage.state.live
+        ? '|live' + Math.floor(Date.now() / 1000)
+        : '';
       return messages.length + '|' + (last.id || '') + '|' + (last.complete ? 1 : 0) + '|' +
-        (usage.total_tokens != null ? usage.total_tokens : (usage.totalTokens != null ? usage.totalTokens : ''));
+        (usage.total_tokens != null ? usage.total_tokens : (usage.totalTokens != null ? usage.totalTokens : '')) + '|' +
+        (usage.inputTokens != null ? usage.inputTokens : '') + '|' +
+        (usage.outputTokens != null ? usage.outputTokens : '') + '|' +
+        (usage.credit != null ? usage.credit : '') + '|' +
+        (conversationUsageThinkingTokens(usage) || '') + '|' +
+        (conversationUsageCacheRead(usage, last) || '') + '|' + (conversationUsageCacheWrite(usage, last) || '') + '|' +
+        (conversationUsageContextTokens(usage) || '') + '|' + (conversationUsageContextLimit(usage) || '') + '|' +
+        (last.finishTime != null ? last.finishTime : '') + '|' +
+        (conversationUsageTimeStart(last) || '') + '|' + (conversationUsageTime(last) || '') + '|' +
+        (resolveContextLimit() || '') + '|' + officialSig + liveTick;
     }
     function maybeRenderUsage(messages) {
       conversationUsage.messages = Array.isArray(messages) ? messages : [];
       var sig = usageSignature(messages);
-      if (sig === conversationUsage.lastSig) return;
-      conversationUsage.lastSig = sig;
+      var changed = sig !== conversationUsage.lastSig;
+      var now = Date.now();
+      // noteUsageTiming 是 O(消息数) 的计时兜底。签名没变时最多 15 秒校正一次，
+      // 不再让 800ms 心跳在空闲长会话里反复全量遍历；流式期间签名每秒都会变，
+      // 仍然逐拍补齐首字/完成时间。
+      var timingDue = !conversationUsage.timingAt || now - conversationUsage.timingAt >= 15000;
+      if (!changed && !timingDue) return;
+      if (changed) conversationUsage.lastSig = sig;
+      if (changed || timingDue) {
+        conversationUsage.timingAt = now;
+        noteUsageTiming(conversationUsage.messages, String(conversationUsage.surface && conversationUsage.surface.id || ''));
+      }
+      if (!changed) return;
       renderConversationUsage(collectConversationUsage(messages));
+      syncMessageUsageCards(conversationUsage.state);
     }
     function bindUsageController(controller) {
       if (conversationUsage.controller === controller) {
@@ -4474,68 +9643,141 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       try { conversationUsage.unsubscribe = store.subscribe(refresh); } catch (_) { conversationUsage.unsubscribe = null; }
       try { refresh(store.getState()); } catch (_) {}
     }
-    function syncConversationUsage() {
+    // 实际工作节奏：生成中 / 浮层展开时保持 800ms（读数要跟手），
+    // 空闲时拉长到 1.6s，低负载再翻倍到 4s。心跳仍是 800ms，
+    // 所以切换开关或窗口恢复可见后无需重建定时器即可立即生效。
+    function usagePollGap() {
+      var live = !!(conversationUsage.state && conversationUsage.state.live);
+      var open = !!(conversationUsage.popover && !conversationUsage.popover.hidden);
+      if (live || open) return 800;
+      return wbsLiteModeActive() ? 4000 : 1600;
+    }
+    function syncConversationUsage(force) {
       if (!alive) return;
-      if (!conversationUsageEnabled) {
-        if (conversationUsage.summary) conversationUsage.summary.remove();
-        if (conversationUsage.spacer) conversationUsage.spacer.remove();
-        unbindConversationUsageScroll();
-        hideUsagePopover();
-        bindUsageController(null);
-        conversationUsage.surface = null;
+      if (WBS_USAGE_GENERATION !== window.__wbsUsageGeneration) {
+        stopUsageTicker();
         return;
       }
+      var perf = conversationUsage.perf;
+      if (perf) perf.syncTicks++;
+      // 页面不可见时宿主不会更新读数，也不会有用户操作；停掉整条链路
+      // （工具条定位、会话探测、卡片修补），可见性恢复时强制补一拍。
+      // 例外：注入后的第一拍仍执行一次，保证后台注入的实例也把入口挂上；
+      // 此后隐藏状态一律跳过，避免窗口最小化后还在空转。
+      if (document.visibilityState === 'hidden') {
+        if (conversationUsage.mountedOnce) {
+          if (perf) perf.syncSkippedHidden++;
+          return;
+        }
+        conversationUsage.mountedOnce = true;
+      }
+      var syncNow = Date.now();
+      if (!force && conversationUsage.lastSyncAt && syncNow - conversationUsage.lastSyncAt < usagePollGap()) {
+        if (perf) perf.syncSkippedGap++;
+        return;
+      }
+      if (perf) perf.syncRuns++;
+      conversationUsage.lastSyncAt = syncNow;
+      // 入口只跟输入工具条走，不依赖选中会话；工具条重建时按钉住状态恢复。
+      if (!conversationUsageEnabled || !ensureUsageLauncher()) {
+        if (conversationUsage.setConfigMode) conversationUsage.setConfigMode(false);
+        if (conversationUsage.launcher) {
+          conversationUsage.launcher.hidden = true;
+          // 进行中和图标是一体的，图标下线时呼吸环与计时一起灭。
+          conversationUsage.launcher.classList.remove('is-live');
+        }
+        if (conversationUsage.launcherUnit) conversationUsage.launcherUnit.hidden = true;
+        if (conversationUsage.popover) conversationUsage.popover.hidden = true;
+        closeUsageModelMenu();
+        if (conversationUsage.sliderConfig) conversationUsage.sliderConfig.hidden = true;
+        // 工具条只是短暂重建，钉住状态是用户选择，不能在这里改内存或落盘；
+        // 等工具条回来后会按 pinned 自动恢复常显。
+        stopUsageTicker();
+        bindUsageController(null);
+        conversationUsage.surface = null;
+        removeUsageMessageCards();
+        return;
+      }
+      conversationUsage.openMode = wbsUsagePref('openMode');
+      // 宿主切深浅色时没有任何事件通知我们：每拍比一次，变了就重刷整窗强调色
+      // （深色用 accentDark），暂存按钮 / 快捷短语也跟着换。
+      // 走 1 秒缓存，避免在没有主题标记的宿主里每拍强制 getComputedStyle。
+      var darkNow = usageThemeDarkCached() ? 1 : 0;
+      if (conversationUsage.themeDarkFlag !== darkNow) {
+        conversationUsage.themeDarkFlag = darkNow;
+        applyUsageSliderStyle();
+      }
+      ensureUsageNodes();
       var surface = usageSurface();
-      if (!surface) {
-        if (conversationUsage.summary) conversationUsage.summary.remove();
-        if (conversationUsage.spacer) conversationUsage.spacer.remove();
-        unbindConversationUsageScroll();
-        hideUsagePopover();
-        bindUsageController(null);
-        conversationUsage.surface = null;
-        return;
-      }
       conversationUsage.surface = surface;
-      ensureUsageNodes(surface);
-      bindConversationUsageScroll(surface);
-      positionConversationUsage();
-      var controller = usageController(surface.id);
-      bindUsageController(controller);
+      bindUsageController(surface ? usageController(surface.id) : null);
+      // 工具条重建后按落盘的钉住状态恢复常显，避免「内存已取消、刷新又复活」。
+      if (conversationUsage.pinned && conversationUsage.popover && conversationUsage.popover.hidden) {
+        setUsageDetailOpen(true);
+      }
+      // 宿主虚拟列表会反复重建消息节点；每拍补一次卡片，卡片自身用签名跳过无变化重绘。
+      syncMessageUsageCards(conversationUsage.state);
     }
     function setConversationUsageEnabled(enabled) {
       conversationUsageEnabled = !!enabled;
       try { localStorage.setItem(CONVERSATION_USAGE_ENABLED_KEY, conversationUsageEnabled ? '1' : '0'); } catch (_) {}
-      syncConversationUsage();
+      conversationUsage.lastSyncAt = 0;
+      syncConversationUsage(true);
     }
-    listen(window, 'resize', function () {
-      positionConversationUsage();
-      positionUsagePopover();
-      updateConversationUsageScrollState();
-    });
-    var usagePosFrame = null;
-    function scheduleUsageReposition() {
-      if (usagePosFrame != null) return;
-      var raf = window.requestAnimationFrame || function (cb) { return window.setTimeout(cb, 16); };
-      usagePosFrame = raf(function () {
-        usagePosFrame = null;
-        positionConversationUsage();
-        if (conversationUsage.popover && conversationUsage.popover.classList.contains('is-visible')) positionUsagePopover();
-      });
+    function onUsagePrefsChanged() {
+      conversationUsage.openMode = wbsUsagePref('openMode');
+      applyUsageSliderStyle();
+      if (conversationUsage.state) {
+        conversationUsage.lastSig = '';
+        renderConversationUsage(conversationUsage.state);
+      }
+      syncUsageAppearanceControls();
     }
-    listen(window, 'scroll', scheduleUsageReposition, true);
+    listen(window, 'wbs-usage-prefs', onUsagePrefsChanged);
+    // 启动即把主题强调色写到根节点：即使 daddy 小窗被关掉，暂存按钮与快捷短语面板
+    // 也要有 --wbs-theme-accent，不能退回默认蓝。
+    applyUsageSliderStyle();
     setBuildInterval(syncConversationUsage, 800);
     setBuildTimeout(syncConversationUsage, 120);
+    listen(document, 'visibilitychange', function () {
+      if (document.visibilityState === 'hidden') {
+        // 后台页不跑秒表；数据本身也没有变化。
+        stopUsageTicker();
+        return;
+      }
+      // 回到前台立即补一拍，不等 800ms 心跳；随后恢复 ticker。
+      conversationUsage.lastSyncAt = 0;
+      syncConversationUsage(true);
+      startUsageTicker();
+    });
     registerDisposer(function () {
       if (conversationUsage.unsubscribe) { try { conversationUsage.unsubscribe(); } catch (_) {} }
-      unbindConversationUsageScroll();
-      if (conversationUsage.popoverTimer) clearTimeout(conversationUsage.popoverTimer);
-      if (conversationUsage.summary) conversationUsage.summary.remove();
+      if (conversationUsage.hoverTimer) clearTimeout(conversationUsage.hoverTimer);
+      if (conversationUsage.tickTimer) clearInterval(conversationUsage.tickTimer);
+      // 卡片补挂定时器、拖拽/调宽会话与 body 级浮层都要随模块销毁一起清掉，
+      // 否则重复注入或刷新后会留下孤儿定时器与监听。
+      if (conversationUsage.cardSyncTimer) { clearTimeout(conversationUsage.cardSyncTimer); conversationUsage.cardSyncTimer = null; }
+      if (conversationUsage.dragCleanup) { try { conversationUsage.dragCleanup(false); } catch (_) {} conversationUsage.dragCleanup = null; }
+      if (conversationUsage.resizeCleanup) { try { conversationUsage.resizeCleanup(false); } catch (_) {} conversationUsage.resizeCleanup = null; }
+      if (conversationUsage.modelMenu) conversationUsage.modelMenu.remove();
+      if (conversationUsage.sliderConfig) conversationUsage.sliderConfig.remove();
+      // 消息卡挂在宿主消息流里，重复注入时保留给下一代实例接管：
+      // 新实例首拍会按 data-wbs-card-sig 复用或替换，不会出现「重注入后卡片空一截」；
+      // 真正的关闭入口是设置里的「会话指标」，那里会显式 removeUsageMessageCards()。
+      // 整体销毁时统一入口的守护也会停掉，这里可以直接摘掉节点。
+      if (conversationUsage.launcher) conversationUsage.launcher.remove();
       if (conversationUsage.popover) conversationUsage.popover.remove();
-      if (conversationUsage.spacer) conversationUsage.spacer.remove();
-      conversationUsage.summary = null;
+      conversationUsage.launcher = null;
       conversationUsage.popover = null;
-      conversationUsage.spacer = null;
+      conversationUsage.modelMenu = null;
+      conversationUsage.sliderConfig = null;
+      conversationUsage.pinned = false;
+      conversationUsage.tickTimer = null;
       conversationUsage.controller = null;
+      conversationUsage.modelMeta = null;
+      conversationUsage.modelIcons = null;
+      conversationUsage.discountCache = null;
+      conversationUsage.cardAccent = null;
     });
     var toastRuntime = window.__wbsToastRuntime;
     if (!toastRuntime) throw new Error('通知组件未加载');
@@ -4784,6 +10026,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     function syncThemeAuditRoot() {
       if (!themeAudit || !alive) return;
+      // 后台页不需要跟踪宿主主题；可见性恢复后由下一拍自动补上。
+      if (document.visibilityState === 'hidden') return;
       var nextThemeRoot = findThemeAuditRoot();
       if (nextThemeRoot !== themeAuditRoot) {
         themeAuditRoot = nextThemeRoot;
@@ -4829,7 +10073,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var processElement = function (element) {
           if (!element || !element.hasAttribute) return;
           if (isSkipped(element) || (element.closest && element.closest('[data-wbs-i18n-skip]'))) return;
-          ['title', 'aria-label', 'placeholder', 'alt', 'data-tip'].forEach(function (name) {
+          ['title', 'aria-label', 'placeholder', 'alt', 'data-tip', 'aria-valuetext'].forEach(function (name) {
             if (!element.hasAttribute(name)) return;
             var currentAttr = element.getAttribute(name) || '';
             var attrs = i18nAttrSources && i18nAttrSources.get(element);
@@ -4857,6 +10101,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         document.documentElement.setAttribute('lang', WBS_LANGUAGE === 'zh' ? 'zh-CN' : 'en');
       } catch (_) {}
       applyInjectedI18n();
+      // 机器人图标的悬浮提示是代码按语言直接写的（不是文本节点），
+      // 切到中文时不会自动回退，必须重写一次。
+      if (typeof updateUsageLiveText === 'function') updateUsageLiveText();
       // 关于页 Segmented 控件状态同步（存在时）
       var langSeg = root && root.querySelector('.wbs-lang-seg');
       if (langSeg) {
@@ -4868,9 +10115,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }
       }
     }
+    // 所有会渲染注入层 UI 的根节点：换成英文时要一起扫，新增节点也要能被观察器认领。
+    var WBS_I18N_SCOPE = [
+      '.wbs-root',
+      '#wbs-session-usage-popover', '.wbs-session-usage-popover',
+      '.wbs-message-usage',
+      '.wbs-usage-model-menu', '.wbs-usage-slider-config',
+      '.wbs-status-popover', '.wbs-credit-summary-popover', '#wbs-token-stats-modal',
+      '.wbs-usage-unit',
+      '.wbs-message-nav-root', '.wbs-fork-button', '#wbs-fork-tooltip', '#wbs-qp-insert-tooltip',
+      '#wbs-auto-inspector', '#wbs-auto-inspect-tip', '.wbs-stash-inline', '.wbs-queue-tag',
+    ].join(',');
     function applyInjectedI18n() {
-      applyI18n(root);
-      var nodes = document.querySelectorAll('.wbs-stash-inline,.wbs-queue-tag,.wbs-message-nav-root,.wbs-fork-button,#wbs-fork-tooltip,#wbs-qp-insert-tooltip,#wbs-auto-inspector,#wbs-auto-inspect-tip');
+      // 注入层不止侧边面板：daddy 小窗、消息卡、模型下拉、主题面板都挂在
+      // body 下，只扫 .wbs-root 会让它们在英文界面里保持中文。
+      var nodes = document.querySelectorAll(WBS_I18N_SCOPE);
       for (var i = 0; i < nodes.length; i++) applyI18n(nodes[i]);
     }
     window.__wbsSetLanguage = setLanguage;
@@ -4901,6 +10160,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       '</div>',
       '</div>',
       '<div class="wbs-panel">',
+      '<div class="wbs-panel-resize" role="separator" aria-orientation="horizontal" aria-label="调整面板高度" tabindex="0"></div>',
       '<div class="wbs-head">',
       '<div class="wbs-head-left">',
       '<div class="wbs-title-wrap"><div class="wbs-title-row">',
@@ -4964,13 +10224,27 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         for (var ri = 0; ri < records.length; ri++) {
           var target = records[ri].target;
           var host = target && target.nodeType === 1 ? target : (target && target.parentNode);
-          if (host && host.closest && host.closest('.wbs-root') === root) applyI18n(host);
+          // 整块新节点（小窗、消息卡、菜单是先在内存里拼好再挂上来的）：
+          // 只按 target 判断会漏掉它们，必须看 addedNodes。
+          var added = records[ri].addedNodes || [];
+          for (var ai = 0; ai < added.length; ai++) {
+            var node = added[ai];
+            if (!node || node.nodeType !== 1 || !node.matches) continue;
+            if (node.matches(WBS_I18N_SCOPE) || node.querySelector(WBS_I18N_SCOPE)) applyI18n(node);
+          }
+          if (!host || !host.closest) continue;
+          // 观察整个 body：小窗、消息卡、模型菜单都挂在面板之外；
+          // 但只对落在注入层根节点里的节点跑翻译，宿主自己的 DOM 一律跳过。
+          // 范围取「发生变化的那个节点」而不是整块根：流式输出时每秒都在变，
+          // 整块重扫会把面板里几百个节点反复走一遍。
+          if (!host.closest(WBS_I18N_SCOPE)) continue;
+          applyI18n(host);
         }
       });
-      i18nObserver.observe(root, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['title', 'aria-label', 'placeholder', 'alt', 'data-tip'] });
+      i18nObserver.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['title', 'aria-label', 'placeholder', 'alt', 'data-tip', 'aria-valuetext'] });
       registerDisposer(function () { if (i18nObserver) i18nObserver.disconnect(); i18nObserver = null; });
     }
-    applyI18n(root);
+    applyInjectedI18n();
 
     // 不同客户端只开放明确支持的能力；保留统一面板结构可避免模式切换时布局抖动。
     // 主题能力由 profile capabilities 统一控制，两个 WorkBuddy 客户端均可使用。
@@ -5221,7 +10495,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var pane0 = enhancePane;
       var swS = pane0 && pane0.querySelector('#wbs-sess-stash');
       var swN = pane0 && pane0.querySelector('#wbs-sess-message-nav');
-      var swU = pane0 && pane0.querySelector('#wbs-sess-usage-summary');
+      var swU = (themePane || pane0) && (themePane || pane0).querySelector('#wbs-sess-usage-summary');
       var swF = pane0 && pane0.querySelector('#wbs-sess-fork');
       var swP = pane0 && pane0.querySelector('#wbs-sess-phrase');
       var area = pane0 && pane0.querySelector('#wbs-qp-area');
@@ -5387,7 +10661,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (action) action.style.display = selectedCount ? '' : 'none';
       });
       if (!phrases.length) {
-        listEl.innerHTML = '<div class="wbs-qp-empty">暂无快捷短语，点击「+ 新增」添加</div>';
+        listEl.innerHTML = '<div class="wbs-qp-empty">暂无快捷短语，点击 + 新增添加</div>';
         return;
       }
       var html = '';
@@ -5726,11 +11000,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         stashBtn.style.setProperty('--wbs-stash-text-width', width + 'px');
       }
     }
+    // 外观完全交给 CSS（透明底 + 主题强调色图标，hover 才浮出淡底）。
+    // 以前这里把发送按钮的 --wb-button-primary-bg 内联写死到两枚插件按钮上，
+    // 深色主题下那是白色（rgba(255,255,255,.9)），于是「暂存提示词 / 快捷短语」
+    // 变成两块白胶囊压在深色输入栏上；内联样式还会赢过 .wbs-stash-inline 的透明底。
     function applyThemeButtonColors() {
-      var bg = CAPS.nativeComposer ? 'var(--cb-button-primary)' : 'var(--wb-button-primary-bg)';
-      var fg = CAPS.nativeComposer ? 'var(--cb-button-primary-foreground)' : 'var(--wb-button-primary-fg)';
-      stashBtn.style.background = exploreBtn.style.background = bg;
-      stashBtn.style.color = exploreBtn.style.color = fg;
+      stashBtn.style.background = '';
+      stashBtn.style.color = '';
+      exploreBtn.style.background = '';
+      exploreBtn.style.color = '';
     }
     function positionStash() {
       // 新版布局没有 voice-mic-wrap：操作栏按钮行位于输入框正下方（与输入框同祖先容器）。
@@ -7970,10 +13248,95 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     }
     var fabAppearance = createFabAppearance({
       fab: fab, root: root, storage: localStorage, key: 'wbs-fab-style-' + PROFILE_ID,
-      defaultStyle: CAPS.nativeComposer ? 'black' : CAPS.robotStyle,
+      defaultStyle: 'black',
       allowedStyles: CAPS.nativeComposer ? ['white', 'black'] : undefined,
     });
     var panel = root.querySelector('.wbs-panel');
+    // 面板高度：贴底停靠，往上拖就是变高。高度按产品落盘，重开面板 / 重载页面都沿用，
+    // 落盘值只存像素数，视口变小时按统一上限收回（与 CSS 的 max-height 同口径）。
+    var PANEL_HEIGHT_KEY = 'wbs-panel-height-v1';
+    var PANEL_HEIGHT_MIN = 360;
+    var PANEL_HEIGHT_DEFAULT = 650;
+    function panelHeightLimit() {
+      return Math.max(PANEL_HEIGHT_MIN, Math.round(window.innerHeight - 110));
+    }
+    function clampPanelHeight(value) {
+      var height = Math.round(Number(value) || 0);
+      return Math.min(Math.max(height, PANEL_HEIGHT_MIN), panelHeightLimit());
+    }
+    function readPanelHeight() {
+      try {
+        var raw = Number(localStorage.getItem(PANEL_HEIGHT_KEY));
+        return isFinite(raw) && raw > 0 ? clampPanelHeight(raw) : 0;
+      } catch (_) { return 0; }
+    }
+    function applyPanelHeight(height, persist) {
+      var next = clampPanelHeight(height);
+      panel.style.height = next + 'px';
+      var handle = panel.querySelector('.wbs-panel-resize');
+      if (handle) handle.setAttribute('aria-valuenow', String(next));
+      if (persist) { try { localStorage.setItem(PANEL_HEIGHT_KEY, String(next)); } catch (_) {} }
+      return next;
+    }
+    function currentPanelHeight() {
+      return Math.round(panel.getBoundingClientRect().height) || PANEL_HEIGHT_DEFAULT;
+    }
+    function wirePanelHeightResize() {
+      var handle = panel.querySelector('.wbs-panel-resize');
+      if (!handle) return;
+      handle.setAttribute('aria-valuemin', String(PANEL_HEIGHT_MIN));
+      handle.setAttribute('aria-valuemax', String(panelHeightLimit()));
+      var saved = readPanelHeight();
+      if (saved) applyPanelHeight(saved, false);
+      else handle.setAttribute('aria-valuenow', String(PANEL_HEIGHT_DEFAULT));
+      var drag = null;
+      var startHeight = 0;
+      function startDrag(event) {
+        if (event.button != null && event.button !== 0) return;
+        drag = { y: event.clientY, id: event.pointerId };
+        startHeight = currentPanelHeight();
+        panel.classList.add('is-resizing');
+        try { handle.setPointerCapture(event.pointerId); } catch (_) {}
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      function moveDrag(event) {
+        if (!drag || event.pointerId !== drag.id) return;
+        // 面板贴着底边：指针往上（clientY 变小）就是变高。
+        applyPanelHeight(startHeight + drag.y - event.clientY, false);
+        event.preventDefault();
+      }
+      function endDrag(event) {
+        if (!drag || (event.pointerId != null && event.pointerId !== drag.id)) return;
+        drag = null;
+        panel.classList.remove('is-resizing');
+        try { handle.releasePointerCapture(event.pointerId); } catch (_) {}
+        applyPanelHeight(currentPanelHeight(), true);
+      }
+      handle.addEventListener('pointerdown', startDrag);
+      handle.addEventListener('pointermove', moveDrag);
+      handle.addEventListener('pointerup', endDrag);
+      handle.addEventListener('pointercancel', endDrag);
+      // 键盘同样能调：焦点落在抓手上时上下键各走 24px。
+      handle.addEventListener('keydown', function (event) {
+        var step = event.key === 'ArrowUp' ? 24 : (event.key === 'ArrowDown' ? -24 : 0);
+        if (!step) return;
+        event.preventDefault();
+        applyPanelHeight(currentPanelHeight() + step, true);
+      });
+      // 双击回到默认高度，省得用户自己拖回来。
+      handle.addEventListener('dblclick', function (event) {
+        event.preventDefault();
+        applyPanelHeight(PANEL_HEIGHT_DEFAULT, true);
+      });
+      listen(window, 'resize', function () {
+        handle.setAttribute('aria-valuemax', String(panelHeightLimit()));
+        // 视口变矮时把落盘值一起收进合法区间，换回大屏才不会带着越界的高度。
+        var stored = readPanelHeight();
+        if (stored) applyPanelHeight(stored, true);
+      });
+    }
+    wirePanelHeightResize();
     var body = root.querySelector('.wbs-body');
     var accountsPane = root.querySelector('[data-pane="account"]');
     var themePane = root.querySelector('[data-pane="theme"]');
@@ -8192,7 +13555,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         hideStatusPopover(personaHelp);
       }
       function showPersonaHelp() {
-        showStatusPopover(personaHelp, '<div class="wbs-daily-popover-head"><strong>同步个性化设置</strong></div><div class="wbs-persona-help-copy">让所有账号使用同一份个性化设置，修改后随账号切换一起更新。原有设置会自动备份。不包含「管理记忆」中的云端记忆。</div>', 'persona', 'below');
+        showStatusPopover(personaHelp, '<div class="wbs-daily-popover-head"><strong>同步个性化设置</strong></div><div class="wbs-persona-help-copy">让所有账号使用同一份个性化设置，修改后随账号切换一起更新。原有设置会自动备份。不包含管理记忆中的云端记忆。</div>', 'persona', 'below');
         personaHelp.setAttribute('aria-describedby', 'wbs-status-popover');
         personaHelp.setAttribute('aria-expanded', 'true');
       }
@@ -8283,7 +13646,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           }).then(function (result) {
             info.mode = result.mode; info.activeUid = result.activeUid;
             refreshPersonaNotice();
-            if (result.reloadRequired) toast('设置已保存，刷新 WorkBuddy 后生效', false, root);
+            if (result.reloadRequired) toast('设置已保存，刷新 ' + (CAPS.clientName || 'WorkBuddy') + ' 后生效', false, root);
           });
         });
       };
@@ -8300,7 +13663,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       mask.id = 'wbs-initial-auto-copy-all-mask';
       mask.innerHTML = '<div class="wbs-modal wbs-initial-sync-modal" role="dialog" aria-modal="true" aria-labelledby="wbs-initial-sync-title">' +
         '<div class="wbs-modal-title" id="wbs-initial-sync-title">初始化设置</div>' +
-        '<div class="wbs-initial-sync-copy">选择切换账号时是否自动同步会话。此设置之后也可以在「会话」页面修改。</div>' +
+        '<div class="wbs-initial-sync-copy">选择切换账号时是否自动同步会话。此设置之后也可以在会话页面修改。</div>' +
         '<label class="wbs-account-settings-toggle wbs-initial-sync-toggle"><span>切换账号自动同步所有会话</span><span class="wbs-switch"><input type="checkbox" data-initial-auto-copy-all checked><span class="wbs-switch-slider"></span></span></label>' +
         '<div class="wbs-password-error wbs-initial-sync-error" role="alert"></div>' +
         '<div class="wbs-modal-actions"><button class="wbs-modal-btn wbs-modal-ok" type="button" data-initial-auto-copy-all-save>确定</button></div>' +
@@ -8939,12 +14302,27 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         api('/api/accounts/note', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uid: savingUid, note: value }) })
           .then(function () {
             if (!alive) return;
-            state.accounts.forEach(function (a) { if (String(a.uid) === savingUid) a.note = value; });
+            var updated = null;
+            state.accounts.forEach(function (a) {
+              if (String(a.uid) !== savingUid) return;
+              a.note = value;
+              updated = a;
+            });
             delete drafts[savingUid];
             saved = value;
             saving = false;
             update();
             status.textContent = '已保存';
+            // 标题就是备注，保存后要立刻跟着变，否则用户以为没保存上。
+            if (updated) {
+              var cards = accountsPane.querySelectorAll('.wbs-card');
+              for (var ci = 0; ci < cards.length; ci++) {
+                if (String(cards[ci].getAttribute('data-uid')) !== savingUid) continue;
+                var nameEl = cards[ci].querySelector('.wbs-name');
+                if (nameEl) nameEl.textContent = accountDisplayName(updated, state.mask);
+                break;
+              }
+            }
           }).catch(function () {
             if (!alive) return;
             saving = false;
@@ -9288,7 +14666,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         (items.length ? '<div class="wbs-transfer-select-head"><span>' + esc(options.selectionLabel || '选择内容') + '</span>' +
           '<button class="wbs-transfer-toggle" type="button" id="wbs-transfer-toggle">取消全选</button></div>' +
           '<div class="wbs-transfer-list">' + itemHtml + '</div>' : '') +
-        '<label class="wbs-password-field"><span>密码' + (requirePassword ? '' : '（旧版文件可留空）') + '</span>' +
+        '<label class="wbs-password-field"><span>密码' + (requirePassword ? '' : '，旧版文件可留空') + '</span>' +
         '<input id="wbs-transfer-password" type="password" autocomplete="new-password" placeholder="' + esc(options.passwordPlaceholder || '请输入密码') + '"></label>' +
         '<div class="wbs-password-hint">' + esc(options.hint || (requirePassword ? '密码不能为空，请妥善保管。' : '新版文件请输入密码。')) + '</div>' +
         '<div class="wbs-password-error" id="wbs-transfer-error" role="alert"></div>' +
@@ -9598,6 +14976,30 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         (hasModels ? '<button type="button" data-trend-mode="model" aria-pressed="false">按模型</button>' : '') +
         '</div><div class="wbs-trend-legend" role="group" aria-label="筛选折线"></div></div>' +
         '<div class="wbs-credit-chart wbs-token-stats-chart wbs-usage-trend"><canvas class="wbs-usage-trend-canvas" role="img" tabindex="0" aria-label="' + escAttr(label || '每日趋势') + '"></canvas><div class="wbs-status-popover wbs-usage-trend-tooltip" role="tooltip" hidden><span></span><div data-trend-values></div></div></div></div>';
+    }
+
+    function usageStackHtml() {
+      return '<div class="wbs-token-stats-section wbs-usage-stack-section"><div class="wbs-token-stats-section-title">模型堆叠</div>' +
+        '<div class="wbs-stack-head"><div class="wbs-usage-segment wbs-stack-grains" role="group" aria-label="堆叠粒度">' +
+        '<button type="button" data-stack-grain="day" aria-pressed="true" class="active">按日</button>' +
+        '<button type="button" data-stack-grain="week" aria-pressed="false">按周</button>' +
+        '<button type="button" data-stack-grain="month" aria-pressed="false">按月</button></div>' +
+        '<div class="wbs-stack-legend"></div></div>' +
+        '<div class="wbs-token-stats-chart wbs-usage-stack"><canvas class="wbs-usage-stack-canvas" role="img" tabindex="0" aria-label="按模型堆叠的每日 Token"></canvas>' +
+        '<div class="wbs-token-stats-empty wbs-stack-empty" hidden>暂无堆叠数据</div>' +
+        '<div class="wbs-status-popover wbs-usage-trend-tooltip" role="tooltip" hidden><span></span><div data-trend-values></div></div></div></div>';
+    }
+
+    function usageHeatSectionHtml() {
+      return '<div class="wbs-token-stats-section wbs-usage-heat-section">' +
+        '<div class="wbs-stack-head"><div class="wbs-token-stats-section-title wbs-heat-title">活跃热力图</div>' +
+        '<div class="wbs-usage-segment wbs-heat-ranges" role="group" aria-label="热力图范围">' +
+        '<button type="button" data-heat-range="window" aria-pressed="false">当前区间</button>' +
+        '<button type="button" class="active" data-heat-range="year" aria-pressed="true">近 1 年</button></div>' +
+        '<div class="wbs-usage-segment wbs-heat-grains" role="group" aria-label="热力图粒度">' +
+        '<button type="button" class="active" data-heat-grain="day" aria-pressed="true">按日</button>' +
+        '<button type="button" data-heat-grain="week" aria-pressed="false">按周</button></div></div>' +
+        '<div class="wbs-heatmap-body"></div></div>';
     }
 
     function usageTrendColors() {
@@ -9912,6 +15314,381 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       container.scrollLeft = container.scrollWidth;
     }
 
+    // 把聚合结果铺成连续的每日数组：趋势、热力图与每日统计共用同一份口径。
+    function tokenDaysFromStats(stats, count) {
+      var total = Math.max(1, Number(count) || 7);
+      var dailyByDate = Object.create(null);
+      ((stats && stats.daily) || []).forEach(function (item) { dailyByDate[item.day] = item; });
+      var list = [], date = new Date();
+      date.setHours(0, 0, 0, 0);
+      date.setDate(date.getDate() - (total - 1));
+      for (var index = 0; index < total; index++) {
+        var key = date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0') + '-' + String(date.getDate()).padStart(2, '0');
+        var row = dailyByDate[key] || { input: 0, output: 0 };
+        list.push({
+          title: key,
+          label: key.slice(5),
+          calls: Math.max(0, Number(row.calls) || 0),
+          input: Math.max(0, Number(row.input) || 0),
+          output: Math.max(0, Number(row.output) || 0),
+          cacheRead: Math.max(0, Number(row.cacheRead) || 0),
+          cacheWrite: Math.max(0, Number(row.cacheWrite) || 0),
+          value: row.total == null ? (row.input || 0) + (row.output || 0) + (row.cacheWrite || 0) : row.total,
+        });
+        date.setDate(date.getDate() + 1);
+      }
+      return list;
+    }
+
+    // 热力图按周一列对齐：先把区间内的日期铺成 7 行，再按列切开，
+    // 首列缺失的周几用空单元补齐，避免日期整体错位一格。
+    function usageHeatmapData(days) {
+      var list = [];
+      (Array.isArray(days) ? days : []).forEach(function (day) {
+        var key = String(day && day.title || '');
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(key)) return;
+        var parts = key.split('-');
+        var date = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+        list.push({
+          key: key,
+          value: Math.max(0, Number(day.value) || 0),
+          calls: Math.max(0, Number(day.calls) || 0),
+          input: Math.max(0, Number(day.input) || 0),
+          output: Math.max(0, Number(day.output) || 0),
+          cacheRead: Math.max(0, Number(day.cacheRead) || 0),
+          cacheWrite: Math.max(0, Number(day.cacheWrite) || 0),
+          weekday: (date.getDay() + 6) % 7,
+        });
+      });
+      var max = 0, activeDays = 0, peak = null;
+      list.forEach(function (item) {
+        if (item.value > 0) {
+          activeDays++;
+          if (!peak || item.value > peak.value) peak = item;
+        }
+        if (item.value > max) max = item.value;
+      });
+      var columns = [], column = null;
+      list.forEach(function (item) {
+        if (!column || item.weekday === 0) { column = []; columns.push(column); }
+        while (column.length < item.weekday) column.push(null);
+        column.push(item);
+      });
+      return { columns: columns, max: max, activeDays: activeDays, total: list.length, peak: peak };
+    }
+
+    // 按周视图以周一为键，一格代表一周；跨年也按自然周合并。
+    function usageHeatmapWeeksData(days) {
+      var map = Object.create(null), order = [];
+      (Array.isArray(days) ? days : []).forEach(function (day) {
+        var key = String(day && day.title || '');
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(key)) return;
+        var parts = key.split('-');
+        var date = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+        var monday = new Date(date);
+        monday.setDate(monday.getDate() - ((date.getDay() + 6) % 7));
+        var weekKey = monday.getFullYear() + '-' + String(monday.getMonth() + 1).padStart(2, '0') + '-' + String(monday.getDate()).padStart(2, '0');
+        var row = map[weekKey];
+        if (!row) {
+          row = { key: weekKey, label: weekKey.slice(5) + ' 起', value: 0, calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, activeDays: 0 };
+          map[weekKey] = row;
+          order.push(weekKey);
+        }
+        var value = Math.max(0, Number(day.value) || 0);
+        row.value += value;
+        row.calls += Math.max(0, Number(day.calls) || 0);
+        row.input += Math.max(0, Number(day.input) || 0);
+        row.output += Math.max(0, Number(day.output) || 0);
+        row.cacheRead += Math.max(0, Number(day.cacheRead) || 0);
+        row.cacheWrite += Math.max(0, Number(day.cacheWrite) || 0);
+        if (value > 0) row.activeDays++;
+      });
+      var weeks = order.map(function (key) { return map[key]; });
+      var max = 0, activeWeeks = 0, peak = null;
+      weeks.forEach(function (row) {
+        if (row.value > 0) {
+          activeWeeks++;
+          if (!peak || row.value > peak.value) peak = row;
+        }
+        if (row.value > max) max = row.value;
+      });
+      return { weeks: weeks, max: max, activeWeeks: activeWeeks, total: weeks.length, peak: peak };
+    }
+
+    function usageHeatLevel(value, max) {
+      if (!value) return 0;
+      var ratio = value / max;
+      return ratio > .75 ? 4 : ratio > .5 ? 3 : ratio > .25 ? 2 : 1;
+    }
+
+    function heatCellDetailText(item) {
+      return '调用 ' + formatTokenCount(item.calls) + ' · 输入 ' + formatTokenCount(item.input) + ' · 输出 ' + formatTokenCount(item.output) +
+        ' · 缓存读取 ' + formatTokenCount(item.cacheRead) + ' · 缓存写入 ' + formatTokenCount(item.cacheWrite);
+    }
+
+    function bindHeatmapTooltip(container) {
+      if (!container || container.__wbsHeatmapBound) return;
+      // 切换区间/粒度会重建 innerHTML，但容器本身不变；监听只绑一次，
+      // tooltip 节点在 paint/hide 时重新查询，避免闭包指向已移除的旧节点。
+      container.__wbsHeatmapBound = true;
+      var frame = 0;
+      var pending = null;
+      var lastCell = null;
+      function tooltipNode() { return container.querySelector('.wbs-heatmap-tooltip'); }
+      function hide() {
+        var tooltip = tooltipNode();
+        if (tooltip) tooltip.hidden = true;
+        lastCell = null;
+      }
+      function paint(target, x, y) {
+        var cell = target && target.closest && target.closest('[data-heat-label]');
+        var tooltip = tooltipNode();
+        if (!cell || !tooltip) { hide(); return; }
+        if (cell !== lastCell) {
+          lastCell = cell;
+          tooltip.querySelector('strong').textContent = cell.getAttribute('data-heat-label');
+          tooltip.querySelector('[data-heat-tip-value]').textContent = cell.getAttribute('data-heat-value');
+          tooltip.querySelector('[data-heat-tip-detail]').textContent = cell.getAttribute('data-heat-detail');
+          tooltip.hidden = false;
+        }
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          var bounds = cell.getBoundingClientRect();
+          x = bounds.left + bounds.width / 2;
+          y = bounds.bottom;
+        }
+        var tip = tooltip.getBoundingClientRect();
+        tooltip.style.left = Math.max(8, Math.min(window.innerWidth - tip.width - 8, x + 12)) + 'px';
+        tooltip.style.top = Math.max(8, Math.min(window.innerHeight - tip.height - 8, y + 12)) + 'px';
+      }
+      // pointermove 会连续触发；用 rAF 合并写入，避免每次移动都读写布局导致抖动。
+      container.addEventListener('pointermove', function (event) {
+        pending = { target: event.target, x: event.clientX, y: event.clientY };
+        if (frame) return;
+        var raf = window.requestAnimationFrame || function (cb) { return window.setTimeout(cb, 16); };
+        frame = raf(function () {
+          frame = 0;
+          var next = pending;
+          pending = null;
+          if (next) paint(next.target, next.x, next.y);
+        });
+      });
+      container.addEventListener('pointerleave', hide);
+      var scrollPane = container.closest('.wbs-usage-scroll');
+      if (scrollPane) scrollPane.addEventListener('scroll', hide);
+    }
+
+    function renderUsageHeatmap(container, days, formatValue) {
+      if (!container) return;
+      var data = usageHeatmapData(days);
+      if (!data.total) { container.innerHTML = '<div class="wbs-token-stats-empty">暂无热力图数据</div>'; return; }
+      var cells = data.columns.map(function (column) {
+        return '<div class="wbs-heatmap-week">' + [0, 1, 2, 3, 4, 5, 6].map(function (row) {
+          var item = column && column[row];
+          if (!item) return '<span class="wbs-heatmap-cell is-blank" aria-hidden="true"></span>';
+          var detail = heatCellDetailText(item);
+          return '<span class="wbs-heatmap-cell" role="img" data-heat-level="' + usageHeatLevel(item.value, data.max) + '"' +
+            ' data-heat-label="' + escAttr(item.key) + '" data-heat-value="' + escAttr(formatValue(item.value) + ' Token') + '"' +
+            ' data-heat-detail="' + escAttr(detail) + '" aria-label="' + escAttr(item.key + ' · ' + formatValue(item.value) + ' Token · ' + detail) + '"></span>';
+        }).join('') + '</div>';
+      }).join('');
+      container.innerHTML = '<div class="wbs-heatmap-layout"><div class="wbs-heatmap-weeks">' + cells + '</div>' +
+        '<div class="wbs-heatmap-summary"><div><span>活跃天数</span><strong>' + data.activeDays + ' / ' + data.total + '</strong></div>' +
+        '<div><span>最高单日</span><strong>' + esc(data.peak ? data.peak.key + ' · ' + formatValue(data.peak.value) : '—') + '</strong></div></div></div>' +
+        '<div class="wbs-pie-tooltip wbs-heatmap-tooltip" role="tooltip" hidden><strong></strong><div data-heat-tip-value></div><div data-heat-tip-detail></div></div>';
+      bindHeatmapTooltip(container);
+      var weeks = container.querySelector('.wbs-heatmap-weeks');
+      if (weeks) weeks.scrollLeft = weeks.scrollWidth;
+    }
+
+    // 近一周 / 近一月 用 7 列的方格矩阵，近一年仍按周列铺开；
+    // 三档共用同一份 365 天数据，只做切片，不重复请求。
+    function renderUsageWeeklyHeatmap(container, days, formatValue) {
+      if (!container) return;
+      var data = usageHeatmapWeeksData(days);
+      if (!data.total) { container.innerHTML = '<div class="wbs-token-stats-empty">暂无热力图数据</div>'; return; }
+      var cells = data.weeks.map(function (item) {
+        var detail = heatCellDetailText(item);
+        return '<span class="wbs-heatmap-cell wbs-heatmap-weekcell" role="img" data-heat-level="' + usageHeatLevel(item.value, data.max) + '"' +
+          ' data-heat-label="' + escAttr(item.label) + '" data-heat-value="' + escAttr(formatValue(item.value) + ' Token') + '"' +
+          ' data-heat-detail="' + escAttr(detail + ' · 活跃 ' + item.activeDays + ' 天') + '" aria-label="' +
+          escAttr(item.label + ' · ' + formatValue(item.value) + ' Token · ' + detail) + '"></span>';
+      }).join('');
+      container.innerHTML = '<div class="wbs-heatmap-layout wbs-heatmap-layout-week"><div class="wbs-heatmap-weekcells">' + cells + '</div>' +
+        '<div class="wbs-heatmap-summary"><div><span>活跃周数</span><strong>' + data.activeWeeks + ' / ' + data.total + '</strong></div>' +
+        '<div><span>最高单周</span><strong>' + esc(data.peak ? data.peak.label + ' · ' + formatValue(data.peak.value) : '—') + '</strong></div></div></div>' +
+        '<div class="wbs-pie-tooltip wbs-heatmap-tooltip" role="tooltip" hidden><strong></strong><div data-heat-tip-value></div><div data-heat-tip-detail></div></div>';
+      bindHeatmapTooltip(container);
+    }
+
+    function renderUsageStack(panel, days, records, state, formatValue) {
+      if (!panel) return;
+      var colors = usageTrendColors();
+      var grain = state.grain === 'week' || state.grain === 'month' ? state.grain : 'day';
+      var data = usageStackBuckets(days, records, grain, 6);
+      panel.querySelectorAll('[data-stack-grain]').forEach(function (button) {
+        var active = button.dataset.stackGrain === grain;
+        button.classList.toggle('active', active);
+        button.setAttribute('aria-pressed', String(active));
+        button.onclick = function () {
+          state.grain = button.dataset.stackGrain;
+          renderUsageStack(panel, days, records, state, formatValue);
+        };
+      });
+      var legend = panel.querySelector('.wbs-stack-legend');
+      legend.innerHTML = data.series.map(function (line, index) {
+        return '<span class="wbs-stack-chip" title="' + escAttr(line.label) + '"><i style="--wbs-series-color:' + colors[index % colors.length] + '"></i><span>' + esc(line.label) + '</span></span>';
+      }).join('');
+      var chart = panel.querySelector('.wbs-usage-stack');
+      var canvas = chart.querySelector('.wbs-usage-stack-canvas');
+      var empty = chart.querySelector('.wbs-stack-empty');
+      var hasData = data.series.length > 0 && data.buckets.some(function (bucket) { return bucket.total > 0; });
+      empty.hidden = hasData;
+      canvas.hidden = !hasData;
+      if (!hasData) {
+        var tooltip = chart.querySelector('.wbs-usage-trend-tooltip');
+        if (tooltip) tooltip.hidden = true;
+        return;
+      }
+      renderUsageStackChart(chart, data, colors, formatValue);
+    }
+
+    function renderUsageStackChart(container, data, colors, formatValue) {
+      var canvas = container.querySelector('.wbs-usage-stack-canvas');
+      if (!canvas || !canvas.getContext) return;
+      if (canvas.__wbsStackListeners) canvas.__wbsStackListeners.abort();
+      var listeners = new AbortController();
+      canvas.__wbsStackListeners = listeners;
+      canvas.removeAttribute('title');
+      var tooltip = container.querySelector('.wbs-usage-trend-tooltip');
+      var buckets = data.buckets || [], series = data.series || [];
+      var cssWidth = Math.max(container.clientWidth - 24, buckets.length * 18, 320);
+      var cssHeight = 166;
+      var ratio = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+      canvas.style.width = cssWidth + 'px';
+      canvas.style.height = cssHeight + 'px';
+      canvas.width = Math.round(cssWidth * ratio);
+      canvas.height = Math.round(cssHeight * ratio);
+      var context = canvas.getContext('2d');
+      context.setTransform(ratio, 0, 0, ratio, 0, 0);
+      var styles = getComputedStyle(container);
+      var primary = styles.getPropertyValue('--wbs-primary').trim();
+      var muted = styles.getPropertyValue('--wb-icon-tertiary').trim() || styles.getPropertyValue('--wb-color-text-secondary').trim() || '#8a8f98';
+      var border = styles.getPropertyValue('--wb-border-subtle').trim() || styles.getPropertyValue('--wb-border-default').trim() || 'rgba(0,0,0,.08)';
+      // 画布不解析 var()/color-mix()，先把每个序列色解析成实际颜色再画。
+      var palette = series.map(function (line, index) {
+        return resolveUsageColor(colors[index % colors.length], container) || resolveUsageColor(primary, container) || muted;
+      });
+      var max = Math.max.apply(null, buckets.map(function (bucket) { return bucket.total; }).concat([1]));
+      var chartLeft = 26, chartRight = Math.max(chartLeft + 80, cssWidth - 12), chartTop = 24, chartBottom = 132;
+      var slot = (chartRight - chartLeft) / Math.max(1, buckets.length);
+      var barWidth = Math.max(2, Math.min(26, slot * .62));
+      function centerX(index) { return chartLeft + slot * index + slot / 2; }
+      function paint(highlight) {
+        context.clearRect(0, 0, cssWidth, cssHeight);
+        context.strokeStyle = border;
+        context.lineWidth = 1;
+        [0, .5, 1].forEach(function (part) {
+          var gy = chartTop + (chartBottom - chartTop) * part;
+          context.beginPath(); context.moveTo(chartLeft, gy); context.lineTo(chartRight, gy); context.stroke();
+        });
+        if (highlight >= 0 && highlight < buckets.length) {
+          context.save();
+          context.globalAlpha = .08;
+          context.fillStyle = muted;
+          context.fillRect(chartLeft + slot * highlight, chartTop - 4, slot, chartBottom - chartTop + 4);
+          context.restore();
+        }
+        buckets.forEach(function (bucket, index) {
+          var x = centerX(index) - barWidth / 2;
+          if (!bucket.total) {
+            context.save();
+            context.globalAlpha = .35;
+            context.fillStyle = border;
+            context.fillRect(x, chartBottom - 2, barWidth, 2);
+            context.restore();
+            return;
+          }
+          var cursor = chartBottom;
+          series.forEach(function (line, seriesIndex) {
+            var value = bucket.values[line.key] || 0;
+            if (!value) return;
+            var height = (chartBottom - chartTop) * value / max;
+            var top = cursor - height;
+            context.fillStyle = palette[seriesIndex];
+            context.fillRect(x, Math.max(chartTop, top), barWidth, Math.max(.5, height));
+            cursor = top;
+          });
+        });
+        context.fillStyle = muted;
+        context.font = '11px -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif';
+        context.textAlign = 'center';
+        context.textBaseline = 'top';
+        var labelStep = Math.max(1, Math.ceil(buckets.length / 12), Math.ceil(36 / Math.max(1, slot)));
+        buckets.forEach(function (bucket, index) {
+          if (index % labelStep && index !== buckets.length - 1) return;
+          context.fillText(bucket.label, centerX(index), chartBottom + 10);
+        });
+        context.textAlign = 'left';
+        context.font = '600 11px -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif';
+        context.fillText(formatValue(max), 0, 6);
+      }
+      paint(-1);
+      var selectedIndex = buckets.length - 1, hovered = -1;
+      function hideTooltip() { if (tooltip) tooltip.hidden = true; }
+      function showTooltip(index) {
+        if (!tooltip || !buckets.length) return;
+        selectedIndex = Math.max(0, Math.min(buckets.length - 1, index));
+        var bucket = buckets[selectedIndex];
+        tooltip.querySelector('span').textContent = bucket.title;
+        var rows = tooltip.querySelector('[data-trend-values]');
+        rows.replaceChildren();
+        series.forEach(function (line) {
+          var value = bucket.values[line.key] || 0;
+          if (!value) return;
+          var row = document.createElement('div');
+          var label = document.createElement('span'); label.textContent = line.label;
+          var amount = document.createElement('strong'); amount.textContent = formatValue(value);
+          row.append(label, amount);
+          rows.appendChild(row);
+        });
+        if (bucket.total > 0) {
+          var totalRow = document.createElement('div');
+          var totalLabel = document.createElement('span'); totalLabel.textContent = '合计';
+          var totalAmount = document.createElement('strong'); totalAmount.textContent = formatValue(bucket.total);
+          totalRow.append(totalLabel, totalAmount);
+          rows.appendChild(totalRow);
+        }
+        tooltip.hidden = false;
+        var rect = canvas.getBoundingClientRect();
+        var desiredLeft = rect.left + centerX(selectedIndex) - tooltip.offsetWidth / 2;
+        tooltip.style.left = Math.round(Math.max(8, Math.min(desiredLeft, window.innerWidth - tooltip.offsetWidth - 8))) + 'px';
+        tooltip.style.top = Math.round(Math.max(8, rect.top + chartTop - tooltip.offsetHeight - 12)) + 'px';
+      }
+      canvas.addEventListener('pointermove', function (event) {
+        var rect = canvas.getBoundingClientRect();
+        var index = Math.floor((event.clientX - rect.left - chartLeft) / slot);
+        index = Math.max(0, Math.min(buckets.length - 1, index));
+        if (index !== hovered) { hovered = index; paint(hovered); }
+        showTooltip(index);
+      }, { signal: listeners.signal });
+      canvas.addEventListener('pointerleave', function () { hovered = -1; paint(-1); hideTooltip(); }, { signal: listeners.signal });
+      canvas.addEventListener('focus', function () { paint(selectedIndex); showTooltip(selectedIndex); }, { signal: listeners.signal });
+      canvas.addEventListener('blur', function () { hovered = -1; paint(-1); hideTooltip(); }, { signal: listeners.signal });
+      canvas.addEventListener('keydown', function (event) {
+        if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+          event.preventDefault();
+          hovered = Math.max(0, Math.min(buckets.length - 1, selectedIndex + (event.key === 'ArrowRight' ? 1 : -1)));
+          paint(hovered);
+          showTooltip(hovered);
+        } else if (event.key === 'Escape') hideTooltip();
+      }, { signal: listeners.signal });
+      container.addEventListener('scroll', hideTooltip, { signal: listeners.signal });
+      var scrollPane = container.closest('.wbs-usage-scroll');
+      if (scrollPane) scrollPane.addEventListener('scroll', hideTooltip, { signal: listeners.signal });
+      window.addEventListener('resize', hideTooltip, { signal: listeners.signal });
+      container.scrollLeft = container.scrollWidth;
+    }
+
     function usageTimeSegmentHtml(kind) {
       return '<div class="wbs-usage-period"><span>时间</span><div class="wbs-usage-segment" role="group" aria-label="统计时间">' +
         [1, 7, 30, 90].map(function (days) {
@@ -9985,6 +15762,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var firstLoadTimer = null;
       var tokenReadSerial = 0;
       var tokenTrendState = { mode: 'total', selected: {} };
+      var tokenStackState = { grain: 'day' };
+      var tokenHeatState = { range: 'year', grain: 'day' };
+      var tokenHeatDays = null;
+      var tokenHeatBusy = false;
+      var tokenHeatSerial = 0;
       var creditTrendState = { mode: 'total', selected: {} };
       var creditLoaded = false;
       var creditBody = mask.querySelector('.wbs-credit-stats-body');
@@ -9993,6 +15775,72 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var creditData = null;
       var creditReadSerial = 0;
       var creditAccounts = [];
+      // 热力图独立于统计区间：默认看最近一年，可切换到当前区间；粒度可按日/按周。
+      function syncHeatControls() {
+        if (!body) return;
+        body.querySelectorAll('[data-heat-range]').forEach(function (button) {
+          var active = button.getAttribute('data-heat-range') === tokenHeatState.range;
+          button.classList.toggle('active', active);
+          button.setAttribute('aria-pressed', String(active));
+        });
+        body.querySelectorAll('[data-heat-grain]').forEach(function (button) {
+          var active = button.getAttribute('data-heat-grain') === tokenHeatState.grain;
+          button.classList.toggle('active', active);
+          button.setAttribute('aria-pressed', String(active));
+        });
+      }
+      function usageHeatHost() { return body && body.querySelector('.wbs-heatmap-body'); }
+      function renderUsageHeat(windowDays) {
+        var host = usageHeatHost();
+        if (!host) return;
+        if (tokenHeatState.range === 'year' && !tokenHeatDays) {
+          host.innerHTML = '<div class="wbs-token-stats-empty">正在读取近一年数据…</div>';
+          loadUsageHeatYear(windowDays);
+          return;
+        }
+        var source = tokenHeatState.range === 'year' ? tokenHeatDays : windowDays;
+        if (tokenHeatState.grain === 'week') renderUsageWeeklyHeatmap(host, source, formatTokenCount);
+        else renderUsageHeatmap(host, source, formatTokenCount);
+      }
+      function loadUsageHeatYear(windowDays) {
+        if (tokenHeatBusy) return;
+        tokenHeatBusy = true;
+        var serial = ++tokenHeatSerial;
+        api('/api/token-stats?days=365').then(function (result) {
+          if (!mask.isConnected || serial !== tokenHeatSerial) return;
+          tokenHeatDays = tokenDaysFromStats(result && result.stats, 365);
+          renderUsageHeat(windowDays);
+        }).catch(function (error) {
+          if (!mask.isConnected || serial !== tokenHeatSerial) return;
+          var host = usageHeatHost();
+          if (host) host.innerHTML = '<div class="wbs-token-stats-empty">读取失败：' + esc(error.message || error) + '</div>';
+        }).finally(function () {
+          if (serial === tokenHeatSerial) tokenHeatBusy = false;
+        });
+      }
+      function wireUsageHeat(windowDays) {
+        if (!body) return;
+        body.querySelectorAll('[data-heat-range]').forEach(function (button) {
+          button.addEventListener('click', function () {
+            var next = button.getAttribute('data-heat-range');
+            if (tokenHeatState.range === next) return;
+            tokenHeatState.range = next;
+            syncHeatControls();
+            renderUsageHeat(windowDays);
+          });
+        });
+        body.querySelectorAll('[data-heat-grain]').forEach(function (button) {
+          button.addEventListener('click', function () {
+            var next = button.getAttribute('data-heat-grain');
+            if (tokenHeatState.grain === next) return;
+            tokenHeatState.grain = next;
+            syncHeatControls();
+            renderUsageHeat(windowDays);
+          });
+        });
+        syncHeatControls();
+        renderUsageHeat(windowDays);
+      }
       var creditBusy = false;
       var creditJobId = '';
       function renderCredits() {
@@ -10033,7 +15881,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           });
         });
         creditBody.innerHTML = '<div class="wbs-token-stats-grid wbs-credit-stats-grid"><div><span>积分消耗</span><strong>' + (creditData.daily.length ? esc(fmtCredits(total)) : '—') + '</strong></div><div><span>调用</span><strong>' + (creditData.daily.length ? esc(formatTokenCount(calls)) : '—') + '</strong></div></div>' +
-          '<div class="wbs-token-stats-section"><div class="wbs-token-stats-section-title">每日趋势</div>' + usageTrendChartHtml('每日积分趋势', true) + ((creditData.failures || []).length ? '<div class="wbs-credit-stats-note">* 表示部分账号查询失败；— 表示查询失败，暂无数据。</div>' : '') + '</div>' +
+          '<div class="wbs-token-stats-section"><div class="wbs-token-stats-section-title">每日趋势</div>' + usageTrendChartHtml('每日积分趋势', true) + ((creditData.failures || []).length ? '<div class="wbs-credit-stats-note">部分账号查询失败；— 表示查询失败，暂无数据。</div>' : '') + '</div>' +
           '<div class="wbs-usage-columns">' +
           usagePieHtml(selected.map(function (a) { return { label: a.nickname || a.uid, value: byAccount[a.uid] || 0, calls: accountCalls[a.uid] || 0 }; }), '账号用量', '积分', fmtCredits, '暂无账号数据') +
           usagePieHtml(Object.keys(byModel).map(function (model) { return { label: model, value: byModel[model].used, calls: byModel[model].count }; }), '模型用量', '积分', fmtCredits, '暂无模型数据') + '</div>';
@@ -10164,16 +16012,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           var stats = result && result.stats || {};
           loadingLabel.hidden = true;
           var totals = stats.totals || {};
-          var dailyByDate = Object.create(null);
-          (stats.daily || []).forEach(function (item) { dailyByDate[item.day] = item; });
-          var tokenDays = [], tokenDate = new Date(); tokenDate.setHours(0, 0, 0, 0); tokenDate.setDate(tokenDate.getDate() - (usageDays('token') - 1));
-          for (var dayIndex = 0; dayIndex < usageDays('token'); dayIndex++) {
-            var dayKey = tokenDate.getFullYear() + '-' + String(tokenDate.getMonth() + 1).padStart(2, '0') + '-' + String(tokenDate.getDate()).padStart(2, '0');
-            var dayRow = dailyByDate[dayKey] || { input: 0, output: 0 };
-            tokenDays.push({ title: dayKey, label: dayKey.slice(5), value: dayRow.total == null ? (dayRow.input || 0) + (dayRow.output || 0) + (dayRow.cacheWrite || 0) : dayRow.total });
-            tokenDate.setDate(tokenDate.getDate() + 1);
-          }
+          var tokenDays = tokenDaysFromStats(stats, usageDays('token'));
           var accountRows = (stats.accounts || []).filter(function (item) { return (item.total == null ? (item.input || 0) + (item.output || 0) + (item.cacheWrite || 0) : item.total) > 0; });
+          var tokenBreakdown = (stats.dailyBreakdown || []).map(function (row) {
+            return { day: row.day, account: row.account, model: row.model, value: row.total == null ? (row.input || 0) + (row.output || 0) + (row.cacheWrite || 0) : row.total };
+          });
           body.innerHTML = '<div class="wbs-token-stats-grid">' +
             '<div><span>调用</span><strong>' + esc(formatTokenCount(totals.calls)) + '</strong></div>' +
             '<div><span>输入</span><strong>' + esc(formatTokenCount(totals.input)) + '</strong></div>' +
@@ -10181,15 +16024,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             '<div><span>缓存读取</span><strong>' + esc(formatTokenCount(totals.cacheRead)) + '</strong></div>' +
             '<div><span>缓存写入</span><strong>' + esc(formatTokenCount(totals.cacheWrite)) + '</strong></div>' +
             '</div><div class="wbs-token-stats-section"><div class="wbs-token-stats-section-title">每日趋势</div>' + usageTrendChartHtml('每日 Token 趋势', true) + '</div>' +
+            usageStackHtml() +
+            usageHeatSectionHtml() +
             '<div class="wbs-usage-columns">' +
             usagePieHtml((stats.models || []).map(function (item) { return { label: item.model, value: item.total == null ? (item.input || 0) + (item.output || 0) + (item.cacheWrite || 0) : item.total, calls: item.calls }; }), '模型用量', 'Token（总量）', formatTokenCount, '暂无模型数据') +
             usagePieHtml(accountRows.map(function (item) { return { label: item.nickname || item.account, value: item.total == null ? (item.input || 0) + (item.output || 0) + (item.cacheWrite || 0) : item.total, calls: item.calls }; }), '账号用量', 'Token（总量）', formatTokenCount, '暂无账号数据') + '</div>';
           wireUsagePies(body);
           var tokenNames = Object.create(null);
           ((result && result.accounts) || []).forEach(function (item) { tokenNames[item.uid] = item.nickname || item.uid; });
-          renderUsageBreakdown(body.querySelector('.wbs-trend-panel'), tokenDays, (stats.dailyBreakdown || []).map(function (row) {
-            return { day: row.day, account: row.account, model: row.model, value: row.total == null ? (row.input || 0) + (row.output || 0) + (row.cacheWrite || 0) : row.total };
-          }), { account: tokenNames, model: Object.create(null) }, tokenTrendState, formatTokenCount);
+          renderUsageBreakdown(body.querySelector('.wbs-trend-panel'), tokenDays, tokenBreakdown, { account: tokenNames, model: Object.create(null) }, tokenTrendState, formatTokenCount);
+          renderUsageStack(body.querySelector('.wbs-usage-stack-section'), tokenDays, tokenBreakdown, tokenStackState, formatTokenCount);
+          wireUsageHeat(tokenDays);
 
           hasStats = true;
         }).catch(function (error) { if (!mask.isConnected || serial !== tokenReadSerial) return; if (hasStats) toast('读取失败：' + (error.message || error), true, root); else body.innerHTML = '<div class="wbs-token-stats-empty">读取失败：' + esc(error.message || error) + '</div>'; }).finally(function () { if (!mask.isConnected || serial !== tokenReadSerial) return; tokenBusy = false; if (firstLoadTimer) { clearTimeout(firstLoadTimer); firstLoadTimer = null; } mask.querySelectorAll('[data-token-days]').forEach(function (button) { button.disabled = false; }); refreshButton.disabled = false; overlay.hidden = true; });
@@ -10273,7 +16118,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function buildAutomationPane() {
       if (!automationPane) return;
       automationPane.dataset.built = '1';
-      var automationState = { tasks: [], runs: [], examples: [], selected: {}, batchMode: false, editingId: null, reviewPollTimer: null, reviewingId: null, stopping: {}, agentDraft: '', agentCreating: false, discovery: null, discoveryLoading: true, discoveryError: '', renderSignature: '', serverSignature: '', watchTimer: null, watchToken: 0, watchStopped: false, watchAbort: null };
+      var automationState = { tasks: [], runs: [], examples: [], selected: {}, batchMode: false, editingId: null, reviewPollTimer: null, reviewingId: null, stopping: {}, agentDraft: '', agentCreating: false, discovery: null, discoveryLoading: true, discoveryError: '', accountContext: null, renderSignature: '', serverSignature: '', watchTimer: null, watchToken: 0, watchStopped: false, watchAbort: null };
       function comparePackageVersions(left, right) {
         var a = String(left || '').split('.').map(Number), b = String(right || '').split('.').map(Number);
         for (var i = 0; i < Math.max(3, a.length, b.length); i++) { if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0) ? 1 : -1; }
@@ -10343,14 +16188,27 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var exportButton = automationPane.querySelector('#wbs-auto-export');
         if (exportButton) exportButton.disabled = !selectedIds().length || !!automationState.exporting;
       }
+      function automationAccountContextNotice(context) {
+        if (!context || !context.unknown) return '';
+        var scoped = Number(context.scoped) || 0;
+        var scheduled = Number(context.runnableScopedTasks) || 0;
+        var blocked = Number(context.blockedScopedTasks) || 0;
+        // 有可用备份的范围任务会临时切号执行；只有确实缺备份的任务才需要提示跳过。
+        if (scheduled > 0) return '账号未识别，' + scheduled + ' 个任务将按原账号临时切号执行';
+        if (blocked > 0) return '账号未识别，' + blocked + ' 个任务缺少可用账号备份，暂不调度';
+        if (scoped > 0) return '账号未识别，' + scoped + ' 个任务暂不调度';
+        return '';
+      }
       function render() {
         var list = automationPane.querySelector('#wbs-auto-list');
         var count = automationPane.querySelector('#wbs-auto-count');
         if (!list) return;
         if (count) count.textContent = automationState.tasks.length ? String(automationState.tasks.length) : '';
+        var noticeText = automationAccountContextNotice(automationState.accountContext);
+        var notice = noticeText ? '<div class="wbs-auto-notice" role="note">' + esc(noticeText) + '</div>' : '';
         var scrollTop = list.scrollTop;
-        list.innerHTML = '';
-        if (!automationState.tasks.length) { list.innerHTML = '<div class="wbs-auto-empty">暂无自动化任务</div>'; syncBatchControls(); return; }
+        list.innerHTML = notice;
+        if (!automationState.tasks.length) { list.innerHTML = notice + '<div class="wbs-auto-empty">暂无自动化任务</div>'; applyI18n(list); syncBatchControls(); return; }
         automationState.tasks.forEach(function (task) {
           var row = document.createElement('div'); row.className = 'wbs-auto-row'; row.setAttribute('data-task-id', task.id);
           var run = runFor(task.id);
@@ -10382,7 +16240,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         applyI18n(list);
         syncBatchControls();
       }
-      function automationListSignature(tasks, runs) {
+      function automationListSignature(tasks, runs, accountContext) {
         // 只比较影响列表展示的字段，忽略 runs.logs 等高频变化内容，避免空轮询触发整树重绘。
         return JSON.stringify([
           (tasks || []).map(function (task) {
@@ -10392,16 +16250,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           (runs || []).map(function (run) {
             return [run.id, run.taskId, run.status, run.phase, run.startedAt, run.finishedAt, run.error, run.stopRequested];
           }),
+          accountContext ? [accountContext.unknown, accountContext.scoped, accountContext.reason, accountContext.degraded] : null,
         ]);
       }
       function applyAutomationResult(result) {
         var tasks = result.tasks || [];
         var runs = result.runs || [];
+        var accountContext = result.accountContext || null;
         automationState.tasks = tasks;
         automationState.runs = runs;
+        automationState.accountContext = accountContext;
         if (result.signature) automationState.serverSignature = result.signature;
-        else automationState.serverSignature = automationListSignature(tasks, runs);
-        var signature = automationListSignature(tasks, runs);
+        else automationState.serverSignature = automationListSignature(tasks, runs, accountContext);
+        var signature = automationListSignature(tasks, runs, accountContext);
         if (signature === automationState.renderSignature) return;
         automationState.renderSignature = signature;
         render();
@@ -10760,10 +16621,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       function showEditor(task) {
         if (task && task.compatible === false) { toast('任务与当前 ' + WBS_BRAND + ' 不兼容，请升级或使用适配版本', true, root); return; }
         hideEditor();
+        var builtin = wbsIsBuiltinAutomation(task);
         var mask = document.createElement('div');
         mask.id = 'wbs-auto-editor-mask';
         mask.className = 'wbs-modal-mask wbs-modal-mask-panel';
-        mask.innerHTML = '<div class="wbs-modal wbs-auto-editor-modal" role="dialog" aria-modal="true" aria-labelledby="wbs-auto-editor-title"><div class="wbs-auto-modal-head"><div class="wbs-modal-title" id="wbs-auto-editor-title">编辑任务</div><button class="wbs-auto-modal-close" type="button" title="关闭" aria-label="关闭"><svg aria-hidden="true" viewBox="0 0 16 16"><path d="M3 3l10 10M13 3 3 13"/></svg></button></div><div class="wbs-auto-editor-body"><label class="wbs-auto-field"><span>任务名称</span><input data-auto-field="name" type="text" maxlength="120"></label><label class="wbs-auto-field"><span>任务说明</span><textarea data-auto-field="description" rows="3" maxlength="500"></textarea></label><div class="wbs-auto-field"><span>事件触发（可多选）</span><div class="wbs-auto-trigger-options" data-auto-field="trigger" role="group" aria-label="触发方式"><label><input type="checkbox" value="pageReady"><span>页面就绪</span></label><label><input type="checkbox" value="pageLoaded"><span>页面加载</span></label><label><input type="checkbox" value="accountSwitched"><span>账号切换后</span></label><label><input type="checkbox" value="clientLoaded"><span>客户端加载</span></label><label><input type="checkbox" value="panelOpened"><span>打开面板</span></label></div><div class="wbs-auto-schedule"><label>定时方式 <select data-auto-field="scheduleType" aria-label="定时方式"><option value="manual">不定时</option><option value="interval">按间隔</option><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="once">指定时间一次</option></select></label><label data-schedule-for="interval">每 <input type="number" data-auto-field="intervalValue" min="1" max="10080" step="1" aria-label="间隔数值"><select data-auto-field="intervalUnit" aria-label="间隔单位"><option value="1">分钟</option><option value="60">小时</option><option value="1440">天</option></select></label><label data-schedule-for="monthly">日期 <input type="number" data-auto-field="monthDay" min="1" max="31" aria-label="每月日期"></label><label data-schedule-for="daily weekly monthly">时间 <input type="time" data-auto-field="time" aria-label="执行时间"></label><label data-schedule-for="once">日期时间 <input type="datetime-local" data-auto-field="onceAt" aria-label="执行日期和时间"></label><div class="wbs-auto-weekdays" data-schedule-for="weekly"><label><input type="checkbox" data-auto-weekday="1"><span>周一</span></label><label><input type="checkbox" data-auto-weekday="2"><span>周二</span></label><label><input type="checkbox" data-auto-weekday="3"><span>周三</span></label><label><input type="checkbox" data-auto-weekday="4"><span>周四</span></label><label><input type="checkbox" data-auto-weekday="5"><span>周五</span></label><label><input type="checkbox" data-auto-weekday="6"><span>周六</span></label><label><input type="checkbox" data-auto-weekday="0"><span>周日</span></label><button type="button" class="wbs-auto-textbtn" data-auto-workdays>工作日</button></div><div class="wbs-auto-schedule-hint" data-schedule-for="interval daily weekly monthly once">按电脑本地时间执行；错过不补跑，运行中跳过。</div><div class="wbs-auto-schedule-hint" data-schedule-for="monthly">当月没有该日期时跳过。</div></div></div><label class="wbs-auto-field wbs-auto-steps-field"><span>步骤 JSON</span><textarea data-auto-field="steps" spellcheck="false"></textarea></label></div><div class="wbs-modal-actions wbs-auto-editor-actions"><button class="wbs-modal-btn" type="button" id="wbs-auto-cancel">取消</button>' + (wbsIsBuiltinAutomation(task) ? '' : '<button class="wbs-modal-btn wbs-modal-ok" type="button" id="wbs-auto-save">保存</button>') + '</div></div>';
+        mask.innerHTML = '<div class="wbs-modal wbs-auto-editor-modal" role="dialog" aria-modal="true" aria-labelledby="wbs-auto-editor-title"><div class="wbs-auto-modal-head"><div class="wbs-modal-title" id="wbs-auto-editor-title">编辑任务</div><button class="wbs-auto-modal-close" type="button" title="关闭" aria-label="关闭"><svg aria-hidden="true" viewBox="0 0 16 16"><path d="M3 3l10 10M13 3 3 13"/></svg></button></div><div class="wbs-auto-editor-body">' + (builtin ? '<div class="wbs-auto-schedule-hint wbs-auto-builtin-notice">内置任务由程序维护，不能直接修改，请复制后修改</div>' : '') + '<label class="wbs-auto-field"><span>任务名称</span><input data-auto-field="name" type="text" maxlength="120"></label><label class="wbs-auto-field"><span>任务说明</span><textarea data-auto-field="description" rows="3" maxlength="500"></textarea></label><div class="wbs-auto-field"><span>事件触发（可多选）</span><div class="wbs-auto-trigger-options" data-auto-field="trigger" role="group" aria-label="触发方式"><label><input type="checkbox" value="pageReady"><span>页面就绪</span></label><label><input type="checkbox" value="pageLoaded"><span>页面加载</span></label><label><input type="checkbox" value="accountSwitched"><span>账号切换后</span></label><label><input type="checkbox" value="clientLoaded"><span>客户端加载</span></label><label><input type="checkbox" value="panelOpened"><span>打开面板</span></label></div><div class="wbs-auto-schedule"><label>定时方式 <select data-auto-field="scheduleType" aria-label="定时方式"><option value="manual">不定时</option><option value="interval">按间隔</option><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="once">指定时间一次</option></select></label><label data-schedule-for="interval">每 <input type="number" data-auto-field="intervalValue" min="1" max="10080" step="1" aria-label="间隔数值"><select data-auto-field="intervalUnit" aria-label="间隔单位"><option value="1">分钟</option><option value="60">小时</option><option value="1440">天</option></select></label><label data-schedule-for="monthly">日期 <input type="number" data-auto-field="monthDay" min="1" max="31" aria-label="每月日期"></label><label data-schedule-for="daily weekly monthly">时间 <input type="time" data-auto-field="time" aria-label="执行时间"></label><label data-schedule-for="once">日期时间 <input type="datetime-local" data-auto-field="onceAt" aria-label="执行日期和时间"></label><div class="wbs-auto-weekdays" data-schedule-for="weekly"><label><input type="checkbox" data-auto-weekday="1"><span>周一</span></label><label><input type="checkbox" data-auto-weekday="2"><span>周二</span></label><label><input type="checkbox" data-auto-weekday="3"><span>周三</span></label><label><input type="checkbox" data-auto-weekday="4"><span>周四</span></label><label><input type="checkbox" data-auto-weekday="5"><span>周五</span></label><label><input type="checkbox" data-auto-weekday="6"><span>周六</span></label><label><input type="checkbox" data-auto-weekday="0"><span>周日</span></label><button type="button" class="wbs-auto-textbtn" data-auto-workdays>工作日</button></div><div class="wbs-auto-schedule-hint" data-schedule-for="interval daily weekly monthly once">按电脑本地时间执行；错过不补跑，运行中跳过。</div><div class="wbs-auto-schedule-hint" data-schedule-for="monthly">当月没有该日期时跳过。</div></div></div><label class="wbs-auto-field wbs-auto-steps-field"><span>步骤 JSON</span><textarea data-auto-field="steps" spellcheck="false"></textarea></label></div><div class="wbs-modal-actions wbs-auto-editor-actions"><button class="wbs-modal-btn" type="button" id="wbs-auto-cancel">取消</button>' + (builtin ? '' : '<button class="wbs-modal-btn wbs-modal-ok" type="button" id="wbs-auto-save">保存</button>') + '</div></div>';
         (panel || root).appendChild(mask);
         var editor = mask.querySelector('.wbs-auto-editor-modal');
         automationState.editingId = task && task.id || null;
@@ -10789,6 +16651,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         scheduleType.addEventListener('change', syncScheduleFields); syncScheduleFields();
         editor.querySelector('[data-auto-workdays]').addEventListener('click', function () { editor.querySelectorAll('[data-auto-weekday]').forEach(function (input) { input.checked = Number(input.dataset.autoWeekday) > 0 && Number(input.dataset.autoWeekday) < 6; }); });
         editor.querySelector('[data-auto-field="steps"]').value = JSON.stringify(task ? task.steps : [], null, 2);
+        if (builtin) {
+          // 内置任务由安装/升级流程维护：字段必须只读，且不能出现「可编辑但无保存入口」。
+          editor.querySelectorAll('input, select, textarea, button').forEach(function (control) {
+            if (control.classList.contains('wbs-auto-modal-close') || control.id === 'wbs-auto-cancel') return;
+            control.disabled = true;
+          });
+        }
         mask.__wbsKeyHandler = function (event) { if (event.key === 'Escape') hideEditor(); };
         document.addEventListener('keydown', mask.__wbsKeyHandler, true);
         var saveButton = mask.querySelector('#wbs-auto-save');
@@ -10797,12 +16666,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         mask.querySelector('.wbs-auto-modal-close').addEventListener('click', hideEditor);
         mask.addEventListener('click', function (event) { if (event.target === mask) hideEditor(); });
         applyI18n(mask);
-        editor.querySelector('[data-auto-field="name"]').focus();
+        if (!builtin) editor.querySelector('[data-auto-field="name"]').focus();
+        else mask.querySelector('#wbs-auto-cancel').focus();
       }
       function hideEditor() { closePanelModal((panel || root).querySelector('#wbs-auto-editor-mask')); automationState.editingId = null; }
       function saveEditor() {
         var editor = (panel || root).querySelector('.wbs-auto-editor-modal');
         if (!editor) return;
+        var current = automationState.tasks.filter(function (item) { return item.id === automationState.editingId; })[0];
+        if (wbsIsBuiltinAutomation(current)) { toast('内置任务由程序维护，不能直接修改', true, root); return; }
         var steps;
         try { steps = JSON.parse(editor.querySelector('[data-auto-field="steps"]').value || '[]'); } catch (_) { toast('步骤 JSON 格式无效', true, root); return; }
         if (!Array.isArray(steps)) { toast('步骤 JSON 必须是数组', true, root); return; }
@@ -10939,7 +16811,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           button.dataset.autoActionPending = '1';
           var stopRunId = String(button.getAttribute('data-auto-stop') || '');
           if (stopRunId) automationState.stopping[stopRunId] = true;
-          render(); // 立即进入“正在停止”转圈 + 置灰态
+          render(); // 立即进入正在停止转圈 + 置灰态
           api('/api/automations/stop', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId: id }) })
             .then(function (result) { toast(result && result.run && result.run.status === 'running' ? '正在安全停止' : '任务已停止', false, root); return load(); })
             .catch(function (err) { toast(err.message || '停止失败', true, root); })
@@ -11112,6 +16984,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-import" title="从加密文件导入会话">' + IMPORT_ICON + '<span>导入</span></button>' +
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-duplicates" title="检查重复同步副本">重复副本</button>' +
         '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-purge" title="永久清理官方客户端已标记删除的会话">清理已删除</button>' +
+        '<button class="wbs-sess-bbtn" type="button" id="wbs-sess-refresh" title="重新读取会话列表">刷新</button>' +
         '<span class="wbs-sess-count" id="wbs-sess-count"></span>' +
         '<div class="wbs-sess-batchbar" id="wbs-sess-batchbar" style="display:none">' +
         '<button class="wbs-sess-bbtn wbs-sess-check-all" type="button" id="wbs-sess-check-all">全选</button>' +
@@ -11302,6 +17175,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // uid: undefined=当前账号(不传)，''=全部账号，具体值=指定账号
       var url = '/api/sessions?range=' + (sessionsState.range || '7d');
       if (sessionsState.uid !== undefined) url += '&uid=' + encodeURIComponent(sessionsState.uid);
+      // 用户主动刷新时让 daemon 重新读取官方 spaces 表，修正陈旧的空间映射；
+      // 静默轮询不带这个参数，避免高频查询三张表。
+      if (!silent) url += '&refreshSpaces=1';
       return api(url).then(function (d) {
         if (!alive || serial !== sessionsState.readSerial || (silent && !canRefreshSessions())) return;
         // 宿主还没生成会话库时 daemon 返回空态（sessionDbMissing）。这不是加载
@@ -11311,13 +17187,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             sessionsState.list = [];
             sessionsState.totalBytes = null;
             sessionsState.autoCopy = null;
-            sessionsState.autoCopyAll = false;
+            // 会话库缺失不代表用户关掉了自动同步：沿用 daemon 回传的已保存偏好，
+            // 不能在这里把勾选状态强制重置为关闭。
+            sessionsState.autoCopyAll = !!(d && d.autoCopyAll);
             sessionsState.ownership = null;
             sessionsState.spaces = [];
             sessionsState.selected = {};
             updateSessCount();
             listEl.innerHTML = '<div class="wbs-empty">' +
-              esc(d.hint || '尚未找到会话数据：宿主客户端保存首个会话后会自动生成会话数据库。') +
+              esc(d.hint || '尚未找到会话数据，宿主客户端保存首个会话后会自动生成会话数据库。') +
               (d.sessionDbPath ? '<br>' + esc(d.sessionDbPath) : '') + '</div>';
           }
           return;
@@ -11355,10 +17233,24 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         updateSessCount();
       }).catch(function (e) {
         if (!silent && alive && serial === sessionsState.readSerial) {
-          var needsReconnect = !!(e && e.payload && e.payload.needsClientReconnect);
+          var failure = (e && e.payload) || {};
+          var needsReconnect = !!failure.needsClientReconnect;
+          var unreadable = failure.sessionDbUnreadable === true;
+          // 库暂时读不到时不要把已有列表清空：用户会以为会话被删光了。
+          if (unreadable && (sessionsState.list || []).length) {
+            // 请求开始时列表已被替换成「加载中…」，这里必须把旧列表画回去，
+            // 否则提示说“已保留”但界面只剩加载占位。
+            renderSessions();
+            updateSessCount();
+            toast('会话数据库暂时无法读取，已保留上次结果', true, root);
+            return;
+          }
           listEl.innerHTML = '<div class="wbs-empty">会话加载失败: ' + esc(e.message || e) +
             (needsReconnect ? '<br><button class="wbs-btn" id="wbs-sess-reconnect" type="button">重启客户端并恢复连接</button>' : '') +
+            (unreadable ? '<br><button class="wbs-btn" id="wbs-sess-retry" type="button">重试</button>' : '') +
             '</div>';
+          var retryBtn = listEl.querySelector('#wbs-sess-retry');
+          if (retryBtn) retryBtn.addEventListener('click', function () { loadSessions(); });
           var reconnectBtn = listEl.querySelector('#wbs-sess-reconnect');
           if (reconnectBtn) reconnectBtn.addEventListener('click', function () {
             if (!window.confirm('将重启客户端以恢复调试连接，未保存的编辑内容可能丢失。继续？')) return;
@@ -11486,7 +17378,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       } else if (sessionsState.searchState === 'degraded') {
         status = '索引不可用';
       } else if (sessionsState.searchMode === 'simple') {
-        status = '简单匹配（仅标题/工作区） · 共 ' + sessionCopyCountText(sessionsState.searchHitTotal) + ' 条结果';
+        status = '简单匹配，仅标题或工作区 · 共 ' + sessionCopyCountText(sessionsState.searchHitTotal) + ' 条结果';
       } else {
         status = '共 ' + sessionCopyCountText(sessionsState.searchHitTotal) + ' 条结果';
       }
@@ -11573,9 +17465,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var recoveryRequired = payload.recoveryRequired === true;
         var message = (error && error.message) || String(error);
         var hint = needsReconnect
-          ? '客户端调试连接不可用，请先重启客户端，再点「切回当前账号」。'
+          ? '客户端调试连接不可用，请先重启客户端，再点切回当前账号。'
           : recoveryRequired
-            ? '上次迁移未完成，请先点工具栏的「恢复备份」完成恢复。'
+            ? '上次迁移未完成，请先点工具栏的恢复备份完成恢复。'
             : '';
         toast('切回当前账号失败: ' + message, true, root);
         if (listEl) {
@@ -11604,7 +17496,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (restore) restore.addEventListener('click', function () {
             var button = sessionsPane && sessionsPane.querySelector('#wbs-sess-restore-backup');
             if (button) button.click();
-            else toast('请在共享会话池设置中使用「恢复备份」', true, root);
+            else toast('请在共享会话池设置中使用恢复备份', true, root);
           });
         }
       }).finally(function () {
@@ -11738,7 +17630,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         html += '<div class="wbs-sess-group wbs-sess-tasks">' +
           '<div class="wbs-sess-group-head">' +
           (batch ? '<input type="checkbox" class="wbs-ws-check" data-ws="__TASKS__"' + (taskAllChecked ? ' checked' : '') + '>' : '') +
-          '<span class="wbs-sess-group-name" title="未选择项目的一次性任务/临时会话"><span class="wbs-sess-group-type">任务</span></span>' +
+          '<span class="wbs-sess-group-name" title="未选择项目的一次性任务或临时会话"><span class="wbs-sess-group-type">任务</span></span>' +
           '<span class="wbs-sess-group-count">' + tasks.length + '</span>' +
           '</div>';
         taskVis.forEach(function (s) {
@@ -11751,7 +17643,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             '<span class="wbs-sess-main"><span class="wbs-sess-title">' + esc(title) + '</span>' +
             '<span class="wbs-sess-meta">' + esc(fmtHumanTime(s.last_activity_at || s.updated_at || s.created_at)) + '</span></span>' +
             (batch ? '' : sessSyncButton(s) + autoCopyButton('session', s.id, s.user_id, marked, inherited)) +
-            '<span class="wbs-sess-size" title="会话大小（消息和附件）">' + sessionCopySizeText(s.totalBytes) + '</span>' +
+            '<span class="wbs-sess-size" title="会话大小，消息和附件">' + sessionCopySizeText(s.totalBytes) + '</span>' +
             '</div>';
         });
         if (taskMore > 0) html += '<button class="wbs-sess-more" type="button" data-action="expand" data-ws="__TASKS__">展开</button>';
@@ -11795,7 +17687,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             '<span class="wbs-sess-main"><span class="wbs-sess-title">' + esc(title) + '</span>' +
             '<span class="wbs-sess-meta">' + esc(fmtHumanTime(s.last_activity_at || s.updated_at || s.created_at)) + '</span></span>' +
             (batch ? '' : sessSyncButton(s) + autoCopyButton('session', s.id, s.user_id, marked, inherited)) +
-            '<span class="wbs-sess-size" title="会话大小（消息和附件）">' + sessionCopySizeText(s.totalBytes) + '</span>' +
+            '<span class="wbs-sess-size" title="会话大小，消息和附件">' + sessionCopySizeText(s.totalBytes) + '</span>' +
             '</div>';
         });
         if (!arr.length) {
@@ -11862,9 +17754,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       button.classList.toggle('active', enabled);
       button.setAttribute('aria-checked', enabled ? 'true' : 'false');
       button.setAttribute('title', recoveryRequired
-        ? '上次去重未完成，请使用「恢复备份」'
+        ? '上次去重未完成，请使用恢复备份'
         : (enabled
-          ? '共享池已开启，自动同步已停用；点击关闭（不会改动会话数据）'
+          ? '共享池已开启，自动同步已停用，点击关闭不会改动会话数据'
           : '所有账号共用同一套会话和工作区，切换账号时只转移归属，不复制文件'));
       updateRestoreBackupButton();
       var reclaimBtn = sessionsPane.querySelector('#wbs-sess-reclaim-owner');
@@ -12038,7 +17930,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         refreshSharedPoolState().then(function (pool) {
           if (pool && pool.recoveryRequired) {
             showSessModal(false);
-            if (failureText.indexOf('恢复备份') < 0) toast('上次去重未完成，请使用「恢复备份」', true, root);
+            if (failureText.indexOf('恢复备份') < 0) toast('上次去重未完成，请使用恢复备份', true, root);
             return;
           }
           // 失败后恢复为可重试的确认弹窗，而不是停在“正在开启”的文案上。
@@ -12060,11 +17952,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var hasDedupe = CAPS.poolDedupe !== false;
       titleEl.textContent = '开启共享会话池';
       body.innerHTML =
-        '<div>' + esc('开启后，所有账号共用同一套会话和工作区：切换账号只转移会话归属，不复制文件，磁盘只保留一份。') + '</div>' +
+        '<div>' + esc('开启后，所有账号共用同一套会话和工作区，切换账号只转移会话归属，不复制文件，磁盘只保留一份。') + '</div>' +
         '<div>' + esc('开启前会备份 ' + poolDbName + ' 和 meta.json，并始终只保留最新一份备份（重复开启会覆盖旧备份）。' +
           (hasDedupe
-            ? '随后合并历史同步产生的重复副本（每组保留一份），并删除其余副本的数据库记录和消息文件；如出现异常，可用「恢复备份」还原。'
-            : '随后把现有会话的归属迁到当前账号，会话正文随归属一起移动到该账号目录；如出现异常，可用「恢复备份」还原。')) + '</div>' +
+            ? '随后合并历史同步产生的重复副本（每组保留一份），并删除其余副本的数据库记录和消息文件；如出现异常，可用恢复备份还原。'
+            : '随后把现有会话的归属迁到当前账号，会话正文随归属一起移动到该账号目录；如出现异常，可用恢复备份还原。')) + '</div>' +
         (hasDedupe
           ? '<div>' + esc('同一项目路径下由多个账号产生的重复工作区也会自动合并，保留一条并重新关联会话。') + '</div>'
           : '') +
@@ -12115,7 +18007,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       sessionsState.restoreBackupBusy = true;
       updateSharedPoolButton();
       if (titleEl) titleEl.textContent = '正在恢复备份…';
-      if (body) body.textContent = '正在关闭 WorkBuddy 并恢复会话数据库，完成后会自动重新打开，请稍候…';
+      if (body) body.textContent = '正在关闭 ' + (CAPS.clientName || 'WorkBuddy') + ' 并恢复会话数据库，完成后会自动重新打开，请稍候…';
       if (okBtn) {
         okBtn.textContent = '正在恢复备份…';
         okBtn.disabled = true;
@@ -12131,7 +18023,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }).then(function (result) {
         // 已受理：客户端马上会被关闭并重启，保持弹窗状态等待重启即可。
         sessionsState.sharedPool = (result && result.sharedPool) || sessionsState.sharedPool;
-        toast('正在恢复备份并重启 WorkBuddy，请稍候…', false, root);
+        toast('正在恢复备份并重启 ' + (CAPS.clientName || 'WorkBuddy') + '，请稍候…', false, root);
         // 如果客户端因权限/进程问题没有退出，20 秒后恢复可重试状态，避免弹窗永久卡住。
         setBuildTimeout(function () {
           if (!sessionsState.restoreBackupBusy) return;
@@ -12142,7 +18034,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             okBtn.classList.remove('is-loading');
             okBtn.removeAttribute('aria-busy');
           }
-          toast('恢复未完成：WorkBuddy 未能退出，请手动关闭后重试', true, root);
+          toast('恢复未完成：' + (CAPS.clientName || 'WorkBuddy') + ' 未能退出，请手动关闭后重试', true, root);
           confirmRestoreBackup();
         }, 20000);
       }).catch(function (e) {
@@ -12192,7 +18084,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           var on = wsCheck.checked;
           arr.forEach(function (s) { sessionsState.selected[s.id] = on; });
           renderSessions();
-          updateSessCount(); // 组头全选后同步刷新计数与「复制/删除」按钮显隐
+          updateSessCount(); // 组头全选后同步刷新计数与复制/删除按钮显隐
           return;
         }
         // 展开/收起按钮
@@ -12335,7 +18227,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 批量模式保留顶部筛选和工具栏，禁用控件并在下方显示批量操作。
     function setSessBatchBar(on) {
       var bar = sessionsPane.querySelector('#wbs-sess-batchbar');
-      sessionsPane.querySelectorAll('.wbs-sess-filters button,.wbs-sess-filters select,#wbs-sess-batch,#wbs-sess-import,#wbs-sess-duplicates,#wbs-sess-purge,#wbs-sess-search,#wbs-sess-search-clear').forEach(function (control) {
+      sessionsPane.querySelectorAll('.wbs-sess-filters button,.wbs-sess-filters select,#wbs-sess-batch,#wbs-sess-import,#wbs-sess-duplicates,#wbs-sess-purge,#wbs-sess-refresh,#wbs-sess-search,#wbs-sess-search-clear').forEach(function (control) {
         control.disabled = !!on;
       });
       updateAutoCopyAllButton();
@@ -12471,7 +18363,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var batchBtn = sessionsPane.querySelector('#wbs-sess-batch');
       if (batchBtn) {
         batchBtn.addEventListener('click', function () {
-          if (sessionsState.batchMode) return; // 已在批量模式：仅「取消」可退出
+          if (sessionsState.batchMode) return; // 已在批量模式：仅取消可退出
           sessionsState.batchMode = true;
           sessionsState.selected = {};
           setSessBatchBar(true);
@@ -12538,7 +18430,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               requirePassword: true,
               confirmText: '导入',
               keepOpenOnSuccess: true,
-              hint: targetUid ? '会话将导入到「' + ((target && target.nickname) || '当前账号') + '」。' : '会话将保留导出时的账号归属。',
+              hint: targetUid ? '会话将导入到 ' + ((target && target.nickname) || '当前账号') + '。' : '会话将保留导出时的账号归属。',
               onConfirm: function (password) {
                 var binary = content === file;
                 var body;
@@ -12554,7 +18446,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                   body: body,
                 }).then(function (result) {
                 var count = Number(result.count || (result.imported && result.imported.length) || 0);
-                var lines = ['导入完成：成功 ' + count + ' 个会话'];
+                var lines = ['导入完成 成功 ' + count + ' 个会话'];
                 if (result.failed) lines.push('失败：' + result.failed + ' 个');
                 var importErrors = Array.isArray(result.errors) ? result.errors : [];
                 if (importErrors.length) {
@@ -12568,7 +18460,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               }); },
               successMessage: function (result) {
                 var count = Number(result && (result.count || (result.imported && result.imported.length)) || 0);
-                var lines = ['导入完成：成功 ' + count + ' 个会话'];
+                var lines = ['导入完成 成功 ' + count + ' 个会话'];
                 if (result && result.failed) lines.push('失败：' + result.failed + ' 个');
                 var importErrors = result && Array.isArray(result.errors) ? result.errors : [];
                 if (importErrors.length) {
@@ -12588,6 +18480,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (duplicatesBtn) duplicatesBtn.addEventListener('click', openSessionDuplicatesModal);
       var purgeBtn = sessionsPane.querySelector('#wbs-sess-purge');
       if (purgeBtn) purgeBtn.addEventListener('click', openPurgeDeletedModal);
+      // 空态提示让用户“点上方刷新”：这里必须真的有个能点的刷新按钮。
+      var refreshBtn = sessionsPane.querySelector('#wbs-sess-refresh');
+      if (refreshBtn) refreshBtn.addEventListener('click', function () {
+        if (sessionsState.loading) return;
+        loadSessions();
+      });
       // 删除选中（批量栏按钮）：直接弹删除确认框（真实删除，弹窗内已警示不可恢复）
       var delBtn = sessionsPane.querySelector('#wbs-sess-delete');
       if (delBtn) {
@@ -12843,7 +18741,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (!Object.keys(ownerUids).length && curUid) ownerUids[curUid] = true; // 兜底：无归属信息时排除当前账号
         var targets = accts.filter(function (a) { return !ownerUids[a.uid]; });
         if (!targets.length) {
-          body.innerHTML = '<div class="wbs-empty">无可同步的目标账号（已排除会话所属账号）</div>';
+          body.innerHTML = '<div class="wbs-empty">无可同步的目标账号，已排除会话所属账号</div>';
         } else {
           body.innerHTML = '<select class="wbs-sess-select wbs-sess-target" id="wbs-sess-target" title="选择目标账号">' +
             '<option value="">选择目标账号…</option>' +
@@ -12893,8 +18791,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var cancelBtn = sessionsPane.querySelector('#wbs-sess-modal-cancel');
       if (!titleEl || !body || !okBtn || !cancelBtn) return;
       var pending = false;
+      // 账号未知时不能悄悄按“全部账号”清理；在确认文案里明确写出范围，
+      // 用户点下「永久清理」即视为对全部账号的显式确认。
+      var targetUid = sessionsState.uid === undefined ? sessionsState.currentUid : sessionsState.uid;
+      var allAccounts = !targetUid;
       titleEl.textContent = '永久清理已删除会话？';
-      body.textContent = '官方客户端的“删除”只写入 deleted_at 标记，会话行和消息/附件文件仍留在本机。此操作会永久删除这些已标记删除的会话及其本地文件，不可恢复；正常会话不受影响。';
+      body.textContent = '官方客户端的删除只写入 deleted_at 标记，会话行和消息与附件文件仍留在本机。此操作会永久删除这些已标记删除的会话及其本地文件，不可恢复；正常会话不受影响。' +
+        (allAccounts ? ' 当前未识别登录账号，本次会清理本机全部账号的已删除会话。' : '');
       okBtn.textContent = '永久清理';
       okBtn.disabled = false;
       okBtn.classList.remove('is-loading');
@@ -12907,14 +18810,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         okBtn.textContent = '清理中…';
         okBtn.classList.add('is-loading');
         okBtn.setAttribute('aria-busy', 'true');
-        var targetUid = sessionsState.uid === undefined ? sessionsState.currentUid : sessionsState.uid;
+        var payload = JSON.stringify({ uid: targetUid || '', allAccounts: allAccounts });
         api('/api/sessions/purge-deleted', {
           method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ uid: targetUid || '' }),
+          body: payload,
         }).then(function (result) {
           var purged = Number(result && result.purged) || 0;
-          if (!purged) toast('没有需要清理的已删除会话', false, root);
-          else toast('已永久清理 ' + purged + ' 个会话（' + (Number(result.filesRemoved) || 0) + ' 项文件）', false, root);
+          var skipped = Number(result && result.skipped) || 0;
+          var hasMore = !!(result && result.hasMore);
+          if (!purged) {
+            toast(skipped ? ('有 ' + skipped + ' 个已删除会话缺少账号归属，未清理') : '没有需要清理的已删除会话', false, root);
+          } else {
+            toast('已永久清理 ' + purged + ' 个会话（' + (Number(result.filesRemoved) || 0) + ' 项文件）' +
+              (skipped ? ' · 跳过 ' + skipped + ' 个无账号归属会话' : '') +
+              (hasMore ? ' · 还有更多，请再次清理' : ''), false, root);
+          }
           if (okBtn.onclick === submit) showSessModal(false);
           loadSessions();
         }).catch(function (error) {
@@ -13003,7 +18913,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           '<div class="wbs-modal-warn">' + tr('删除后无法恢复。') + '</div>' +
           '<div>' + tr('将删除 ' + previewTotal + ' 个会话，涉及 ' + previewAccounts + ' 个账号。') + '</div>' +
           '<div class="wbs-modal-sub">' + tr('其它账号里的同源会话、消息文件和本地缓存会一起删除，之后的同步也不会重新生成。') + '</div>' +
-          '<div class="wbs-modal-sub">' + tr('如果还要保留其中任一会话，请点「取消」。') + '</div>';
+          '<div class="wbs-modal-sub">' + tr('如果还要保留其中任一会话，请点取消。') + '</div>';
         okBtn.textContent = tr('永久删除');
         okBtn.classList.add('wbs-modal-danger');
         // 先禁用再启用：连点两下「继续确认」不能直接跳过这一屏，至少要看一次后果。
@@ -13092,7 +19002,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<button class="wbs-sess-bbtn wbs-sess-done" type="button" id="wbs-model-done">取消</button>' +
         '</div>' +
         '</div>' +
-        '<div class="wbs-model-tip" id="wbs-model-tip" style="display:none"><span class="wbs-model-tip-ico">' + MODEL_TIP_SVG + '</span><strong>小贴士</strong><span>解决 WorkBuddy 不支持多个同名模型的问题。</span></div>' +
+        '<div class="wbs-model-tip" id="wbs-model-tip" style="display:none"><span class="wbs-model-tip-ico">' + MODEL_TIP_SVG + '</span><strong>小贴士</strong><span>解决 ' + (CAPS.clientName || 'WorkBuddy') + ' 不支持多个同名模型的问题。</span></div>' +
         '<div class="wbs-model-list" id="wbs-model-list"><div class="wbs-empty">加载中…</div></div>' +
         '</div>' +
         '<div class="wbs-modal-mask" id="wbs-model-confirm" style="display:none"><div class="wbs-modal"><div class="wbs-modal-title" id="wbs-model-confirm-title">确认操作</div><div class="wbs-modal-body" id="wbs-model-confirm-body"></div><div class="wbs-modal-actions"><button class="wbs-modal-btn" type="button" id="wbs-model-confirm-cancel">取消</button><button class="wbs-modal-btn wbs-modal-ok" type="button" id="wbs-model-confirm-ok">确定</button></div></div></div>' +
@@ -13364,7 +19274,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               body.onchange = null;
               body.textContent = (result.replaced ? '将覆盖 ' + result.replaced + ' 个现有模型。' : '') +
                 (result.duplicateIds ? '所选配置中有 ' + result.duplicateIds + ' 个重复模型 ID，当前模型将采用最后一项。' : '') +
-                '导入前会自动备份，所选配置也会保存到「备选模型」。';
+                '导入前会自动备份，所选配置也会保存到备选模型。';
               ok.disabled = false;
               cancel.disabled = false;
               ok.textContent = '确认导入';
@@ -13372,7 +19282,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               return;
             }
             close();
-            toast('已导入 ' + result.imported + ' 个模型' + (result.replaced ? '，覆盖 ' + result.replaced + ' 个现有模型' : '') + '，所选配置已保存到「备选模型」', false, root);
+            toast('已导入 ' + result.imported + ' 个模型' + (result.replaced ? '，覆盖 ' + result.replaced + ' 个现有模型' : '') + '，所选配置已保存到备选模型', false, root);
             loadModels();
           }).catch(function (error) {
             pending = false;
@@ -13439,7 +19349,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var backup = event.target.closest ? event.target.closest('[data-model-backup]') : null;
         if (backup) {
           api('/api/models/backup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ index: Number(backup.getAttribute('data-model-backup')) }) })
-            .then(function () { toast('模型已备份到「备选模型」', false, root); modelsState.tab = 'mine'; modelsState.batch = false; modelsState.selected = {}; loadModels(); })
+            .then(function () { toast('模型已备份到备选模型', false, root); modelsState.tab = 'mine'; modelsState.batch = false; modelsState.selected = {}; loadModels(); })
             .catch(function (e) { toast('模型备份失败：' + (e.message || e), true, root); });
           return;
         }
@@ -13478,7 +19388,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var officialDelete = event.target.closest ? event.target.closest('[data-model-delete-official]') : null;
         if (officialDelete) {
           var officialIndex = Number(officialDelete.getAttribute('data-model-delete-official'));
-          showModelConfirm('删除当前模型？', '删除后会直接修改官方 models.json，已备份到「备选模型」的配置不会受影响。', function () {
+          showModelConfirm('删除当前模型？', '删除后会直接修改官方 models.json，已备份到备选模型的配置不会受影响。', function () {
             api('/api/models/delete-official', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ indexes: [officialIndex] }) })
               .then(function () { toast('当前模型已删除', false, root); loadModels(); })
               .catch(function (e) { toast('删除当前模型失败：' + (e.message || e), true, root); });
@@ -13523,7 +19433,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (batchAction && !batchAction.disabled) {
           var ids = Object.keys(modelsState.selected).filter(function (id) { return modelsState.selected[id]; });
           if (modelsState.tab === 'official') {
-            showModelConfirm('删除当前模型？', '删除后会直接修改官方 models.json，已备份到「备选模型」的配置不会受影响。', function () {
+            showModelConfirm('删除当前模型？', '删除后会直接修改官方 models.json，已备份到备选模型的配置不会受影响。', function () {
               var indexes = ids.map(function (id) { return Number(id.slice('official:'.length)); });
               api('/api/models/delete-official', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ indexes: indexes }) })
                 .then(function () { toast('已删除 ' + indexes.length + ' 个当前模型', false, root); modelsState.batch = false; modelsState.selected = {}; loadModels(); })
@@ -13619,7 +19529,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<div class="wbs-pcard wbs-fab-settings">' +
         '<div class="wbs-pcard-title">悬浮机器人</div>' +
         '<div class="wbs-theme-seg wbs-robot-seg" role="radiogroup" aria-label="机器人外观">' +
-        (codeBuddyTheme ? '' : '<label class="wbs-theme-opt wbs-robot-option" title="跟随发送按钮的主题色"><input type="radio" name="wbs-robot-style" value="theme"><span>主题色</span></label>') +
         '<label class="wbs-theme-opt wbs-robot-option" title="白底黑眼"><input type="radio" name="wbs-robot-style" value="white"><span>白色</span></label>' +
         '<label class="wbs-theme-opt wbs-robot-option" title="黑底白眼"><input type="radio" name="wbs-robot-style" value="black"><span>黑色</span></label>' +
         (codeBuddyTheme ? '' : '<label class="wbs-theme-opt wbs-robot-option" title="毛玻璃底与镂空眼睛"><input type="radio" name="wbs-robot-style" value="glass"><span>毛玻璃</span></label>') +
@@ -13705,6 +19614,26 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<label class="wbs-ask-label" for="wbs-text-shadow">消息文字阴影<span class="wbs-ask-hint">增强壁纸上的消息文字辨识度</span></label>' +
         '<label class="wbs-switch"><input type="checkbox" id="wbs-text-shadow" checked disabled><span class="wbs-switch-slider"></span></label>' +
         '</div></div>' : '');
+      // 会话用量：只保留总开关、打开方式与显示内容，折叠小窗已移除。
+      // 打开方式用与「悬浮机器人」外观同一套 chip 分段控件（选中项才浮起）；
+      // 会话指标是消息卡总开关，用拨动开关；卡里的本轮/会话/模型都跟随它。
+      var usageCard =
+        '<div class="wbs-pcard wbs-usage-card">' +
+        '<div class="wbs-pcard-title wbs-usage-card-head"><span>daddy小窗</span>' +
+        '<label class="wbs-switch" title="开启或关闭 daddy 小窗"><input type="checkbox" id="wbs-sess-usage-summary" aria-label="开启 daddy 小窗"><span class="wbs-switch-slider"></span></label>' +
+        '</div>' +
+        '<div class="wbs-ask-row"><span class="wbs-ask-label" id="wbs-usage-open-mode-label">打开方式</span>' +
+        '<div class="wbs-theme-seg wbs-usage-mode-seg" role="radiogroup" aria-labelledby="wbs-usage-open-mode-label">' +
+        '<label class="wbs-theme-opt wbs-theme-option" data-usage-open-mode="hover" title="鼠标移入即展开，移开自动收起"><input type="radio" name="wbs-usage-open-mode" value="hover"><span>悬浮</span></label>' +
+        '<label class="wbs-theme-opt wbs-theme-option" data-usage-open-mode="click" title="点一下展开，再点固定"><input type="radio" name="wbs-usage-open-mode" value="click"><span>点击</span></label>' +
+        '</div></div>' +
+        '<div class="wbs-ask-row"><label class="wbs-ask-label" for="wbs-message-usage-enabled">会话指标</label>' +
+        '<label class="wbs-switch" title="开启或关闭每条回答末尾的会话指标"><input type="checkbox" id="wbs-message-usage-enabled"><span class="wbs-switch-slider"></span></label></div>' +
+        '<div class="wbs-ask-row"><span class="wbs-ask-label">显示内容</span></div>' +
+        '<div class="wbs-usage-transfer" data-usage-transfer-root="1"></div>' +
+        '</div>';
+      // 面板外观已并入固定样式，不再提供密度/动效/阴影等选项，避免各宿主适配走样。
+      var panelCard = '';
       // 低负载模式：与主题接管无关，四个产品（含 CodeDaddy）都必须有，只能手动开关。
       // 文案四个产品保持一致：行为完全一致，不按宿主再分叉。
       var liteCard =
@@ -13715,7 +19644,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '</div>' +
         '<div class="wbs-pcard-sub" id="wbs-lite-help">关闭毛玻璃，动画与视频壁纸，后台轮询降低频率</div>' +
         '</div>';
-      themePane.innerHTML = avatarCard + fabCard + themeCard + wallpaperCard + liteCard;
+      themePane.innerHTML = avatarCard + fabCard + themeCard + wallpaperCard + usageCard + panelCard + liteCard;
       wireThemePane();
       if (!codeBuddyTheme) applyAvatar();
     }
@@ -13736,7 +19665,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<div class="wbs-nd-row">' +
         '<span class="wbs-nd-title">沙箱外写文件免确认</span>' +
         '<span class="wbs-nd-hint">工作区外文件直接读写</span>' +
-        '<label class="wbs-switch" title="开启后 AI 可直接读写工作区外的文件（包括文稿、下载目录、配置），不再逐一确认"><input type="checkbox" id="wbs-nd-outside"><span class="wbs-switch-slider"></span></label>' +
+        '<label class="wbs-switch" title="开启后 AI 可直接读写工作区外的文件，包括文稿、下载目录、配置，不再逐一确认"><input type="checkbox" id="wbs-nd-outside"><span class="wbs-switch-slider"></span></label>' +
         '</div>' +
         '<div class="wbs-nd-row">' +
         '<span class="wbs-nd-title">常用命令行免确认</span>' +
@@ -13746,7 +19675,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<div class="wbs-nd-row">' +
         '<span class="wbs-nd-title">大批量删除免确认</span>' +
         '<span class="wbs-nd-hint">批量删除直接进回收站</span>' +
-        '<label class="wbs-switch" title="开启后批量删除不再弹确认；为防误删，所有删除强制先进废纸篓/回收站"><input type="checkbox" id="wbs-nd-bulk"><span class="wbs-switch-slider"></span></label>' +
+        '<label class="wbs-switch" title="开启后批量删除不再弹确认，为防误删，所有删除强制先进废纸篓或回收站"><input type="checkbox" id="wbs-nd-bulk"><span class="wbs-switch-slider"></span></label>' +
         '</div>' +
         '<div class="wbs-nd-row">' +
         '<span class="wbs-nd-title">系统级工具放行</span>' +
@@ -13756,7 +19685,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<div class="wbs-nd-row">' +
         '<span class="wbs-nd-title">弹窗自动点允许</span>' +
         '<span class="wbs-nd-hint">确认弹窗自动允许</span>' +
-        '<label class="wbs-switch" title="开启后仍有确认弹窗时自动替你点「允许」，所有自动批准记录在审计日志"><input type="checkbox" id="wbs-nd-auto"><span class="wbs-switch-slider"></span></label>' +
+        '<label class="wbs-switch" title="开启后仍有确认弹窗时自动替你点允许，所有自动批准记录在审计日志"><input type="checkbox" id="wbs-nd-auto"><span class="wbs-switch-slider"></span></label>' +
         '</div>' +
         '</div>' +
         '<div class="wbs-pcard" id="wbs-ac-card">' +
@@ -13775,11 +19704,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<span class="wbs-nd-title">会话消息索引</span>' +
         '<span class="wbs-nd-hint">悬停预览，点击或拖动快速定位消息</span>' +
         '<label class="wbs-switch" title="在会话左侧显示消息索引"><input type="checkbox" id="wbs-sess-message-nav"><span class="wbs-switch-slider"></span></label>' +
-        '</div>' +
-        '<div class="wbs-nd-row">' +
-        '<span class="wbs-nd-title">会话用量汇总</span>' +
-        '<span class="wbs-nd-hint">在会话底部显示 Token、积分和模型汇总</span>' +
-        '<label class="wbs-switch" title="在会话底部显示 Token、积分和模型汇总"><input type="checkbox" id="wbs-sess-usage-summary"><span class="wbs-switch-slider"></span></label>' +
         '</div>' +
         '<div class="wbs-nd-row">' +
         '<span class="wbs-nd-title">分支到新会话</span>' +
@@ -13814,14 +19738,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<div class="wbs-pcard-title">决策弹窗</div>' +
         '<div class="wbs-ask-row">' +
         '<label class="wbs-ask-label" for="wbs-ask-switch">用弹窗提问<span class="wbs-ask-hint">需要我决策时弹窗确认（全局生效）</span></label>' +
-        '<label class="wbs-switch" title="开启后 WorkBuddy 需要你决策时会用弹窗提问（写入全局自定义指令，所有会话生效）"><input type="checkbox" id="wbs-ask-switch"><span class="wbs-switch-slider"></span></label>' +
+        '<label class="wbs-switch" title="开启后 ' + (CAPS.clientName || 'WorkBuddy') + ' 需要你决策时会用弹窗提问，写入全局自定义指令，所有会话生效"><input type="checkbox" id="wbs-ask-switch"><span class="wbs-switch-slider"></span></label>' +
         '</div>' +
         '</div>' +
         '<div class="wbs-pcard" id="wbs-devtools-card" style="display:none">' +
         '<div class="wbs-pcard-title">开发者工具<span class="wbs-pcard-sub">隐藏功能</span></div>' +
         '<div class="wbs-ac-log-wrap" id="wbs-ac-log-wrap">' +
         '<div class="wbs-ac-log-head">会话 · 状态机日志<span class="wbs-ac-log-clear" id="wbs-ac-log-clear" title="清空日志">清空</span></div>' +
-        '<pre class="wbs-ac-log" id="wbs-ac-log">（未开启「会话异常中断」监控时无日志）</pre>' +
+        '<pre class="wbs-ac-log" id="wbs-ac-log">，未开启会话异常中断监控时无日志</pre>' +
         '</div>' +
         '</div>';
       if (CAPS.enhance === 'composer') {
@@ -13869,7 +19793,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             // until-done：校验至少一个会话正在进行中；无进行中会话则拒绝并回退 allow
             if (mode === 'until-done') {
               if (!isAnySessionBusy()) {
-                toast('当前没有进行中的会话，无法开启「所有会话结束允许休眠」', true, root);
+                toast('当前没有进行中的会话，无法开启所有会话结束允许休眠', true, root);
                 var goBack = pcPane && pcPane.querySelector('input[name="wbs-sleep-mode"][value="allow"]');
                 if (goBack) goBack.checked = true;
                 syncSleepState();
@@ -13916,9 +19840,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           '<div class="wbs-update-bar" id="wbs-update-bar" style="display:none;height:6px;border-radius:3px;background:color-mix(in srgb,var(--wb-button-primary-bg,#1f1f1f) 22%,transparent);overflow:hidden;margin-top:8px"><i id="wbs-update-bar-fill" style="display:block;height:100%;width:0;border-radius:3px;background:var(--wb-button-primary-bg,#1f1f1f);transition:width .6s ease"></i></div>' +
         '</div>' +
         '<div class="wbs-pcard wbs-about-hero">' +
-          '<div class="wbs-about-name-row"><span class="wbs-about-brand"><img class="wbs-about-logo" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMDI0IiBoZWlnaHQ9IjEwMjQiIHZpZXdCb3g9IjAgMCAxMDI0IDEwMjQiIGZpbGw9Im5vbmUiPgogIDwhLS0gU3F1YXJlIG1hc3RlciwgYmFzZWQgb24gdGhlIHdlYnNpdGUncyBvcmlnaW5hbCBmbG9hdGluZyByb2JvdC4gLS0+CiAgPGRlZnM+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImJhY2tncm91bmQiIHgxPSIxNjAiIHkxPSIwIiB4Mj0iODkwIiB5Mj0iMTEwMCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjMzQzNjNkIi8+PHN0b3Agb2Zmc2V0PSIuNSIgc3RvcC1jb2xvcj0iIzE3MTgxZCIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzA1MDUwNiIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0ic2hlbGwtc2lkZSIgeDE9IjQ5MCIgeTE9IjMxNSIgeDI9Ijg4NSIgeTI9IjkxMCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjZTNlNmRhIi8+PHN0b3Agb2Zmc2V0PSIuNDgiIHN0b3AtY29sb3I9IiNiNWJkYWUiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiM4Yjk3ODUiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgICA8cmFkaWFsR3JhZGllbnQgaWQ9InNoZWxsIiBjeD0iMCIgY3k9IjAiIHI9IjEiIGdyYWRpZW50VHJhbnNmb3JtPSJ0cmFuc2xhdGUoMzAxIDM5MSkgcm90YXRlKDQ4KSBzY2FsZSg3NjIgOTA5KSIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjZmZmZWY3Ii8+PHN0b3Agb2Zmc2V0PSIuNDgiIHN0b3AtY29sb3I9IiNlZWVlZTkiLz48c3RvcCBvZmZzZXQ9Ii44MyIgc3RvcC1jb2xvcj0iI2RjZTBkNCIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iI2I3YzBhYyIvPgogICAgPC9yYWRpYWxHcmFkaWVudD4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iYW50ZW5uYSIgeDE9IjQ2MSIgeTE9IjE1NyIgeDI9IjUwNiIgeTI9IjMxMiIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjZmZmZWY3Ii8+PHN0b3Agb2Zmc2V0PSIuNiIgc3RvcC1jb2xvcj0iI2VlZWVlOSIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iI2JhYzNiMCIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iZXllcyIgeDE9IjI4MCIgeTE9IjQyMCIgeDI9IjU1OCIgeTI9IjYxMCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjNDY1NDQzIi8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjNjg3MjY3Ii8+CiAgICA8L2xpbmVhckdyYWRpZW50PgogICAgPGxpbmVhckdyYWRpZW50IGlkPSJyaW0iIHgxPSIzMTEiIHkxPSIyOTUiIHgyPSI3OTYiIHkyPSI4NzgiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj4KICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iI2ZmZiIgc3RvcC1vcGFjaXR5PSIuODUiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNmZmYiIHN0b3Atb3BhY2l0eT0iLjA0Ii8+CiAgICA8L2xpbmVhckdyYWRpZW50PgogICAgPGZpbHRlciBpZD0icm9ib3Qtc2hhZG93IiB4PSItMzAlIiB5PSItMzAlIiB3aWR0aD0iMTcwJSIgaGVpZ2h0PSIxODAlIj4KICAgICAgPGZlRHJvcFNoYWRvdyBkeD0iOCIgZHk9IjI3IiBzdGREZXZpYXRpb249IjIyIiBmbG9vZC1jb2xvcj0iIzI0MzMxZiIgZmxvb2Qtb3BhY2l0eT0iLjI1Ii8+CiAgICA8L2ZpbHRlcj4KICA8L2RlZnM+CiAgPGRlZnM+PGNsaXBQYXRoIGlkPSJhcHAtbWFzayI+PHBhdGggZD0iTTM2MCAwSDY2NEM3OTAgMCA4NTMgMCA5MDEgMjRDOTQ0IDQ2IDk3OCA4MCAxMDAwIDEyM0MxMDI0IDE3MSAxMDI0IDIzNCAxMDI0IDM2MFY2NjRDMTAyNCA3OTAgMTAyNCA4NTMgMTAwMCA5MDFDOTc4IDk0NCA5NDQgOTc4IDkwMSAxMDAwQzg1MyAxMDI0IDc5MCAxMDI0IDY2NCAxMDI0SDM2MEMyMzQgMTAyNCAxNzEgMTAyNCAxMjMgMTAwMEM4MCA5NzggNDYgOTQ0IDI0IDkwMUMwIDg1MyAwIDc5MCAwIDY2NFYzNjBDMCAyMzQgMCAxNzEgMjQgMTIzQzQ2IDgwIDgwIDQ2IDEyMyAyNEMxNzEgMCAyMzQgMCAzNjAgMFoiLz48L2NsaXBQYXRoPjwvZGVmcz4KICA8ZyBjbGlwLXBhdGg9InVybCgjYXBwLW1hc2spIj4KICA8cmVjdCB3aWR0aD0iMTAyNCIgaGVpZ2h0PSIxMDI0IiBmaWxsPSJ1cmwoI2JhY2tncm91bmQpIi8+CiAgPCEtLSBLZWVwIHRoZSBjb21wYWN0IHJvdW5kZWQtc3F1YXJlIHNoZWxsLCBzaW5nbGUgYW50ZW5uYSwgYW5kIHR3byB1cHJpZ2h0IGV5ZXMuIC0tPgogIDxnIHRyYW5zZm9ybT0icm90YXRlKDggNTEyIDU0MCkiIGZpbHRlcj0idXJsKCNyb2JvdC1zaGFkb3cpIj4KICAgIDxyZWN0IHg9IjQ0OCIgeT0iMjAxIiB3aWR0aD0iNDciIGhlaWdodD0iMTI0IiByeD0iMjMuNSIgZmlsbD0idXJsKCNhbnRlbm5hKSIvPgogICAgPGNpcmNsZSBjeD0iNDcxLjUiIGN5PSIxODgiIHI9IjQyIiBmaWxsPSJ1cmwoI2FudGVubmEpIi8+CiAgICA8cmVjdCB4PSIxNTUiIHk9IjMxNCIgd2lkdGg9IjcyNSIgaGVpZ2h0PSI2MDQiIHJ4PSIxNTUiIGZpbGw9InVybCgjc2hlbGwtc2lkZSkiLz4KICAgIDxyZWN0IHg9IjExNiIgeT0iMjkyIiB3aWR0aD0iNzIwIiBoZWlnaHQ9IjYwNCIgcng9IjE1NCIgZmlsbD0idXJsKCNzaGVsbCkiLz4KICAgIDxyZWN0IHg9IjEyMCIgeT0iMjk2IiB3aWR0aD0iNzEyIiBoZWlnaHQ9IjU5NiIgcng9IjE1MCIgc3Ryb2tlPSJ1cmwoI3JpbSkiIHN0cm9rZS13aWR0aD0iOCIvPgogICAgPCEtLSBTaGlmdCB0aGUgb3JpZ2luYWwgZXllcyB1cCBhbmQgbGVmdCBpbnN0ZWFkIG9mIGNoYW5naW5nIHRoZSBjaGFyYWN0ZXIuIC0tPgogICAgPHJlY3QgeD0iMjU5IiB5PSI0MzAiIHdpZHRoPSI5OSIgaGVpZ2h0PSIxNTgiIHJ4PSI0OS41IiBmaWxsPSIjZmZmIiBmaWxsLW9wYWNpdHk9Ii42Ii8+CiAgICA8cmVjdCB4PSIyNTkiIHk9IjQyNSIgd2lkdGg9Ijk5IiBoZWlnaHQ9IjE1OCIgcng9IjQ5LjUiIGZpbGw9InVybCgjZXllcykiLz4KICAgIDxyZWN0IHg9IjQ2OSIgeT0iNDMwIiB3aWR0aD0iMTA4IiBoZWlnaHQ9IjE2MiIgcng9IjU0IiBmaWxsPSIjZmZmIiBmaWxsLW9wYWNpdHk9Ii42Ii8+CiAgICA8cmVjdCB4PSI0NjkiIHk9IjQyNSIgd2lkdGg9IjEwOCIgaGVpZ2h0PSIxNjIiIHJ4PSI1NCIgZmlsbD0idXJsKCNleWVzKSIvPgogIDwvZz4KICA8L2c+Cjwvc3ZnPgo=" alt="" width="32" height="32"><span class="wbs-about-name" id="wbs-about-name">' + WBS_BRAND + '</span></span><span class="wbs-about-ver" id="wbs-about-ver">' + esc('') + '</span></div>' +
+          '<div class="wbs-about-name-row"><span class="wbs-about-brand"><img class="wbs-about-logo" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMDI0IiBoZWlnaHQ9IjEwMjQiIHZpZXdCb3g9IjAgMCAxMDI0IDEwMjQiIGZpbGw9Im5vbmUiPg0KICA8IS0tIFNxdWFyZSBtYXN0ZXIsIGJhc2VkIG9uIHRoZSB3ZWJzaXRlJ3Mgb3JpZ2luYWwgZmxvYXRpbmcgcm9ib3QuIC0tPg0KICA8ZGVmcz4NCiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImJhY2tncm91bmQiIHgxPSIxNjAiIHkxPSIwIiB4Mj0iODkwIiB5Mj0iMTEwMCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPg0KICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iIzM0MzYzZCIvPjxzdG9wIG9mZnNldD0iLjUiIHN0b3AtY29sb3I9IiMxNzE4MWQiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiMwNTA1MDYiLz4NCiAgICA8L2xpbmVhckdyYWRpZW50Pg0KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0ic2hlbGwtc2lkZSIgeDE9IjQ5MCIgeTE9IjMxNSIgeDI9Ijg4NSIgeTI9IjkxMCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPg0KICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iI2UzZTZkYSIvPjxzdG9wIG9mZnNldD0iLjQ4IiBzdG9wLWNvbG9yPSIjYjViZGFlIi8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjOGI5Nzg1Ii8+DQogICAgPC9saW5lYXJHcmFkaWVudD4NCiAgICA8cmFkaWFsR3JhZGllbnQgaWQ9InNoZWxsIiBjeD0iMCIgY3k9IjAiIHI9IjEiIGdyYWRpZW50VHJhbnNmb3JtPSJ0cmFuc2xhdGUoMzAxIDM5MSkgcm90YXRlKDQ4KSBzY2FsZSg3NjIgOTA5KSIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPg0KICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iI2ZmZmVmNyIvPjxzdG9wIG9mZnNldD0iLjQ4IiBzdG9wLWNvbG9yPSIjZWVlZWU5Ii8+PHN0b3Agb2Zmc2V0PSIuODMiIHN0b3AtY29sb3I9IiNkY2UwZDQiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNiN2MwYWMiLz4NCiAgICA8L3JhZGlhbEdyYWRpZW50Pg0KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iYW50ZW5uYSIgeDE9IjQ2MSIgeTE9IjE1NyIgeDI9IjUwNiIgeTI9IjMxMiIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPg0KICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iI2ZmZmVmNyIvPjxzdG9wIG9mZnNldD0iLjYiIHN0b3AtY29sb3I9IiNlZWVlZTkiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNiYWMzYjAiLz4NCiAgICA8L2xpbmVhckdyYWRpZW50Pg0KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iZXllcyIgeDE9IjI4MCIgeTE9IjQyMCIgeDI9IjU1OCIgeTI9IjYxMCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPg0KICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iIzQ2NTQ0MyIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzY4NzI2NyIvPg0KICAgIDwvbGluZWFyR3JhZGllbnQ+DQogICAgPGxpbmVhckdyYWRpZW50IGlkPSJyaW0iIHgxPSIzMTEiIHkxPSIyOTUiIHgyPSI3OTYiIHkyPSI4NzgiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj4NCiAgICAgIDxzdG9wIHN0b3AtY29sb3I9IiNmZmYiIHN0b3Atb3BhY2l0eT0iLjg1Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjZmZmIiBzdG9wLW9wYWNpdHk9Ii4wNCIvPg0KICAgIDwvbGluZWFyR3JhZGllbnQ+DQogICAgPGZpbHRlciBpZD0icm9ib3Qtc2hhZG93IiB4PSItMzAlIiB5PSItMzAlIiB3aWR0aD0iMTcwJSIgaGVpZ2h0PSIxODAlIj4NCiAgICAgIDxmZURyb3BTaGFkb3cgZHg9IjgiIGR5PSIyNyIgc3RkRGV2aWF0aW9uPSIyMiIgZmxvb2QtY29sb3I9IiMyNDMzMWYiIGZsb29kLW9wYWNpdHk9Ii4yNSIvPg0KICAgIDwvZmlsdGVyPg0KICA8L2RlZnM+DQogIDxyZWN0IHdpZHRoPSIxMDI0IiBoZWlnaHQ9IjEwMjQiIGZpbGw9InVybCgjYmFja2dyb3VuZCkiLz4NCiAgPCEtLSBLZWVwIHRoZSBjb21wYWN0IHJvdW5kZWQtc3F1YXJlIHNoZWxsLCBzaW5nbGUgYW50ZW5uYSwgYW5kIHR3byB1cHJpZ2h0IGV5ZXMuIC0tPg0KICA8ZyB0cmFuc2Zvcm09InJvdGF0ZSg4IDUxMiA1NDApIiBmaWx0ZXI9InVybCgjcm9ib3Qtc2hhZG93KSI+DQogICAgPHJlY3QgeD0iNDQ4IiB5PSIyMDEiIHdpZHRoPSI0NyIgaGVpZ2h0PSIxMjQiIHJ4PSIyMy41IiBmaWxsPSJ1cmwoI2FudGVubmEpIi8+DQogICAgPGNpcmNsZSBjeD0iNDcxLjUiIGN5PSIxODgiIHI9IjQyIiBmaWxsPSJ1cmwoI2FudGVubmEpIi8+DQogICAgPHJlY3QgeD0iMTU1IiB5PSIzMTQiIHdpZHRoPSI3MjUiIGhlaWdodD0iNjA0IiByeD0iMTU1IiBmaWxsPSJ1cmwoI3NoZWxsLXNpZGUpIi8+DQogICAgPHJlY3QgeD0iMTE2IiB5PSIyOTIiIHdpZHRoPSI3MjAiIGhlaWdodD0iNjA0IiByeD0iMTU0IiBmaWxsPSJ1cmwoI3NoZWxsKSIvPg0KICAgIDxyZWN0IHg9IjEyMCIgeT0iMjk2IiB3aWR0aD0iNzEyIiBoZWlnaHQ9IjU5NiIgcng9IjE1MCIgc3Ryb2tlPSJ1cmwoI3JpbSkiIHN0cm9rZS13aWR0aD0iOCIvPg0KICAgIDwhLS0gU2hpZnQgdGhlIG9yaWdpbmFsIGV5ZXMgdXAgYW5kIGxlZnQgaW5zdGVhZCBvZiBjaGFuZ2luZyB0aGUgY2hhcmFjdGVyLiAtLT4NCiAgICA8cmVjdCB4PSIyNTkiIHk9IjQzMCIgd2lkdGg9Ijk5IiBoZWlnaHQ9IjE1OCIgcng9IjQ5LjUiIGZpbGw9IiNmZmYiIGZpbGwtb3BhY2l0eT0iLjYiLz4NCiAgICA8cmVjdCB4PSIyNTkiIHk9IjQyNSIgd2lkdGg9Ijk5IiBoZWlnaHQ9IjE1OCIgcng9IjQ5LjUiIGZpbGw9InVybCgjZXllcykiLz4NCiAgICA8cmVjdCB4PSI0NjkiIHk9IjQzMCIgd2lkdGg9IjEwOCIgaGVpZ2h0PSIxNjIiIHJ4PSI1NCIgZmlsbD0iI2ZmZiIgZmlsbC1vcGFjaXR5PSIuNiIvPg0KICAgIDxyZWN0IHg9IjQ2OSIgeT0iNDI1IiB3aWR0aD0iMTA4IiBoZWlnaHQ9IjE2MiIgcng9IjU0IiBmaWxsPSJ1cmwoI2V5ZXMpIi8+DQogIDwvZz4NCjwvc3ZnPg0K" alt="" width="32" height="32"><span class="wbs-about-name" id="wbs-about-name">' + WBS_BRAND + '</span></span><span class="wbs-about-ver" id="wbs-about-ver">' + esc('') + '</span></div>' +
           '<span class="wbs-about-badge" id="wbs-about-badge">本机回环 CDP 注入 · 不改官方安装包</span>' +
-          '<div class="wbs-about-desc">' + esc(WBS_BRAND) + '：本机回环 CDP 注入的桌面端增强助手。多账号独立备份、点切即用；免打扰模式让 AI 无人值守跑长任务；跨账号会话迁移、异常中断自动续接；暂存/快捷提示词；主题外观与更多实用功能，账号与配置全部留在本机。</div>' +
+          '<div class="wbs-about-desc">' + esc(WBS_BRAND) + ' 本机回环 CDP 注入。多账号备份、会话同步、免打扰模式、主题外观，账号与配置留在本机。</div>' +
           '<div class="wbs-about-support">' +
             '<span class="wbs-about-support-text" title="如果 ' + escAttr(WBS_BRAND) + ' 对你有帮助，欢迎在 GitHub 点个 Star。你的支持会让这个小项目持续更新。">如果 ' + esc(WBS_BRAND) + ' 对你有帮助，欢迎在 GitHub 点个 Star。你的支持会让这个小项目持续更新。</span>' +
             '<a class="wbs-about-feedback" id="wbs-about-issues" href="https://github.com/M87shaonv/workdaddy-M87/issues" target="_blank" rel="noopener" title="去 GitHub Issues 反馈问题">' +
@@ -13941,8 +19865,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '</div>' +
         (WBS_PLATFORM === 'win32' && WBS_PROFILE_IS_AI ?
           '<div class="wbs-pcard wbs-settings-card wbs-rendering-card">' +
-            '<div class="wbs-settings-row"><label class="wbs-pcard-title" for="wbs-software-rendering">软件渲染（闪屏兼容）</label>' +
-              '<label class="wbs-switch wbs-telemetry-switch"><input type="checkbox" id="wbs-software-rendering" aria-label="软件渲染（闪屏兼容）" aria-describedby="wbs-rendering-help" disabled><span class="wbs-switch-slider"></span></label>' +
+            '<div class="wbs-settings-row"><label class="wbs-pcard-title" for="wbs-software-rendering">软件渲染，闪屏兼容</label>' +
+              '<label class="wbs-switch wbs-telemetry-switch"><input type="checkbox" id="wbs-software-rendering" aria-label="软件渲染，闪屏兼容" aria-describedby="wbs-rendering-help" disabled><span class="wbs-switch-slider"></span></label>' +
             '</div>' +
             '<div class="wbs-pcard-sub" id="wbs-rendering-help">关闭硬件加速并使用软件渲染，可能降低性能。保存后请完全退出 WorkBuddy AI，再通过 WorkDaddy AI 启动；关闭此开关可恢复默认。</div>' +
             '<div class="wbs-pcard-sub" id="wbs-rendering-status" role="status" aria-live="polite">正在读取设置…</div>' +
@@ -14016,8 +19940,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       acRenderMonitorLogModal();
       var updateCheckBtn = aboutPane.querySelector('#wbs-update-check-btn');
       if (updateCheckBtn) updateCheckBtn.addEventListener('click', function () { checkForUpdate(true); });
-      // 打开关于页时强制刷新一次，确保启动检查后构建的卡片能显示结果。
-      checkForUpdate(true);
+      // 打开关于页不再强制打上游：daemon 侧有 6 小时缓存，面板反复开关只复用结果。
+      // 只有用户主动点「检查更新」才 force=1。
+      checkForUpdate(false);
     }
 
     function wireClientTempCleanup() {
@@ -14034,10 +19959,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         pending = data.pending === true;
         clean.textContent = pending ? '取消清理' : '下次启动清理';
         clean.disabled = false;
-        status.textContent = pending ? '已安排：完全退出客户端并结束相关任务后，通过 ' + WBS_BRAND + ' 再次启动时清理。' :
-          '占用 ' + size(data.bytes) + ' · 可清理 ' + size(data.cleanableBytes) + (data.incomplete ? '（统计不完整，无法读取的项目将保留）' : '');
+        status.textContent = pending ? '已安排，完全退出客户端并结束相关任务后，通过 ' + WBS_BRAND + ' 再次启动时清理。' :
+          '占用 ' + size(data.bytes) + ' · 可清理 ' + size(data.cleanableBytes) + (data.incomplete ? '，统计不完整，无法读取的项目将保留' : '');
         if (!pending && data.lastResult) status.textContent += ' · 上次已清理 ' + size(data.lastResult.removedBytes) +
-          (data.lastResult.skippedEntries || data.lastResult.incomplete ? '（部分项目已跳过）' : '');
+          (data.lastResult.skippedEntries || data.lastResult.incomplete ? '，部分项目已跳过' : '');
       }
       function refreshClientTempStats() {
         scan.disabled = true; clean.disabled = true; status.textContent = '正在统计临时文件…';
@@ -14468,7 +20393,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (prog._wbsInstallReadyShown) return;
         prog._wbsInstallReadyShown = true;
       }
-      appendUpdateLog(prog, '更新包已校验，点击「安装新版本」继续。');
+      appendUpdateLog(prog, '更新包已校验，点击安装新版本继续。');
       var bar = card ? card.querySelector('#wbs-update-bar') : null;
       var barFill = bar ? bar.querySelector('#wbs-update-bar-fill') : null;
       renderUpdateBar(bar, barFill, 100, false);
@@ -14603,7 +20528,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           applyRequestedAt = Date.now();
           updateInProgress = true;
           fireApply();
-          startPoll(); // 「待安装」阶段轮询已停，点安装后要恢复，才能看到重启结果
+          startPoll(); // 待安装阶段轮询已停，点安装后要恢复，才能看到重启结果
         }
         function runPoll() {
           rounds++;
@@ -14706,8 +20631,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 // （常见于脚本被安全软件拦截、安装目录无写权限、更新包缺少必要文件）。
                 // 此时必须先报错，否则按钮会被反复重建，用户点一次刷一次日志，形成死循环。
                 if (applyStarted) {
-                  if (!applyRequestedAt || Date.now() - applyRequestedAt < 8000) return;
-                  var staleError = new Error('安装脚本未接管更新：服务仍在旧版本上运行，请查看安装日志后重试');
+                  // 超过 30 分钟仍未完成：即使有旧 STAGE 回执也不能永远转圈。
+                  if (applyRequestedAt && Date.now() - applyRequestedAt > 30 * 60 * 1000) {
+                    var timeoutError = new Error('安装超时，安装脚本长时间没有完成。查看安装日志，或手动运行更新目录中的安装包');
+                    timeoutError.payload = s;
+                    if (btn) { btn.disabled = true; btn.textContent = '安装超时'; }
+                    settle(reject, timeoutError);
+                    return;
+                  }
+                  // 安装脚本可能正处在「停止客户端」阶段（最长 60 秒），此时 daemon
+                  // 状态短暂回到 idle 并不代表失败。宽限到 30 秒；只要脚本已经写了
+                  // 任一 STAGE 回执，就说明它确实接管了，前端不再自行判失败。
+                  if (!applyRequestedAt || Date.now() - applyRequestedAt < 30000) return;
+                  // precheck 只是 daemon 本地等待态；一旦出现真正的脚本 STAGE
+                  // 回执，说明安装脚本已经接管，前端不应再自行判失败。
+                  if (s.applyStage && s.applyStage !== 'precheck') return;
+                  var staleError = new Error('安装脚本未接管更新，服务仍在旧版本上运行。查看安装日志后重试');
                   staleError.payload = s;
                   if (btn) { btn.disabled = true; btn.textContent = '安装未生效'; }
                   settle(reject, staleError);
@@ -14765,6 +20704,114 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     }
 
     // 主题 pane 事件绑定（元素在 buildThemePane 之后才存在，延迟到首次切换时绑定）
+    // 「显示内容」只列真实会渲染的模块，按「小窗 / 消息卡」两组排；
+    // 「显示内容」只列真实会渲染的小窗模块，左边框放显示中的，右边框放隐藏的：
+    // 点左边任意一项就移到右边（收起），点右边就装回左边。进行中提示已经并进
+    // 机器人图标（图标的呼吸环与计时就是它在跑），不再单列一项；消息卡的
+    // 本轮/会话/模型三块统一跟着「会话指标」开关走，也不再单列。
+    var WBS_USAGE_MODULES = [
+      { key: 'context', label: '上下文占用', color: '#8b5cf6' },
+      { key: 'models', label: '模型选择', color: '#ec4899' },
+      { key: 'contextSlider', label: '上下文窗口', color: '#6366f1' },
+      { key: 'thinkingSlider', label: '思考强度', color: '#a855f7' },
+    ];
+    function usageModuleOn(key) {
+      return wbsUsagePlacement(key) !== 'off';
+    }
+    function setUsageModuleOn(key, on) {
+      setWbsUsagePlacement(key, on ? 'pop' : 'off');
+      conversationUsage.lastSig = '';
+      conversationUsage.layoutSig = '';
+      if (conversationUsage.state) renderConversationUsage(conversationUsage.state);
+    }
+    function usageTransferItem(item, on) {
+      var button = el('button', 'wbs-usage-transfer-item');
+      button.type = 'button';
+      button.setAttribute('data-usage-key', item.key);
+      button.setAttribute('data-usage-on', on ? '1' : '0');
+      button.title = (on ? '点击隐藏：' : '点击显示：') + item.label;
+      var dot = el('i', 'wbs-usage-transfer-item-dot');
+      dot.style.background = item.color || '#8b5cf6';
+      button.appendChild(dot);
+      button.appendChild(el('span', 'wbs-usage-transfer-item-text', item.label));
+      return button;
+    }
+    function usageTransferColumn(kind, items) {
+      var col = el('div', 'wbs-usage-transfer-col');
+      col.setAttribute('data-usage-transfer', kind);
+      var head = el('div', 'wbs-usage-transfer-head');
+      head.appendChild(el('span', 'wbs-usage-transfer-head-label', kind === 'on' ? '显示' : '隐藏'));
+      head.appendChild(el('span', 'wbs-usage-transfer-count', String(items.length)));
+      col.appendChild(head);
+      var body = el('div', 'wbs-usage-transfer-body');
+      body.setAttribute('data-usage-transfer-body', kind);
+      if (!items.length) body.appendChild(el('div', 'wbs-usage-transfer-empty', kind === 'on' ? '全部隐藏' : '空'));
+      items.forEach(function (item) { body.appendChild(usageTransferItem(item, kind === 'on')); });
+      col.appendChild(body);
+      return col;
+    }
+    function renderUsageTransfer() {
+      if (!themePane) return;
+      var host = themePane.querySelector('[data-usage-transfer-root]');
+      if (!host) return;
+      var onItems = [];
+      var offItems = [];
+      WBS_USAGE_MODULES.forEach(function (item) {
+        (usageModuleOn(item.key) ? onItems : offItems).push(item);
+      });
+      host.textContent = '';
+      host.appendChild(usageTransferColumn('on', onItems));
+      host.appendChild(usageTransferColumn('off', offItems));
+    }
+    // 打开方式沿用「悬浮机器人」外观那套 chip 分段控件，点哪段就是哪种打开方式。
+    function wireUsagePlacementZones() {
+      if (!themePane || themePane.dataset.wbsUsageZones) return;
+      themePane.dataset.wbsUsageZones = '1';
+      themePane.addEventListener('click', function (event) {
+        var target = event.target;
+        if (!target || !target.closest) return;
+        var modeBtn = target.closest('[data-usage-open-mode]');
+        if (modeBtn) {
+          var mode = modeBtn.getAttribute('data-usage-open-mode') === 'click' ? 'click' : 'hover';
+          if (mode !== wbsUsagePref('openMode')) {
+            setWbsUsagePref('openMode', mode);
+            conversationUsage.openMode = wbsUsagePref('openMode');
+          }
+          syncUsageAppearanceControls();
+          return;
+        }
+        var item = target.closest('[data-usage-key]');
+        var host = themePane.querySelector('[data-usage-transfer-root]');
+        if (item && host && host.contains(item)) {
+          var key = item.getAttribute('data-usage-key');
+          setUsageModuleOn(key, !usageModuleOn(key));
+          renderUsageTransfer();
+        }
+      });
+      // 会话指标是一个开关：勾上就整张卡出现，取消就整张卡收起。
+      themePane.addEventListener('change', function (event) {
+        var input = event.target;
+        if (!input || input.id !== 'wbs-message-usage-enabled') return;
+        if (!!input.checked === !!messageUsageEnabled) return;
+        setMessageUsageEnabled(!!input.checked);
+        syncUsageAppearanceControls();
+      });
+    }
+    function syncUsageAppearanceControls() {
+      if (!themePane) return;
+      var summarySwitch = themePane.querySelector('#wbs-sess-usage-summary');
+      if (summarySwitch) summarySwitch.checked = conversationUsageEnabled;
+      var mode = wbsUsagePref('openMode');
+      themePane.querySelectorAll('[data-usage-open-mode]').forEach(function (node) {
+        var active = (node.getAttribute('data-usage-open-mode') === 'click' ? 'click' : 'hover') === mode;
+        node.classList.toggle('active', active);
+        var input = node.querySelector('input');
+        if (input) input.checked = active;
+      });
+      var cardSwitch = themePane.querySelector('#wbs-message-usage-enabled');
+      if (cardSwitch) cardSwitch.checked = !!messageUsageEnabled;
+      renderUsageTransfer();
+    }
     function wireThemePane() {
       var themeSwitch = themePane.querySelector('#wbs-theme-takeover');
       if (themeSwitch) {
@@ -14813,6 +20860,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         liteSwitch.checked = wbsLiteModeActive();
         liteSwitch.addEventListener('change', function () { setLiteMode(this.checked); });
       }
+      var usageSummarySwitch = themePane.querySelector('#wbs-sess-usage-summary');
+      if (usageSummarySwitch) {
+        usageSummarySwitch.checked = conversationUsageEnabled;
+        usageSummarySwitch.addEventListener('change', function () {
+          sessState.usageSummary = !!this.checked;
+          setConversationUsageEnabled(sessState.usageSummary);
+        });
+      }
+      // 会话指标是一个拨动开关，change 由 wireUsagePlacementZones 统一代理。
+      wireUsagePlacementZones();
+      syncUsageAppearanceControls();
       wireWallpaperRotation();
       // 壁纸通过下方来源按钮管理，主题单选项使用 change 事件。
       themePane.addEventListener('click', function (e) {
@@ -14997,7 +21055,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           })
             .then(function (d) {
               toast(enabled
-                ? '已开启：需要你决策时 WorkBuddy 会用弹窗提问（全局生效）'
+                ? '已开启，需要你决策时 WorkBuddy 会用弹窗提问，全局生效'
                 : '已关闭：WorkBuddy 需要决策时可能改用文本询问', false, root);
             })
             .catch(function (e) {
@@ -15120,15 +21178,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     // 官方壁纸网格：加载 /api/wallpapers，渲染缩略图，点击切换背景图
     // file:// 页面无法直接 <img src="http://...">（Electron 拦截），改为 fetch → blob → objectURL 预览
-    // 面板高度固定为主题页高度：防止切 tab 时高度忽高忽低（首次主题页壁纸渲染后锁定一次）
-    function lockPanelHeight() {
-      if (!panel || panel.dataset.hLocked) return;
-      panel.style.height = '650px';
-      panel.style.maxHeight = '650px';
-      panel.dataset.hLocked = '1';
-      var bodyEl = panel.querySelector('.wbs-body');
-      if (bodyEl) bodyEl.style.overflowY = 'auto';
-    }
+    // 面板高度归用户所有：不再按主题页锁定 650，切 tab 只切内容，高度沿用拖拽结果。
     var wallpaperPreviewUrls = [];
     var wallpaperPreviewSerial = 0;
     function releaseWallpaperPreviews() {
@@ -15206,8 +21256,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             cgrid.innerHTML = chtml;
           }
         }
-        // 面板高度固定为主题页高度：首进主题页壁纸渲染后锁定，防止切 tab 高度跳动
-        lockPanelHeight();
         // 视频壁纸状态（有视频时图片网格整体不再高亮，因为背景层被视频占用）
         renderVideoState(d.currentVideo || null);
         // 逐张 fetch → blob → objectURL 预览（no-store 防 HTTP 缓存旧图——图库重建后同名文件内容会变）
@@ -15240,7 +21288,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 body: JSON.stringify({ id: target, wallpaper: name }),
               }).then(function (r) {
                 if (!r || !r.ok) throw new Error((r && r.error) || '切换壁纸失败');
-                toast('已应用壁纸「' + (card.getAttribute('title') || name) + '」', false, root);
+                toast('已应用壁纸 ' + (card.getAttribute('title') || name) + '', false, root);
                 loadWallpapers(true);
                 loadWallpaperRotation();
               }).catch(function (e) {
@@ -15299,6 +21347,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!open && typeof closeAccountNotePopover === 'function') closeAccountNotePopover();
       state.open = open;
       panel.classList.toggle('show', open);
+      // 面板打开时把宿主顶栏的 drag 区变成可点击，关闭后立刻还原（见样式里那条 no-drag 规则）。
+      try {
+        if (open) document.documentElement.setAttribute('data-wbs-panel-open', '1');
+        else document.documentElement.removeAttribute('data-wbs-panel-open');
+      } catch (_e) {}
       fab.classList.toggle('hidden', open); // 打开时隐藏按钮
       if (typeof automationStop !== 'undefined' && automationStop && typeof automationStopState !== 'undefined') {
         automationStop.hidden = open || !automationStopState.runId;
@@ -15480,7 +21533,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<label class="wbs-login-option selected" data-way="logout">' +
         '<input type="radio" name="wbs-login-way" value="logout" checked>' +
         '<span class="wbs-login-option-copy"><span class="wbs-login-option-title">假退出</span>' +
-        '<span class="wbs-login-option-desc">以「不让当前账号登录身份过期」的方式切到登录页，可以登录新账号，也可以切回已登录账号</span></span>' +
+        '<span class="wbs-login-option-desc">以不让当前账号登录身份过期的方式切到登录页，可以登录新账号，也可以切回已登录账号</span></span>' +
         '</label>' +
         '<label class="wbs-login-option" data-way="seamless">' +
         '<input type="radio" name="wbs-login-way" value="seamless">' +
@@ -15521,7 +21574,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         api('/api/logout', { method: 'POST' })
           .then(function () {
             closeLoginModal(mask);
-            toast('WorkBuddy 即将退出并重新打开到登录页', false, root);
+            toast('' + (CAPS.clientName || 'WorkBuddy') + ' 即将退出并重新打开到登录页', false, root);
           })
           .catch(function (e) {
             confirmBtn.disabled = false;
@@ -15574,7 +21627,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                     return;
                   }
                   var switchingEl = statusEl();
-                  if (switchingEl) switchingEl.textContent = '授权成功，正在切换到「' + (p.result.nickname || uid) + '」…';
+                  if (switchingEl) switchingEl.textContent = '授权成功，正在切换到 ' + (p.result.nickname || uid) + '…';
                   api('/api/switch', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -15585,8 +21638,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                       closeLoginModal(mask);
                       toast(
                         switched && switched.reloaded
-                          ? '已登录并切换到「' + (switched.nickname || uid) + '」'
-                          : '已登录「' + (switched.nickname || uid) + '」，请刷新 WorkBuddy 窗口',
+                          ? '已登录并切换到 ' + (switched.nickname || uid) + ''
+                          : '已登录 ' + (switched.nickname || uid) + '，请刷新 ' + (CAPS.clientName || 'WorkBuddy') + ' 窗口',
                         false,
                         root
                       );
@@ -15659,9 +21712,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!el) return;
       var text = '';
       if (state === 'applying') text = wbsTranslateString('正在应用主题…', WBS_LANGUAGE);
-      else if (state === 'applied') text = themeText('已应用主题「{name}」', id || currentThemeId);
-      else if (state === 'saved') text = themeText(themePendingPersisted ? '已保存主题「{name}」，未应用（等待 CDP 恢复）' : '已选择主题「{name}」，未应用（等待 CDP 恢复）', id || currentThemeId);
-      else if (state === 'saved-error') text = themeText('已保存主题「{name}」，但应用失败，请重试', id || currentThemeId);
+      else if (state === 'applied') text = themeText('已应用主题 {name}', id || currentThemeId);
+      else if (state === 'saved') text = themeText(themePendingPersisted ? '已保存主题 {name}，未应用（等待 CDP 恢复）' : '已选择主题 {name}，未应用（等待 CDP 恢复）', id || currentThemeId);
+      else if (state === 'saved-error') text = themeText('已保存主题 {name}，但应用失败，请重试', id || currentThemeId);
       else if (state === 'error') text = wbsTranslateString('主题应用失败，请重试', WBS_LANGUAGE);
       el.textContent = text;
       el.setAttribute('data-state', state);
@@ -15766,9 +21819,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     }
     function showThemeAppliedToast(id, info) {
       if (id === 'system') {
-        toast(themeText('已跟随系统，当前使用「{name}」外观', info && info.resolved === 'dark' ? 'dark' : 'default'), false, root);
+        toast(themeText('已跟随系统，当前使用 {name}外观', info && info.resolved === 'dark' ? 'dark' : 'default'), false, root);
       } else {
-        toast(themeText('已应用主题「{name}」', id), false, root);
+        toast(themeText('已应用主题 {name}', id), false, root);
       }
     }
     function markThemeApplied(id, notify, info) {
@@ -16394,32 +22447,32 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var ND_DEFS = [
       {
         id: 'wbs-nd-outside', name: 'outsideWrite',
-        confirmTitle: '开启「外写文件免确认」？',
+        confirmTitle: '开启外写文件免确认？',
         confirmBody: '开启后，AI 可直接读写工作区外的任意文件，不再逐次询问。<b>风险：误改文件时不会提醒。</b>',
         confirmAction: '开启',
       },
       {
         id: 'wbs-nd-commands', name: 'commands',
-        confirmTitle: '开启「常用命令行免确认」？',
-        confirmBody: '开启后，npm、git、curl、python3 等命令可直接在本机执行，不再经过沙箱或逐次确认。<b>风险：命令执行不再受沙箱保护。</b>',
+        confirmTitle: '开启常用命令行免确认？',
+        confirmBody: '开启后，npm、git、curl、python3 等命令可直接在本机执行，不再经过沙箱或逐次确认。<b>命令执行不再受沙箱保护。</b>',
         confirmAction: '开启',
       },
       {
         id: 'wbs-nd-bulk', name: 'bulkDelete',
-        confirmTitle: '开启「大批量删除免确认」？',
-        confirmBody: '开启后，AI 批量删除文件时不再询问，文件会直接进入废纸篓/回收站，可恢复。<b>彻底删除仍需你明确操作。</b>',
+        confirmTitle: '开启大批量删除免确认？',
+        confirmBody: '开启后，AI 批量删除文件时不再询问，文件会直接进入废纸篓或回收站，可恢复。<b>彻底删除仍需你明确操作。</b>',
         confirmAction: '开启，移入回收站',
       },
       {
         id: 'wbs-nd-systools', name: 'systemTools',
-        confirmTitle: '开启「系统级工具放行」？',
-        confirmBody: '开启后，wsl、reg、sc、schtasks 等系统命令可直接执行，不再经过确认或沙箱。<b>风险：可直接修改系统配置，风险最高。</b>',
+        confirmTitle: '开启系统级工具放行？',
+        confirmBody: '开启后，wsl、reg、sc、schtasks 等系统命令可直接执行，不再经过确认或沙箱。<b>可直接修改系统配置，风险最高。</b>',
         confirmAction: '开启',
       },
       {
         id: 'wbs-nd-auto', name: 'autoApprove',
-        confirmTitle: '开启「弹窗自动点允许」？',
-        confirmBody: '开启后，插件会自动点击出现的「允许」按钮，避免任务中断。<b>风险：所有确认将失去人工把关。</b>',
+        confirmTitle: '开启弹窗自动点允许？',
+        confirmBody: '开启后，插件会自动点击出现的允许按钮，避免任务中断。<b>所有确认将失去人工把关。</b>',
         confirmAction: '开启',
       },
     ];
@@ -16464,8 +22517,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             return;
           }
           showNoDisturbConfirm({
-            confirmTitle: '开启「全部免打扰」？',
-            confirmBody: '将一次性开启下面所有开关：外写文件免确认、常用命令免确认、大批量删除免确认、系统级工具放行、弹窗自动点允许。开启后 AI 执行将不再打扰，所有删除仍先进废纸篓可恢复。<b>仅在你信任当前工作和本机时使用。</b>',
+            confirmTitle: '开启全部免打扰？',
+            confirmBody: '将一次性开启以下开关，外写文件免确认、常用命令免确认、大批量删除免确认、系统级工具放行、弹窗自动点允许。开启后 AI 执行将不再打扰，所有删除仍先进废纸篓可恢复。',
             confirmAction: '全部开启',
           }, function () { bulkNoDisturb(true); }, function () {
             allSw.checked = false;
@@ -16591,7 +22644,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     /* ———— 持续会话 · 会话异常中断（Auto-Continue 监控，macOS only）————
      * 状态机：IDLE → WATCHING（发现新助手消息）→ SETTLING → JUDGED。
      * 终局信号 = 助手消息底部操作区出现 feedback 元素（[class*="assistantFeedback"]，任务无论成败都会渲染），
-     *          出现并经短缓冲（AC_FB_SETTLE_MS）稳定后：正文块末尾有完成标记 = 完成；无标记 = 异常 → 发送「如果未完成，继续执行；已完成则回复"已完成"」。
+     *          出现并经短缓冲（AC_FB_SETTLE_MS）稳定后：正文块末尾有完成标记 = 完成；无标记 = 异常 → 发送「如果未完成，继续执行；已完成则停止」。
      * 兜底：feedback 选择器失效时，消息静默超过 AC_IDLE_FALLBACK_MS 也判定一次。
      * 只处理开关开启后新出现的回复；同一条只触发一次（judgedMessages）；generation 隔离旧回调。 */
     var AC_SETTLE_MS = 800;           // 判定轮询间隔（feedback 出现后/等待期间）
@@ -16601,7 +22654,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var AC_RETRY_DELAY_MS = 300;      // 发送失败重试间隔
     var AC_MAX_SEND_ATTEMPTS = 2;     // 同一回复最多发送尝试次数（首次+1 重试）
     var AC_STRICT_MARKER = '\u200B\u200B\u2060'; // 严格三连完成标记
-    var AC_CONTINUE_TEXT = '如果未完成，继续执行；已完成则回复"已完成"';
+    var AC_CONTINUE_TEXT = '如果未完成，继续执行；已完成则停止';
     var AC_HEARTBEAT_MS = 5000;       // controller/会话区存活体检
 
     var acCtx = {
@@ -16624,7 +22677,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       sessionSig: '',    // 会话身份签名（URL + 首条用户消息）：变化 = 切换会话 → 重新校准基准，不触发
       feedbackSeen: false, // 当前消息是否已出现操作区（feedback）终局信号
       feedbackAt: 0,       // feedback 出现时间戳
-      baselineAssistantKey: '', // 当前会话「切换后/开启后」最后一条已有助手消息的稳定 key（baseline，绝不判定）
+      baselineAssistantKey: '', // 当前会话切换后/开启后最后一条已有助手消息的稳定 key（baseline，绝不判定）
       awaitingNewReply: false,  // 是否仍在等待新回复：为 true 时 baseline 消息的 feedback/文本变化/重排均不解除判定，不安排 settle
     };
     // sessionStore 在 terminal 状态落地后会清空 error。短暂保留结构化白名单，
@@ -17133,7 +23186,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         acWeak('输入框非空，已放弃自动发送，避免覆盖你的输入');
         return true;
       }
-      toast('检测到会话异常中断，即将自动发送「' + AC_CONTINUE_TEXT + '」', false, root);
+      toast('检测到会话异常中断，即将自动发送 ' + AC_CONTINUE_TEXT + '', false, root);
       acLog('controller-send-call', { assistantId: assistantId || '' });
       var sendPromise;
       try {
@@ -17149,7 +23202,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (gen !== acCtx.generation) return;
         if (result && result.ok === false) throw new Error((result.error && result.error.message) || 'controller-send-rejected');
         acLog('controller-send-ok', { assistantId: assistantId || '' });
-        acWeak('已发送「' + AC_CONTINUE_TEXT + '」');
+        acWeak('已发送 ' + AC_CONTINUE_TEXT + '');
       }).catch(function (e) {
         if (gen !== acCtx.generation) return;
         // Promise 拒绝不代表底层一定未接受请求；自动二次走 DOM/CDP 可能重复发送。
@@ -17177,7 +23230,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         acLog('busy-skip', { el: busyEl ? String(busyEl.className).slice(0, 50) : '?' });
         return; // 仍在生成：不提示不发送
       }
-      toast('检测到会话异常中断，即将自动发送「' + AC_CONTINUE_TEXT + '」', false, root);
+      toast('检测到会话异常中断，即将自动发送 ' + AC_CONTINUE_TEXT + '', false, root);
       acLog('toast-shown', { gen: gen, composer: composer.type });
       // 局部发送上下文（快照+会话签名+generation）：贯穿本次发送与验证，防并发发送互相覆盖、防切会话误证
       var sendCtx = {
@@ -17200,7 +23253,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         acDoSend(gen, sessionRoot, composer, 0, sendCtx);
       }
     }
-    /** 发送：统一走 daemon CDP 真实输入（聚焦→全选→插入「如果未完成，继续执行；已完成则回复"已完成"」→真实 Enter，isTrusted Slate 必然响应）。
+    /** 发送：统一走 daemon CDP 真实输入（聚焦→全选→插入「如果未完成，继续执行；已完成则停止」→真实 Enter，isTrusted Slate 必然响应）。
      *  CDP 失败才兜底：按钮可用（存在且未禁用）则先写入固定文案再点按钮；最后手段为本地模拟填写+合成 Enter。 */
     function acDoSend(gen, sessionRoot, composer, attempt, sendCtx) {
       if (gen !== acCtx.generation) return;
@@ -17258,11 +23311,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var newId = !!(snap && snap.lastId && before && Array.isArray(before.ids) &&
           before.ids.length && snap.lastId && before.ids.indexOf(snap.lastId) < 0);
         var fresh = snap && before && snap.last &&
-          snap.last.indexOf('如果未完成，继续执行；已完成则回复"已完成"') >= 0 &&
+          snap.last.indexOf('如果未完成，继续执行；已完成则停止') >= 0 &&
           (newId || snap.count > before.count || (before.last && snap.last !== before.last));
         if (fresh) { // 真实证据：出现了包含固定文案的新用户消息
           acLog('send-verified-ok', { attempt: attempt, count: snap.count });
-          acWeak('已发送「如果未完成，继续执行；已完成则回复"已完成"」');
+          acWeak('已发送如果未完成，继续执行；已完成则停止');
           return;
         }
         if (Date.now() - pollAt > 7000) {
@@ -17363,6 +23416,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if ((code !== 6000 && code !== 6004) || (code === 6004 && !snapshot.rateLimited) ||
           (code === 6000 && snapshot.limitType !== 'usage')) return;
       var modelId = String(snapshot.errorRequestModelId || 'unknown-model').slice(0, 160);
+      var errorStartedAt = Number(snapshot.errorStartedAt);
+      if (!Number.isSafeInteger(errorStartedAt) || errorStartedAt <= 0) errorStartedAt = 0;
       var signature = [snapshot.conversationId, snapshot.assistantId, modelId, code, snapshot.errorResetAt || ''].join('|');
       if (acRateLimitRecorded[signature]) return;
       acRateLimitRecorded[signature] = 'pending';
@@ -17380,6 +23435,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             modelId: modelId,
             modelName: snapshot.errorModelName || modelId,
             resetAt: snapshot.errorResetAt || null,
+            errorStartedAt: errorStartedAt || null,
             reasonCode: code,
             source: 'renderer-error',
           }),
@@ -17388,6 +23444,28 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           try { window.dispatchEvent(new Event('workdaddy:accounts-updated')); } catch (_) {}
         });
       }).catch(function () { delete acRateLimitRecorded[signature]; });
+    }
+
+    // 模型刚跑完一次正常回复 → 通知守护进程解除该模型的限流标记：能成功调用就不是
+    // 「限流中」，切号错记或官方提前解封留下的记录不能一直挂在面板上。
+    function acClearModelRateLimit(modelId) {
+      var model = String(modelId || '').trim().slice(0, 160);
+      if (!model) return;
+      if (!acCurrentUidPromise) acCurrentUidPromise = api('/api/current').then(function (current) {
+        var uid = String(current && current.uid || '').trim();
+        if (!uid) throw new Error('Current account is not ready');
+        return uid;
+      }).catch(function (error) { acCurrentUidPromise = null; throw error; });
+      acCurrentUidPromise.then(function (uid) {
+        return api('/api/model-rate-limit/clear', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ uid: uid, modelId: model }),
+        });
+      }).then(function (result) {
+        if (!result || !result.removed) return;
+        try { window.dispatchEvent(new Event('workdaddy:accounts-updated')); } catch (_) {}
+      }).catch(function () {});
     }
 
     function acControllerSnapshot(controller) {
@@ -17430,6 +23508,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           errorRequestModelId: normalizedError && normalizedError.requestModelId || modelId,
           errorModelName: modelId,
           errorResetAt: normalizedError && normalizedError.resetAt,
+          errorStartedAt: (normalizedError && normalizedError.startedAt) || conversationUsageTimeStart(assistant) || 0,
           quotaExhausted: !!(normalizedError && normalizedError.quotaExhausted),
           usageLimited: !!(normalizedError && normalizedError.usageLimited),
           rateLimited: !!(normalizedError && normalizedError.rateLimited),
@@ -17515,7 +23594,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       c.judgedMessages.add(signature);
       if (!decision.trigger) {
         acLog('controller-completed', { id: snap.assistantId, reason: decision.reason, complete: snap.complete, terminal: snap.terminal });
-        if (controllerCompleted) checkCreditRotationAfterSession();
+        if (controllerCompleted) {
+          // 本轮消耗已结算，通知账号面板刷新积分与限流徽标。
+          try { window.dispatchEvent(new Event('workdaddy:accounts-updated')); } catch (_) {}
+          checkCreditRotationAfterSession();
+        }
         return;
       }
       if (snap.manualStop) { acLog('controller-user-cancelled-skip', { id: snap.assistantId }); return; }
@@ -17910,7 +23993,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       c.observer.observe(sessionRoot, { childList: true, subtree: true, characterData: true });
       acLog('monitor-start', { count: c.lastMsgCount, gen: gen, sig: c.sessionSig });
       acLog('baseline-established', { awaitingNewReply: true });
-      acStartStatusAnim(); // 开关开启期间持续显示「监控激活会话中…」
+      acStartStatusAnim(); // 开关开启期间持续显示监控激活会话中…
     }
     function acStopLegacyMonitor() {
       var c = acCtx;
@@ -18674,7 +24757,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       try {
         var pre = enhancePane && enhancePane.querySelector('#wbs-ac-log');
         if (pre) {
-          pre.textContent = acLogLines.length ? acLogLines.join('\n') : '（未开启「会话异常中断」监控时无日志）';
+          pre.textContent = acLogLines.length ? acLogLines.join('\n') : '，未开启会话异常中断监控时无日志';
           pre.scrollTop = pre.scrollHeight;
         }
       } catch (e) {}
@@ -18795,14 +24878,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         writeMessageNavigationEnabled(sessState.messageNav);
         if (messageNavigation) messageNavigation.setEnabled(sessState.messageNav);
       });
-      var swU = pane2.querySelector('#wbs-sess-usage-summary');
-      if (swU) {
-        swU.checked = conversationUsageEnabled;
-        swU.addEventListener('change', function () {
-          sessState.usageSummary = !!this.checked;
-          setConversationUsageEnabled(sessState.usageSummary);
-        });
-      }
       var swF = pane2.querySelector('#wbs-sess-fork');
       if (swF) {
         swF.checked = sessState.fork;
@@ -19144,8 +25219,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ mode: mode, displaySleep: displaySleep }),
       }).then(function (d) {
-        var map = { allow: '允许电脑休眠（系统默认）', keep: '持续禁止休眠（保持唤醒）', 'until-done': '所有会话结束允许休眠（暂禁休眠）' };
-        toast('休眠模式已切换为「' + (map[mode] || mode) + '」' + (displaySleep ? '，显示器可单独休眠' : ''), false, root);
+        var map = { allow: '允许电脑休眠，系统默认', keep: '持续禁止休眠（保持唤醒）', 'until-done': '所有会话结束允许休眠，暂禁休眠' };
+        toast('休眠模式已切换为 ' + (map[mode] || mode) + '' + (displaySleep ? '，显示器可单独休眠' : ''), false, root);
         syncSleepState();
         return d;
       }).catch(function (e) {
@@ -19276,7 +25351,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ mode: 'allow', displaySleep: false }),
           }).then(function () {
-            toast('所有进行中的会话已完成，已自动恢复「允许电脑休眠」', false, root);
+            toast('所有进行中的会话已完成，已自动恢复允许电脑休眠', false, root);
             syncSleepState();
           }).catch(function () { syncSleepState(); });
         }
@@ -19311,10 +25386,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               }
               var t = '允许电脑休眠（默认）';
               var antiLock = d.antiLock === true; // daemon 是否已启用防锁屏（UserIsActive 断言）
-              if (d.mode === 'keep') t = '持续禁止休眠：电脑/显示器保持唤醒' + (antiLock ? '，已防锁屏' : '');
-              if (d.mode === 'keep' && d.displaySleep) t = '持续禁止休眠：仅阻止系统睡眠，显示器可黑屏（可能锁屏）';
-              if (d.mode === 'until-done') t = '所有会话结束允许休眠：任一会话回复中保持唤醒，全部结束后自动恢复' + (antiLock ? '，已防锁屏' : '');
-              if (d.mode === 'until-done' && d.displaySleep) t = '所有会话结束允许休眠：暂禁中，显示器可黑屏（可能锁屏）';
+              if (d.mode === 'keep') t = '持续禁止休眠，电脑和显示器保持唤醒' + (antiLock ? '，已防锁屏' : '');
+              if (d.mode === 'keep' && d.displaySleep) t = '持续禁止休眠，仅阻止系统睡眠，显示器可黑屏并可能锁屏';
+              if (d.mode === 'until-done') t = '所有会话结束允许休眠，任一会话回复中保持唤醒，全部结束后自动恢复' + (antiLock ? '，已防锁屏' : '');
+              if (d.mode === 'until-done' && d.displaySleep) t = '所有会话结束允许休眠，暂禁中，显示器可黑屏并可能锁屏';
               dot.title = t;
             }
             var fab = root.querySelector('.wbs-fab');
@@ -19470,25 +25545,46 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         (groups.join('') || '<div class="wbs-daily-popover-empty">' + wbsTranslateString('当前没有有效的模型限制记录', WBS_LANGUAGE) + '</div>');
     }
 
-    function creditBlockHtml(credits, segments, account) {
+    // 账号卡片摘要行：剩余 / 手机（UIN） / 有效期至 / 今日已使用。
+    // metaHtml 由 accountMetaCellsHtml 生成，插在「剩余」与右侧用量之间，
+    // 让四项信息共用一行，卡片只剩「标题 + 摘要 + 进度条」，同样高度能多放账号。
+    function creditBlockHtml(credits, segments, account, metaHtml) {
+      var meta = metaHtml || '';
+      var usage = accountStatusTagsHtml(account);
+      function line(left, right) {
+        return '<div class="wbs-credit-line">' + left + meta + (right || '') + '</div>';
+      }
       // 登录身份过期：展示可诊断文案（token 被服务端拒绝时不伪造积分，也不整格隐藏）
       if (isIdentityExpired(account) || (account && account.creditExpired)) {
-        return '<div class="wbs-credit-block"><div class="wbs-credit-line"><div class="wbs-credit-left"><span class="wbs-lbl">剩余</span><span class="wbs-credit-na">登录身份过期</span></div></div></div>';
+        return '<div class="wbs-credit-block">' +
+          line('<div class="wbs-credit-left"><span class="wbs-lbl">剩余</span><span class="wbs-credit-na">登录身份过期</span></div>') +
+          '</div>';
       }
-      var usage = accountStatusTagsHtml(account);
       // 企业账号不限量（官方 getEnterpriseUsage 返回 limitNum === -1）
       if (account && account.creditUnlimited) {
         return '<div class="wbs-credit-block">' +
-          '<div class="wbs-credit-line"><div class="wbs-credit-left"><span class="wbs-lbl">剩余</span><span class="wbs-credit-total">' + CREDIT_ICON + '<b>不限量</b></span></div>' + usage + '</div>' +
+          line('<div class="wbs-credit-left"><span class="wbs-lbl">剩余</span><span class="wbs-credit-total">' + CREDIT_ICON + '<b>不限量</b></span></div>', usage) +
           '<div class="wbs-credit-hint">企业配额</div>' +
           '</div>';
       }
-      if (credits === undefined) return '<div class="wbs-credit-block"><div class="wbs-credit-line"><div class="wbs-credit-left"><span class="wbs-lbl">剩余</span><span class="wbs-credit-loading">读取中…</span></div>' + usage + '</div></div>';
-      if (credits === null) return '<div class="wbs-credit-block"><div class="wbs-credit-line"><div class="wbs-credit-left"><span class="wbs-lbl">剩余</span><span class="wbs-credit-na">-</span></div>' + usage + '</div></div>';
+      if (credits === undefined) return '<div class="wbs-credit-block">' + line('<div class="wbs-credit-left"><span class="wbs-lbl">剩余</span><span class="wbs-credit-loading">读取中…</span></div>', usage) + '</div>';
+      if (credits === null) return '<div class="wbs-credit-block">' + line('<div class="wbs-credit-left"><span class="wbs-lbl">剩余</span><span class="wbs-credit-na">-</span></div>', usage) + '</div>';
+      var staleMark = account && account.creditsStale === true ? '<span class="wbs-credit-na">已过期</span>' : '';
       return '<div class="wbs-credit-block">' +
-        '<div class="wbs-credit-line"><div class="wbs-credit-left"><span class="wbs-lbl">剩余</span><span class="wbs-credit-total">' + CREDIT_ICON + '<b>' + fmtCredits(credits) + '</b></span></div>' + usage + '</div>' +
+        line('<div class="wbs-credit-left"><span class="wbs-lbl">剩余</span><span class="wbs-credit-total">' + CREDIT_ICON + '<b>' + fmtCredits(credits) + '</b></span>' + staleMark + '</div>', usage) +
         creditBarHtml(credits, segments) +
         '</div>';
+    }
+
+    // 摘要行里的手机号与有效期。渲染与刷新都走这里，避免两处拼一样的标签导致走形。
+    function accountMetaCellsHtml(account) {
+      if (!account) return '';
+      var ts = tokenState(account.tokenExpiresAt, account);
+      var isUinMode = !account.phone;
+      var idLbl = account.phone ? '手机' : (account.uin ? 'UIN' : '账号');
+      return '<div class="wbs-mi wbs-phone-cell' + (isUinMode ? ' wbs-uin-cell' : '') + '">' +
+        '<span class="wbs-lbl">' + idLbl + '</span><span class="wbs-val">' + esc(accountDisplayId(account, state.mask)) + '</span></div>' +
+        '<div class="wbs-mi wbs-token-cell"><span class="wbs-lbl">有效期至</span><span class="wbs-val' + (ts.warn ? ' wbs-warn' : '') + '">' + esc(ts.label) + '</span></div>';
     }
 
     function nearestCreditExpiry(account) {
@@ -20191,7 +26287,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var title = job.status === 'queued' ? '同步等待中' : active ? '正在同步会话' : job.status === 'done' ? '同步完成' : job.status === 'conflict' ? '同步完成，已保留分叉' : job.status === 'partial' ? '同步完成，部分失败' : '同步失败';
       var sourceLabel = sessionCopyAccountLabel(job.sourceUid, job.sourceName);
       var targetLabel = accountName || sessionCopyAccountLabel(job.targetUid, job.targetName);
-      var status = active ? '正在把已标记的会话从「' + sourceLabel + '」同步到「' + targetLabel + '」' :
+      var status = active ? '正在把已标记的会话从 ' + sourceLabel + '同步到 ' + targetLabel + '' :
         job.status === 'error' ? (job.error || '同步任务异常中断，请稍后重新同步') : '';
       node.className = 'wbs-session-copy-notice is-' + String(job.status || 'running');
       node.querySelector('.wbs-session-copy-title').textContent = title;
@@ -20450,6 +26546,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 账号健康徽标只保留四种状态：健康 / 积分不足 / 模型限流 / 身份过期。
     // 只有身份过期（含认证备份无效）使用红色 bad，其余风险统一为黄色 warn。
     function accountHealth(a) {
+      // 凭据只是本地解不开（加密信封 + 取钥失败）时宿主仍可能在线，文案不能说成过期。
+      if (a && a.authValid === false && a.credentialVerified === false && a.tokenUsable === false) {
+        return { level: 'bad', label: '凭据不可读', detail: '需要重新登录' };
+      }
       if (a && (a.authValid === false || isIdentityExpired(a) || a.creditExpired)) {
         return { level: 'bad', label: '身份过期', detail: '需要重新登录' };
       }
@@ -20537,12 +26637,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         // 宿主名不能写死：CodeDaddy 的宿主是 CodeBuddy，文案里出现 WorkBuddy 会让
         // 刚安装的用户以为账号页坏了。顺带提示「账号互通」这条新装用户最常用的入口。
         list.appendChild(el('div', 'wbs-empty', '还没有备份账号。打开/登录一次 ' + (CAPS.clientName || 'WorkBuddy') +
-          ' 后会自动备份；也可以点右上角「账号互通」导入其他产品已登录的账号。'));
+          ' 后会自动备份；也可以点右上角账号互通导入其他产品已登录的账号。'));
         return;
       }
       state.accounts.forEach(function (a) {
         var isCur = state.current && a.uid === state.current.uid;
-        var ts = tokenState(a.tokenExpiresAt, a);
         var credits = a.credits;
         var card = el('div', 'wbs-card' + (isCur ? ' cur' : ''));
         card.setAttribute('data-uid', a.uid);
@@ -20554,28 +26653,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         // 认证备份损坏也允许点击切换：切换失败时回退到假退出登录页，方便重新登录修复。
         var expired = isIdentityExpired(a) || a.creditExpired;
         var needsRelogin = a.authValid === false;
-        var switchLabel = needsRelogin ? '切换并重新登录（认证备份无效）' : (expired ? '切换（可能需要重新登录）' : '切换');
+        var switchLabel = needsRelogin ? '切换并重新登录（认证备份无效）' : (expired ? '切换，可能需要重新登录' : '切换');
         var ops = (isCur
           ? ''
           : '<button class="wbs-icon-btn wbs-acc-switch" type="button" title="' + switchLabel + '" data-uid="' + escAttr(a.uid) + '" data-name="' + escAttr(accountDisplayName(a, state.mask)) + '" data-relogin="' + (needsRelogin ? '1' : '0') + '">' + SWITCH_SVG + '</button>' +
             '<button class="wbs-icon-btn wbs-del" type="button" title="删除" data-uid="' + escAttr(a.uid) + '" data-name="' + escAttr(accountDisplayName(a, state.mask)) + '">' + TRASH_SVG + '</button>');
         ops = '<div class="wbs-ops"' + (isCur ? ' hidden' : '') + '>' + ops + '</div>';
         // 国际版没有手机号：用 UIN（账号唯一数字标识）替代展示；国内版仍显示手机。
-        // UIN 与手机号共用同一标签和值间距，确保与“剩余”额度列对齐。
-        var isUinMode = !a.phone;
-        var idLbl = a.phone ? '手机' : (a.uin ? 'UIN' : '账号');
+        // 两种标签都放在摘要行的同一位置，靠 accountMetaCellsHtml 统一生成。
         var rawName = a.nickname || '(未命名)';
         var rawId = a.phone ? a.phone : (a.uin ? a.uin : '-');
         var nameVal = accountDisplayName(a, state.mask);
-        var idVal = accountDisplayId(a, state.mask);
+        var metaCells = accountMetaCellsHtml(a);
         card.innerHTML =
           '<div class="wbs-info">' +
           '<div class="wbs-row1"><div class="wbs-name-group"><button type="button" class="wbs-account-name" data-uid="' + escAttr(a.uid) + '" aria-label="查看或编辑账号备注" aria-haspopup="dialog" aria-controls="wbs-account-note-popover" aria-expanded="false"><span class="wbs-name">' + esc(nameVal) + '</span><span class="wbs-account-name-edit" aria-hidden="true">' + MODEL_EDIT_SVG + '</span></button>' + badge + dailyRingsHtml(a) + checkinBadge + healthBadgeHtml(a) + '</div>' + ops + '</div>' +
-          '<div class="wbs-meta wbs-secondary-row">' +
-          '<div class="wbs-mi wbs-phone-cell' + (isUinMode ? ' wbs-uin-cell' : '') + '"><span class="wbs-lbl">' + idLbl + '</span><span class="wbs-val">' + esc(idVal) + '</span></div>' +
-          '<div class="wbs-mi wbs-token-cell"><span class="wbs-lbl">有效期至</span><span class="wbs-val' + (ts.warn ? ' wbs-warn' : '') + '">' + esc(ts.label) + '</span></div>' +
-          '</div>' +
-          '<div class="wbs-credit-cell">' + creditBlockHtml(credits, a.creditSegments, a) + '</div>' +
+          '<div class="wbs-credit-cell">' + creditBlockHtml(credits, a.creditSegments, a, metaCells) + '</div>' +
           '</div>';
         list.appendChild(card);
       });
@@ -20597,7 +26690,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             }
             var relogin = !!(targetAccount && targetAccount.authValid === false);
             var needsLogin = relogin || !!(targetAccount && (isIdentityExpired(targetAccount) || targetAccount.creditExpired));
-            toast('再次点击确认切换为「' + btn.dataset.name + '」' +
+            toast('再次点击确认切换为 ' + btn.dataset.name + '' +
               (relogin ? '，该账号认证备份无效，将打开登录页重新登录' : needsLogin ? '，可能需要重新登录' : ''), false, root);
             clearTimeout(armedTimer);
             armedTimer = setBuildTimeout(function () {
@@ -20642,15 +26735,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               var sharedPoolError = sharedPoolResult && sharedPoolResult.enabled && sharedPoolResult.error;
               var switchError = automationError || sharedPoolError;
               var successText = sharedPoolResult && sharedPoolResult.enabled
-                ? '已切换为「' + (r.nickname || r.uid) + '」，会话已随账号转移'
-                : automationChanged ? '已切换为「' + (r.nickname || r.uid) + '」，已同步定时任务'
-                  : autoCopy && autoCopy.jobId ? '已切换为「' + (r.nickname || r.uid) + '」，正在同步已标记会话…'
-                    : '已切换为「' + (r.nickname || r.uid) + '」，开始领取积分…';
+                ? '已切换为 ' + (r.nickname || r.uid) + '，会话已随账号转移'
+                : automationChanged ? '已切换为 ' + (r.nickname || r.uid) + '，已同步定时任务'
+                  : autoCopy && autoCopy.jobId ? '已切换为 ' + (r.nickname || r.uid) + '，正在同步已标记会话…'
+                    : '已切换为 ' + (r.nickname || r.uid) + '，开始领取积分…';
               // 兜底文案优先用 daemon 返回的 hint：codebuddy 走原生会话替换，切换即时生效
               // （无需重启/刷新），"重启后生效"只适用于 WorkBuddy 文件替换且 CDP 刷新失败的场景。
               toast(
-                switchError ? '已切换为「' + (r.nickname || r.uid) + '」，' + switchError
-                  : r.reloaded ? successText : (r.hint || '已切换为「' + (r.nickname || r.uid) + '」，重启后生效'),
+                switchError ? '已切换为 ' + (r.nickname || r.uid) + '，' + switchError
+                  : r.reloaded ? successText : (r.hint || '已切换为 ' + (r.nickname || r.uid) + '，重启后生效'),
                 !!switchError,
                 root
               );
@@ -20665,7 +26758,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               }
               // 认证备份无效时切换必然失败：改用假退出打开登录页，让用户重新登录修复备份。
               return api('/api/logout', { method: 'POST' }).then(function () {
-                toast('认证备份无效，已退出当前账号并打开登录页，请重新登录「' + btn.dataset.name + '」', false, root);
+                toast('认证备份无效，已退出当前账号并打开登录页，请重新登录 ' + btn.dataset.name + '', false, root);
               }).catch(function (logoutError) {
                 toast('重新登录失败: ' + (logoutError.message || logoutError), true, root);
               });
@@ -20682,7 +26775,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             armed = true;
             btn.classList.add('armed');
             btn.setAttribute('title', '确认永久删除');
-            toast('将永久删除「' + btn.dataset.name + '」的本地备份，不可恢复', true, root);
+            toast('将永久删除 ' + btn.dataset.name + '的本地备份，不可恢复', true, root);
             setBuildTimeout(function () {
               armed = false;
               btn.classList.remove('armed');
@@ -20697,7 +26790,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             body: JSON.stringify({ uid: btn.dataset.uid }),
           })
             .then(function () {
-              toast('已永久删除「' + btn.dataset.name + '」的备份', false, root);
+              toast('已永久删除 ' + btn.dataset.name + '的备份', false, root);
               refresh();
             })
             .catch(function (e) { toast('删除失败: ' + e.message, true, root); })
@@ -20715,16 +26808,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return /\d{2,4}\*{2,}\d{2,4}/.test(String(value == null ? '' : value).trim());
     }
 
-    // WorkBuddy may already redact the nickname/phone before it reaches the
-    // backup file. In clear mode there is no original value to reveal, so use
-    // an account-local stable identifier instead of showing the redaction as
-    // if WorkDaddy's own mask were still enabled.
+    // 卡片标题就是「账号备注」：备注优先，没有备注时显示手机号。
+    // 昵称是 WorkBuddy 自带的展示名，可能为空、被官方脱敏，或者几个账号同名，
+    // 只作为没有手机号（国际版）时的兜底，避免标题变成一串看不出是谁的 uid。
     function accountDisplayName(account, masked) {
       account = account || {};
+      var note = String(account.note || '').trim();
       var nickname = String(account.nickname || '').trim();
-      if (masked) return maskAccountName(nickname || account.uid || '(未命名)');
-      if (!looksOfficiallyMasked(nickname)) return nickname || account.uid || '(未命名)';
-      return String(account.note || account.phone || account.uid || nickname || '(未命名)');
+      var phone = String(account.phone || '').trim();
+      var label = note || phone || (looksOfficiallyMasked(nickname) ? '' : nickname) ||
+        String(account.uin || '').trim() || String(account.uid || '').trim() || '(未命名)';
+      if (!masked) return label;
+      // 手机号按账号规则脱敏（155****3520）；备注/昵称仍按姓名规则脱敏。
+      return /^\d{6,}$/.test(label) ? maskAccountId(label) : maskAccountName(label);
     }
 
     function accountDisplayId(account, masked) {
@@ -20808,7 +26904,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           // idempotent official endpoint for the current account only, then
           // patch that card in place. An enabled check-in task owns the ordered
           // queue; do not let this current-account request jump ahead of it.
-          if (!WBS_PROFILE_IS_AI && CAPS.checkin !== false && !data.checkinAutomationEnabled && data.current && data.current.uid) {
+          if (CAPS.checkin !== false && !data.checkinAutomationEnabled && data.current && data.current.uid) {
             api('/api/accounts/checkin-sync', {
               method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
             }).then(function (sync) {
@@ -20910,7 +27006,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var expiryCopy = Number.isFinite(Number(candidate.expiresAt))
         ? ('，有 <b>' + esc(fmtCredits(candidate.remaining)) + '</b> 积分将在 <b>' + esc(formatRotationDuration(candidate.expiresAt)) + '</b> 内过期')
         : '，当前有可用积分';
-      var copy = '检测到积分到期时间最临近的账号「' + esc(candidate.nickname || '未命名账号') + '」' + expiryCopy;
+      var copy = '检测到积分到期时间最临近的账号 ' + esc(candidate.nickname || '未命名账号') + '' + expiryCopy;
       node.innerHTML = '<div class="wbs-credit-rotation-title">' + title + '</div>' +
         '<div class="wbs-credit-rotation-copy">' + copy + '</div>' +
         '<div class="wbs-credit-rotation-actions"><button type="button" class="wbs-credit-rotation-switch">切换到此账号</button>' +
@@ -20966,7 +27062,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         api('/api/switch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uid: candidate.uid, reload: true, currentConversationId: currentConversationId || '' }) })
           .then(function (result) {
             closeRotationNotice();
-            toast('已切换为「' + (result.nickname || candidate.nickname || candidate.uid) + '」', false, root);
+            toast('已切换为 ' + (result.nickname || candidate.nickname || candidate.uid) + '', false, root);
             setBuildTimeout(refresh, 1200);
           })
           .catch(function (error) {
@@ -21129,7 +27225,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           window.__wbsSmartRotationSuppressAutoContinue = false;
           closeRotationNotice();
           var name = (result && result.nickname) || candidate.nickname || candidate.uid;
-          toast('已自动切换为「' + name + '」', false, root);
+          toast('已自动切换为 ' + name + '', false, root);
           setBuildTimeout(refresh, 1200);
         });
       }).catch(function (error) {
@@ -21180,7 +27276,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (cell) {
           // 不再整格隐藏/清空：过期时由 creditBlockHtml 展示「登录身份过期」诊断文案
           cell.classList.remove('wbs-credit-hidden');
-          cell.innerHTML = creditBlockHtml(account.credits, account.creditSegments, account);
+          cell.innerHTML = creditBlockHtml(account.credits, account.creditSegments, account, accountMetaCellsHtml(account));
           var switchBtn = cards[i].querySelector('.wbs-acc-switch');
           if (switchBtn) switchBtn.style.display = '';
         }
@@ -21190,13 +27286,56 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     // Completion events update existing rows without replacing the account list or scroll position.
     var accountRefreshPending = false;
+    var accountCreditRefreshPromise = null;
+    var lastAccountCreditRefreshAt = 0;
+    // 官方积分只在打开面板时查一次会长期停留在旧值；消息完成或限流记录变化后
+    // 对当前账号补一次官方查询，限流徽标与积分卡片随即更新。
+    function refreshCurrentAccountCredits() {
+      if (!alive || !state.open || !state.current || !state.current.uid) return Promise.resolve();
+      if (accountCreditRefreshPromise) return accountCreditRefreshPromise;
+      var now = Date.now();
+      if (now - lastAccountCreditRefreshAt < 5000) return Promise.resolve();
+      lastAccountCreditRefreshAt = now;
+      var uid = state.current.uid;
+      accountCreditRefreshPromise = api('/api/credits', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid: uid })
+      }).then(function (result) {
+        if (!alive || !state.open) return;
+        for (var i = 0; i < state.accounts.length; i++) {
+          var account = state.accounts[i];
+          if (account.uid !== uid) continue;
+          if (typeof result.credits === 'number' && isFinite(result.credits)) account.credits = result.credits;
+          account.creditUnlimited = !!result.unlimited;
+          if (Array.isArray(result.segments)) account.creditSegments = result.segments;
+          account.creditExpired = false;
+          account.creditsStale = false;
+          account.creditsFetchedAt = Date.now();
+          if (state.current && String(state.current.uid) === String(uid)) {
+            state.current.credits = account.credits;
+            state.current.creditUnlimited = account.creditUnlimited;
+            state.current.creditSegments = account.creditSegments;
+          }
+          updateCreditCell(uid, account.credits, account.creditSegments);
+          updateCreditSummaryFromAccounts();
+          syncSmartRotationSuppression();
+          break;
+        }
+      }).catch(function () {}).then(function () { accountCreditRefreshPromise = null; });
+      return accountCreditRefreshPromise;
+    }
     listen(window, 'workdaddy:accounts-updated', function () {
       if (!alive || !state.open || accountRefreshPending) return;
       accountRefreshPending = true;
       setBuildTimeout(function () {
         accountRefreshPending = false;
         if (!state.open) return;
-        api('/api/accounts').then(function (data) { if (alive && state.open) updateCheckinCells(data.accounts || []); }).catch(function () {});
+        api('/api/accounts').then(function (data) {
+          if (!alive || !state.open) return;
+          updateCheckinCells(data.accounts || []);
+          return refreshCurrentAccountCredits();
+        }).catch(function () {});
       }, 150);
     });
 
@@ -21331,6 +27470,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         account.creditSegments = Array.isArray(result.segments) ? result.segments : [];
         account.creditUnlimited = !!result.unlimited;
         account.creditExpired = false;
+        account.creditsStale = false;
+        account.creditsFetchedAt = Date.now();
         if (Object.prototype.hasOwnProperty.call(result, 'todayUsage')) account.todayUsage = result.todayUsage;
         updateCreditCell(uid, account.credits, account.creditSegments);
         updateCreditSummaryFromAccounts();
@@ -21400,6 +27541,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 state.accounts[i].creditSegments = segments;
                 state.accounts[i].creditUnlimited = unlimited;
                 state.accounts[i].creditExpired = false;
+                state.accounts[i].creditsStale = false;
+                state.accounts[i].creditsFetchedAt = Date.now();
                 if (hasTodayUsage) state.accounts[i].todayUsage = r.todayUsage;
                 break;
               }
@@ -21448,7 +27591,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (state.accounts[j].uid === uid) { account = state.accounts[j]; break; }
       }
       elCredit.classList.remove('wbs-credit-hidden');
-      elCredit.innerHTML = creditBlockHtml(credits, segments || [], account);
+      elCredit.innerHTML = creditBlockHtml(credits, segments || [], account, accountMetaCellsHtml(account));
       updateHealthBadgeForCard(card, account);
       var cellSwitch = card.querySelector('.wbs-acc-switch');
       if (cellSwitch) cellSwitch.style.display = '';
@@ -21469,6 +27612,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       get sendInfo() { var s = findSendButton(); if (!s) return null; var r = s.getBoundingClientRect(); return { x: Math.round(r.x), y: Math.round(r.y), cls: (s.className || '').toString(), dis: !!s.disabled, ariaDis: s.getAttribute('aria-disabled') || '' }; },
       get composerInfo() { var e = findComposer(); if (!e) return null; return { tag: e.tagName, cls: (e.className || '').toString().slice(0, 80), textLen: (e.innerText || e.textContent || '').length }; },
       get sessionHealth() { return { sessionId: sessionHealth.sessionId, observed: sessionHealth.observed, result: sessionHealth.result }; },
+      // 会话用量链路的节流计数：正常 / 低负载 / 后台三种情况下的真实执行次数。
+      get usagePerf() { return conversationUsage.perf; },
     };
     var debugPanel = document.createElement('div');
     debugPanel.id = 'wbs-debug-panel';
@@ -21623,6 +27768,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         return WBS_COMPAT.findConversationControllers(document);
       },
       record: acRecordModelRateLimit,
+      recordSuccess: acClearModelRateLimit,
       setInterval: setBuildInterval,
       clearInterval: function (timer) { clearInterval(timer); },
     });
@@ -21659,9 +27805,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     } catch (e) {}
 
     // 每次 WorkDaddy 启动（面板注入）都检查一次更新；结果通过关于页红点和更新卡片提示。
+    // 非强制请求会命中 daemon 的 6 小时缓存，客户端频繁重启不会反复打 GitHub API。
     setBuildTimeout(function () {
       if (!lifecycle.alive()) return;
-      try { checkForUpdate(true); } catch (_) {}
+      try { checkForUpdate(false); } catch (_) {}
     }, 1500);
 
     return { destroy: lifecycle.destroy, alive: lifecycle.alive };
@@ -21719,46 +27866,255 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-root{position:fixed;right:22px;bottom:22px;z-index:2147483647;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;font-size:13px;color:var(--wb-color-text-primary,#1f1f1f);-webkit-font-smoothing:antialiased}',
     '.wbs-root,.wbs-status-popover,.wbs-credit-summary-popover,#wbs-token-stats-modal{--wbs-primary:#22c55e;--wbs-primary-rgb:34,197,94;--wbs-primary-ink:#22c55e;--wbs-primary-soft:rgba(34,197,94,.09);--wbs-primary-soft-hover:rgba(34,197,94,.14);--wbs-series-2:#2563eb;--wbs-series-3:#d2760f;--wbs-series-4:#c026d3;--wbs-series-5:#0d9488;--wbs-series-6:#dc2626;--wbs-series-7:#7c3aed;--wbs-series-8:#7a9c1e;--wbs-series-9:#0891b2;--wbs-series-10:#7c2d12;--wbs-series-11:#db2777;--wbs-series-12:#57534e}',
     'html[data-wbs-theme-id="dark"] .wbs-root,html[data-wbs-theme-id="dark"] .wbs-status-popover,html[data-wbs-theme-id="dark"] .wbs-credit-summary-popover,html[data-wbs-theme-id="dark"] #wbs-token-stats-modal,html[data-wbs-theme-id="cyber-purple"] .wbs-root,html[data-wbs-theme-id="cyber-purple"] .wbs-status-popover,html[data-wbs-theme-id="cyber-purple"] .wbs-credit-summary-popover,html[data-wbs-theme-id="cyber-purple"] #wbs-token-stats-modal,html[data-wbs-theme-id="nebula"] .wbs-root,html[data-wbs-theme-id="nebula"] .wbs-status-popover,html[data-wbs-theme-id="nebula"] .wbs-credit-summary-popover,html[data-wbs-theme-id="nebula"] #wbs-token-stats-modal,:is(html[data-theme="dark"],html.cb-dark,body[data-vscode-theme-name*="dark" i]) .wbs-root,:is(html[data-theme="dark"],html.cb-dark,body[data-vscode-theme-name*="dark" i]) .wbs-status-popover,:is(html[data-theme="dark"],html.cb-dark,body[data-vscode-theme-name*="dark" i]) .wbs-credit-summary-popover,:is(html[data-theme="dark"],html.cb-dark,body[data-vscode-theme-name*="dark" i]) #wbs-token-stats-modal{--wbs-primary:#7f77dd;--wbs-primary-rgb:127,119,221;--wbs-primary-ink:#7f77dd;--wbs-primary-soft:rgba(127,119,221,.12);--wbs-primary-soft-hover:rgba(127,119,221,.18);--wbs-series-2:#62a8ff;--wbs-series-3:#f0a347;--wbs-series-4:#d959e8;--wbs-series-5:#3ff3e3;--wbs-series-6:#e64c4c;--wbs-series-7:#9a63f7;--wbs-series-8:#b6de5a;--wbs-series-9:#38d4fa;--wbs-series-10:#c9805c;--wbs-series-11:#f071a8;--wbs-series-12:#9f9a93}',
-    '.wbs-session-usage-summary{position:fixed;z-index:20;display:flex;align-items:center;justify-content:flex-start;gap:10px;box-sizing:border-box;min-height:37px;padding:3px 0 2px;border:0;border-radius:0;background:transparent;color:var(--wb-color-text-primary,#1f1f1f);font-size:14px;font-weight:400;line-height:18px;outline:none;cursor:pointer}',
-    '.wbs-session-usage-summary:hover,.wbs-session-usage-summary:focus-visible{background:transparent}',
-    '.wbs-session-usage-summary.is-hidden{visibility:hidden;opacity:0;pointer-events:none}',
-    '.wbs-session-usage-main{display:flex;align-items:center;justify-content:flex-start;gap:9px;min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;text-align:left;white-space:nowrap;color:var(--wb-color-text-secondary,#68686d);opacity:1}',
-    '.wbs-session-usage-copy{display:inline-flex;align-items:center;justify-content:flex-start;gap:6px;width:auto;min-width:34px;height:30px;box-sizing:border-box;overflow:hidden;padding:0 9px;border:0;border-radius:0;background:transparent;color:var(--wb-color-text-primary,#1d1d1f);font:inherit;font-size:11px;line-height:1;cursor:pointer;box-shadow:none;transition:border-radius .2s ease,background .15s ease,box-shadow .15s ease;white-space:nowrap}',
-    '.wbs-session-usage-copy:hover,.wbs-session-usage-copy:focus-visible{border-radius:999px;background:var(--wb-bg-hover,#f2f2f7);color:var(--wb-color-text-primary,#1d1d1f);box-shadow:0 2px 8px rgba(0,0,0,.12)}',
-    '.wbs-session-usage-copy-icon{display:inline-flex;align-items:center;justify-content:center;width:16px;height:28px;flex:0 0 16px}',
-    '.wbs-session-usage-copy-icon svg{display:block;width:16px;height:16px;flex:0 0 16px}',
+    // 浮层与汇总卡不在 .wbs-root 里，必须自己带上配色变量，否则图例圆点与堆叠段会透明。
+    // 视觉令牌集中在这里，宿主主题只覆盖颜色，不重复覆盖布局与动效。
+    '.wbs-session-usage-popover{--wbs-primary:#22c55e;--wbs-primary-rgb:34,197,94;--wbs-series-1:#4c1d95;--wbs-series-2:#5b21b6;--wbs-series-3:#6d28d9;--wbs-series-4:#7c3aed;--wbs-series-5:#8b5cf6;--wbs-cat-1:#2563eb;--wbs-cat-2:#d2760f;--wbs-cat-3:#16a34a;--wbs-cat-4:#7c3aed;--wbs-cat-5:#db2777;--wbs-usage-surface:var(--wb-bg-popover,#fff);--wbs-usage-surface-raised:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 4%,transparent);--wbs-usage-border:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 10%,transparent);--wbs-usage-border-subtle:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 7%,transparent);--wbs-usage-text:var(--wb-color-text-primary,#1f1f1f);--wbs-usage-text-secondary:var(--wb-color-text-secondary,#5f6368);--wbs-usage-text-tertiary:var(--wb-icon-tertiary,#969aa3);--wbs-usage-success:#22c55e;--wbs-usage-warning:#d4940a;--wbs-usage-danger:#e24b4a;--wbs-usage-radius-summary:12px;--wbs-usage-radius-panel:16px;--wbs-usage-radius-inner:10px;--wbs-usage-shadow-summary:0 4px 18px rgba(20,24,32,.10);--wbs-usage-shadow-panel:0 1px 3px rgba(0,0,0,.05),0 14px 36px -14px rgba(0,0,0,.38);--wbs-usage-duration-fast:120ms;--wbs-usage-duration-base:180ms;--wbs-usage-duration-exit:140ms;--wbs-usage-duration-progress:220ms;--wbs-usage-ease:cubic-bezier(.2,.8,.2,1);--wbs-usage-progress-height:4px;--wbs-usage-hero-progress-height:5px;--wbs-slider-size:24px}',
+    ':is(html[data-wbs-theme-id="dark"],html[data-wbs-theme-id="cyber-purple"],html[data-wbs-theme-id="nebula"],html[data-theme="dark"],html.cb-dark,body[data-vscode-theme-name*="dark" i]) .wbs-session-usage-popover{--wbs-primary:#7f77dd;--wbs-primary-rgb:127,119,221;--wbs-series-1:#c4b5fd;--wbs-series-2:#a78bfa;--wbs-series-3:#8b5cf6;--wbs-series-4:#7c3aed;--wbs-series-5:#6d28d9;--wbs-cat-1:#62a8ff;--wbs-cat-2:#f0a347;--wbs-cat-3:#4ade80;--wbs-cat-4:#a78bfa;--wbs-cat-5:#f472b6;--wbs-usage-surface:#202126;--wbs-usage-surface-raised:rgba(255,255,255,.065);--wbs-usage-border:rgba(255,255,255,.14);--wbs-usage-border-subtle:rgba(255,255,255,.09);--wbs-usage-text:#f2f3f5;--wbs-usage-text-secondary:#b7bbc5;--wbs-usage-text-tertiary:#8d909a;--wbs-usage-shadow-summary:0 4px 18px rgba(0,0,0,.32);--wbs-usage-shadow-panel:0 2px 4px rgba(0,0,0,.2),0 18px 40px -12px rgba(0,0,0,.5)}',
+    // 机器人入口：贴在输入工具条「上下文」左侧，28px 圆形命中区，生成中右上角脉冲。
+    '.wbs-usage-launcher{position:relative;z-index:1;display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;flex:0 0 30px;margin:0 2px;padding:0;border:0;border-radius:9px;background:transparent;color:var(--wb-icon-secondary,#6b7280);vertical-align:middle;visibility:visible;opacity:1;cursor:pointer;isolation:isolate;transition:background var(--wbs-usage-duration-fast) var(--wbs-usage-ease),color var(--wbs-usage-duration-fast) var(--wbs-usage-ease),transform var(--wbs-usage-duration-fast) var(--wbs-usage-ease)}',
+    '.wbs-usage-launcher[hidden]{display:none}',
+    '.wbs-usage-launcher:hover,.wbs-usage-launcher:focus-visible{background:color-mix(in srgb,var(--wbs-primary,#8b5cf6) 12%,transparent);color:var(--wbs-primary,#8b5cf6)}',
+    '.wbs-usage-launcher:active{transform:scale(.94)}',
+    '.wbs-usage-launcher:focus-visible{outline:2px solid color-mix(in srgb,var(--wbs-primary,#8b5cf6) 62%,transparent);outline-offset:2px}',
+    '.wbs-usage-launcher svg{display:block;width:17px;height:17px}',
+
+    // 深色下也必须跟主题强调色走：这两条在历史版本里写死了紫色（#c4b5fd / rgba(139,92,246)），
+    // 而它们的特异性压过 daddy-ui.css，切到 codex 等主题后只有「深色 + 悬浮」露出紫底。
+    'html.cb-dark .wbs-usage-launcher,html[data-theme="dark"] .wbs-usage-launcher,body[data-vscode-theme-name*="dark" i] .wbs-usage-launcher{color:color-mix(in srgb,var(--wbs-usage-accent,var(--wb-icon-secondary,rgba(255,255,255,.72))) 84%,var(--wb-color-text-primary,#f2f3f5))}',
+    'html.cb-dark .wbs-usage-launcher:hover,html[data-theme="dark"] .wbs-usage-launcher:hover,body[data-vscode-theme-name*="dark" i] .wbs-usage-launcher:hover{color:var(--wbs-usage-accent,var(--wb-primary,#8b5cf6));background:color-mix(in srgb,var(--wbs-usage-accent,var(--wb-primary,#8b5cf6)) 18%,transparent)}',
+    '.wbs-session-usage-copy{display:inline-flex;align-items:center;justify-content:center;flex:0 0 28px;width:28px;height:28px;box-sizing:border-box;overflow:hidden;padding:0;border:0;border-radius:8px;background:transparent;color:var(--wbs-usage-text-tertiary);font:inherit;font-size:12px;line-height:1;cursor:pointer;box-shadow:none;transition:background var(--wbs-usage-duration-fast) var(--wbs-usage-ease),color var(--wbs-usage-duration-fast) var(--wbs-usage-ease)}',
+    '.wbs-session-usage-copy:hover,.wbs-session-usage-copy:focus-visible{background:var(--wb-bg-hover,#f2f2f7);color:var(--wb-color-text-primary,#1d1d1f)}',
+    '.wbs-session-usage-copy-icon{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:0 0 14px}',
+    '.wbs-session-usage-copy-icon svg{display:block;width:14px;height:14px;flex:0 0 14px}',
     '.wbs-session-usage-copy-glyph{opacity:1;transition:opacity .12s ease,transform .18s ease}',
     '.wbs-session-usage-copy-icon .wbs-session-usage-check-glyph{display:none;opacity:0;transform:scale(.55)}',
-    '.wbs-session-usage-copy-label{display:block;box-sizing:border-box;width:auto;max-width:0;overflow:hidden;padding:0;opacity:0;text-align:left;font-size:12px;font-weight:500;transition:max-width .2s ease,opacity .15s ease}',
-    '.wbs-session-usage-copy:hover .wbs-session-usage-copy-label,.wbs-session-usage-copy:focus-visible .wbs-session-usage-copy-label{max-width:72px;opacity:1}',
+    '.wbs-session-usage-copy-label{display:none}',
     '.wbs-session-usage-copy:focus-visible{outline:2px solid color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 50%,transparent);outline-offset:2px}',
     '.wbs-session-usage-copy:disabled{opacity:.58;cursor:wait}',
     '.wbs-session-usage-copy.is-copied .wbs-session-usage-copy-glyph{display:none}.wbs-session-usage-copy.is-copied .wbs-session-usage-check-glyph{display:block;opacity:1;transform:scale(1);animation:wbs-session-copy-check .24s ease-out}.wbs-session-usage-copy.is-copied .wbs-session-usage-check-glyph path{stroke-dasharray:24;stroke-dashoffset:24;animation:wbs-session-copy-check-draw .3s ease-out .02s forwards}.wbs-session-usage-copy.is-copied{color:var(--wb-color-text-primary,#1f1f1f)}',
     '@keyframes wbs-session-copy-check{from{opacity:0;transform:scale(.55)}to{opacity:1;transform:scale(1)}}',
     '@keyframes wbs-session-copy-check-draw{from{stroke-dashoffset:24}to{stroke-dashoffset:0}}',
-    '.wbs-session-usage-label{flex:0 0 auto;color:var(--wb-color-text-secondary,#5f6368);font-weight:400}',
-    '.wbs-session-usage-number{flex:0 0 auto;color:var(--wb-color-text-primary,#1d1d1f);font-variant-numeric:tabular-nums;font-weight:500}',
-    '.wbs-session-usage-separator{flex:0 0 auto;color:var(--wb-icon-tertiary,#969aa3)}',
-    '.wbs-session-usage-models{min-width:0;overflow:hidden;color:var(--wb-color-text-secondary,#5f6368);text-overflow:ellipsis;white-space:nowrap}',
+    // 数据瓦片：本轮 / 平均速度与会话统计共用一套排版，标签在上、数值在下。
+    '.wbs-session-usage-stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:12px;padding-top:12px;border-top:1px solid var(--wbs-usage-border-subtle)}',
+    '.wbs-session-usage-stats[hidden]{display:none}',
+    '.wbs-session-usage-stats .wbs-usage-metric{grid-column:1/-1}',
+    '.wbs-usage-tile{display:flex;flex-direction:column;gap:3px;min-width:0;padding:8px 10px;border-radius:10px;background:var(--wbs-usage-surface-raised)}',
+    '.wbs-usage-tile[hidden]{display:none}',
+    '.wbs-usage-tile-label{font-size:12px;line-height:15px;color:var(--wbs-usage-text-tertiary)}',
+    '.wbs-usage-tile-value{font-size:15px;line-height:20px;font-weight:650;font-variant-numeric:tabular-nums;color:var(--wbs-usage-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.wbs-session-usage-copy.is-copied .wbs-session-usage-copy-glyph{display:none}.wbs-session-usage-copy.is-copied .wbs-session-usage-check-glyph{display:block;opacity:1;transform:scale(1);animation:wbs-session-copy-check .24s ease-out}.wbs-session-usage-copy.is-copied .wbs-session-usage-check-glyph path{stroke-dasharray:24;stroke-dashoffset:24;animation:wbs-session-copy-check-draw .3s ease-out .02s forwards}.wbs-session-usage-copy.is-copied{color:var(--wb-color-text-primary,#1f1f1f)}',
+    '@keyframes wbs-session-copy-check{from{opacity:0;transform:scale(.55)}to{opacity:1;transform:scale(1)}}',
+    '@keyframes wbs-session-copy-check-draw{from{stroke-dashoffset:24}to{stroke-dashoffset:0}}',
     '.wbs-session-usage-loading{color:var(--wb-icon-secondary,#667085);font-weight:400}',
-    '.wbs-session-usage-popover{position:fixed;z-index:21;width:min(390px,calc(100vw - 16px));box-sizing:border-box;padding:10px 12px;border:0;border-radius:8px;background:color-mix(in srgb,var(--wb-bg-popover,#fff) 90%,transparent);color:var(--wb-color-text-primary,#1f1f1f);box-shadow:0 6px 18px rgba(20,24,32,.16);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);opacity:0;pointer-events:none;transform:translateY(4px);transition:opacity .14s ease,transform .14s ease}',
-    '.wbs-session-usage-popover.is-visible{opacity:1;pointer-events:auto;transform:translateY(0)}',
-    '.wbs-session-usage-detail-title-row{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0}',
-    '.wbs-session-usage-detail-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;font-weight:700;line-height:1.4}',
-    '.wbs-session-usage-detail-total{flex:0 0 auto;margin-top:0;color:var(--wb-color-text-secondary,#5f6368);font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}',
-    '.wbs-session-usage-detail-note{margin-top:6px;color:var(--wb-icon-tertiary,#969aa3);font-size:10px;line-height:1.4;opacity:.72}',
-    '.wbs-session-usage-detail-head,.wbs-session-usage-detail-row{display:grid;grid-template-columns:minmax(0,1fr) 42px 58px 48px;gap:7px;align-items:center}',
+    '.wbs-session-usage-popover{position:fixed;z-index:2147483000;box-sizing:border-box;padding:12px;border:1px solid var(--wbs-usage-border);border-radius:var(--wbs-usage-radius-panel);background:color-mix(in srgb,var(--wbs-usage-surface) 94%,transparent);color:var(--wbs-usage-text);font:inherit;font-size:12px;line-height:1.45;box-shadow:var(--wbs-usage-shadow-panel);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);overflow:hidden;overscroll-behavior:contain;transform-origin:var(--wbs-usage-transform-origin,50% 100%);animation:wbs-usage-pop-in var(--wbs-usage-duration-base) var(--wbs-usage-ease);transition:border-color .2s ease,box-shadow .2s ease,background-color .2s ease}',
+    '.wbs-session-usage-popover[hidden]{display:none}',
+    '.wbs-session-usage-popover.is-dragging{transition:none!important;will-change:left,top}',
+    '.wbs-session-usage-popover.is-resizing{transition:none!important}',
+    // 拖拽/调宽结束后兜底禁用动画：防止任何后续样式让浮层在松手后重播位移。
+    '.wbs-session-usage-popover.no-pop-anim{animation:none!important}',
+    '.wbs-session-usage-popover.is-dragging .wbs-session-usage-detail-title-row{cursor:grabbing}',
+    '.wbs-session-usage-popover.is-closing{pointer-events:none;animation:wbs-usage-pop-out var(--wbs-usage-duration-exit) var(--wbs-usage-ease) forwards}',
+    // 入场只淡入、不做位移缩放：动画期间可见位置必须等于布局位置，否则按下拖动会瞬移。
+    '@keyframes wbs-usage-pop-in{from{opacity:0}to{opacity:1}}',
+    '@keyframes wbs-usage-pop-out{from{opacity:1;transform:translateY(0) scale(1)}to{opacity:0;transform:translateY(4px) scale(.99)}}',
+    '.wbs-session-usage-detail-title-row{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none}',
+    '.wbs-session-usage-detail-title-row:active{cursor:grabbing}',
+    '.wbs-session-usage-detail-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15px;font-weight:700;line-height:1.4;letter-spacing:-.2px}',
+    '.wbs-session-usage-detail-head,.wbs-session-usage-detail-row{display:grid;grid-template-columns:18px minmax(0,1fr) 46px 58px 48px;gap:7px;align-items:center}',
+    '.wbs-session-usage-detail-head[hidden],.wbs-session-usage-detail-body[hidden]{display:none}',
     '.wbs-session-usage-detail-head{margin-top:10px;padding:6px 0;border-top:1px solid var(--wb-border-subtle,#eee);border-bottom:1px solid var(--wb-border-subtle,#eee);color:var(--wb-color-text-secondary,#5f6368);font-size:12px}',
     '.wbs-session-usage-detail-head span,.wbs-session-usage-detail-row span{text-align:left}',
     '.wbs-session-usage-detail-row{min-height:32px;border-bottom:1px solid var(--wb-border-subtle,#eee);color:var(--wb-color-text-secondary,#5f6368);font-size:12px;font-variant-numeric:tabular-nums}',
     '.wbs-session-usage-detail-row:last-child{border-bottom:0}',
     '.wbs-session-usage-model{min-width:0;overflow:hidden;color:var(--wb-color-text-primary,#1f1f1f);text-overflow:ellipsis;white-space:nowrap}',
     '.wbs-session-usage-empty{padding:10px 0;color:var(--wb-color-text-secondary,#5f6368);font-size:12px}',
-    '.wbs-session-usage-spacer{display:block;width:100%;height:28px;min-height:28px;pointer-events:none;visibility:hidden}',
-    'html.cb-dark .wbs-session-usage-summary,html[data-theme="dark"] .wbs-session-usage-summary,body[data-vscode-theme-name*="dark" i] .wbs-session-usage-summary{background:transparent;color:var(--wb-color-text-primary,#f2f3f5)}html.cb-dark .wbs-session-usage-main,html[data-theme="dark"] .wbs-session-usage-main,body[data-vscode-theme-name*="dark" i] .wbs-session-usage-main{color:var(--wb-color-text-secondary,#b7bbc5)}html.cb-dark .wbs-session-usage-copy,html[data-theme="dark"] .wbs-session-usage-copy,body[data-vscode-theme-name*="dark" i] .wbs-session-usage-copy{border:0;background:transparent;color:var(--wb-color-text-primary,#f2f3f5);box-shadow:none}html.cb-dark .wbs-session-usage-copy:hover,html[data-theme="dark"] .wbs-session-usage-copy:hover,body[data-vscode-theme-name*="dark" i] .wbs-session-usage-copy:hover{background:var(--wb-bg-hover,#34363b);color:var(--wb-color-text-primary,#f2f3f5);box-shadow:0 2px 8px rgba(0,0,0,.25)}',
+    'html.cb-dark .wbs-session-usage-copy,html[data-theme="dark"] .wbs-session-usage-copy,body[data-vscode-theme-name*="dark" i] .wbs-session-usage-copy{border:0;background:transparent;color:var(--wb-color-text-primary,#f2f3f5);box-shadow:none}html.cb-dark .wbs-session-usage-copy:hover,html[data-theme="dark"] .wbs-session-usage-copy:hover,body[data-vscode-theme-name*="dark" i] .wbs-session-usage-copy:hover{background:var(--wb-bg-hover,#34363b);color:var(--wb-color-text-primary,#f2f3f5);box-shadow:0 2px 8px rgba(0,0,0,.25)}',
     'html.cb-dark .wbs-session-usage-popover,html[data-theme="dark"] .wbs-session-usage-popover,body[data-vscode-theme-name*="dark" i] .wbs-session-usage-popover{background:color-mix(in srgb,var(--wb-bg-popover,#202126) 92%,transparent);color:var(--wb-color-text-primary,#f2f3f5);box-shadow:0 8px 22px rgba(0,0,0,.32)}',
     'html[data-wbs-theme-id="nebula"] .wbs-session-usage-copy:hover,html[data-wbs-theme-id="nebula"] .wbs-session-usage-copy:focus-visible{background:color-mix(in srgb,var(--wb-bg-popover,#1a1729) 88%,transparent);color:var(--wb-color-text-primary,#e8e5ff);box-shadow:0 3px 12px rgba(0,0,0,.32);backdrop-filter:blur(12px) saturate(1.12);-webkit-backdrop-filter:blur(12px) saturate(1.12)}',
-    '@media(max-width:620px){.wbs-session-usage-summary{padding-left:0;padding-right:0}.wbs-session-usage-main{gap:9px}.wbs-session-usage-popover{width:calc(100vw - 16px)}}',
+    '.wbs-session-usage-context{flex:0 0 auto;font-variant-numeric:tabular-nums;font-weight:600}',
+    '.wbs-session-usage-context.is-ok{color:var(--wbs-usage-success)}.wbs-session-usage-context.is-warn{color:var(--wbs-usage-warning)}.wbs-session-usage-context.is-crit{color:var(--wbs-usage-danger)}',
+    '.wbs-session-usage-chip{flex:0 0 auto;font-variant-numeric:tabular-nums;font-weight:500}',
+    '.wbs-session-usage-chip.is-ok{color:var(--wbs-usage-success)}.wbs-session-usage-chip.is-warn{color:var(--wbs-usage-warning)}.wbs-session-usage-chip.is-crit{color:var(--wbs-usage-danger)}',
+    '.wbs-session-usage-chip.is-unreported{color:var(--wbs-usage-text-tertiary);font-weight:400}',
+    '.wbs-session-usage-hero{display:flex;flex-direction:column;gap:8px;margin-top:10px}',
+    '.wbs-session-usage-hero-label{color:var(--wbs-usage-text-secondary);font-size:12px;font-weight:600;line-height:1.4;letter-spacing:.01em}',
+    '.wbs-session-usage-hero[hidden]{display:none}',
+    '.wbs-session-usage-hero-head{display:flex;align-items:flex-end;justify-content:space-between;gap:10px;min-width:0}',
+    '.wbs-session-usage-hero-pct{flex:0 0 auto;font-size:28px;font-weight:700;line-height:1.05;letter-spacing:-1px;font-variant-numeric:tabular-nums;color:var(--wbs-usage-text)}',
+    '.wbs-session-usage-hero.is-warn .wbs-session-usage-hero-pct{color:var(--wbs-usage-warning)}.wbs-session-usage-hero.is-crit .wbs-session-usage-hero-pct{color:var(--wbs-usage-danger)}',
+    '.wbs-session-usage-hero-meta{display:flex;flex-direction:column;align-items:flex-end;gap:1px;min-width:0;padding-top:4px}',
+    '.wbs-session-usage-hero-used{max-width:100%;overflow:hidden;color:var(--wbs-usage-text-secondary);font-size:12px;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}',
+    '.wbs-session-usage-hero-limit{max-width:100%;overflow:hidden;color:var(--wbs-usage-text-tertiary);font-size:12px;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}',
+    '.wbs-session-usage-hero-bar{display:flex;gap:3px;height:var(--wbs-usage-hero-progress-height);border-radius:999px;background:color-mix(in srgb,var(--wbs-usage-text) 9%,transparent);overflow:hidden}',
+    '.wbs-session-usage-hero-bar-fill{display:block;height:100%;width:0;border-radius:inherit;background:var(--wbs-usage-success);transition:width var(--wbs-usage-duration-progress) var(--wbs-usage-ease)}',
+    '.wbs-session-usage-hero-bar-seg{display:block;height:100%;flex:0 0 auto;border-radius:999px}',
+    '.wbs-session-usage-hero.is-warn .wbs-session-usage-hero-bar-fill{background:var(--wbs-usage-warning)}.wbs-session-usage-hero.is-crit .wbs-session-usage-hero-bar-fill{background:var(--wbs-usage-danger)}',
+    '.wbs-session-usage-hero.is-unknown .wbs-session-usage-hero-bar{background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--wbs-usage-text) 12%,transparent) 0 4px,color-mix(in srgb,var(--wbs-usage-text) 4%,transparent) 4px 8px)}',
+    '.wbs-session-usage-legend[hidden]{display:none}',
+    '.wbs-usage-metric{display:flex;flex-direction:column;gap:4px;min-width:0}',
+    '.wbs-usage-metric[hidden]{display:none}',
+    '.wbs-usage-metric-head{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--wbs-usage-text-secondary)}',
+    '.wbs-usage-metric-label{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.wbs-usage-metric-value{flex:0 0 auto;color:var(--wbs-usage-text);font-variant-numeric:tabular-nums;font-weight:600}',
+    '.wbs-usage-metric-detail{color:var(--wbs-usage-text-tertiary);font-size:12px;line-height:1.45;font-variant-numeric:tabular-nums}',
+    '.wbs-usage-bar{height:var(--wbs-usage-progress-height);border-radius:999px;background:color-mix(in srgb,var(--wbs-usage-text) 10%,transparent);overflow:hidden}',
+    '.wbs-usage-bar[hidden]{display:none}',
+    '.wbs-usage-bar-fill{display:block;height:100%;width:0;border-radius:inherit;background:var(--wbs-usage-success);transition:width var(--wbs-usage-duration-progress) var(--wbs-usage-ease)}',
+    '.wbs-usage-metric.is-warn .wbs-usage-bar-fill{background:var(--wbs-usage-warning)}.wbs-usage-metric.is-crit .wbs-usage-bar-fill{background:var(--wbs-usage-danger)}',
+    '.wbs-usage-metric.is-ok .wbs-usage-metric-value{color:var(--wbs-usage-success)}.wbs-usage-metric.is-warn .wbs-usage-metric-value{color:var(--wbs-usage-warning)}.wbs-usage-metric.is-crit .wbs-usage-metric-value{color:var(--wbs-usage-danger)}',
+    '.wbs-usage-metric.is-unreported .wbs-usage-metric-value{color:var(--wbs-usage-text-tertiary)}',
+    '.wbs-usage-speed-dot{width:6px;height:6px;flex:0 0 6px;border-radius:50%;background:var(--wbs-usage-success);animation:wbs-usage-speed-pulse 1.2s ease-in-out infinite}',
+    '.wbs-usage-metric.is-ok .wbs-usage-speed-dot{background:var(--wbs-usage-success)}.wbs-usage-metric.is-warn .wbs-usage-speed-dot{background:var(--wbs-usage-warning)}.wbs-usage-metric.is-crit .wbs-usage-speed-dot{background:var(--wbs-usage-danger)}.wbs-usage-metric.is-idle .wbs-usage-speed-dot{background:var(--wbs-usage-text-tertiary);animation:none}',
+    '@keyframes wbs-usage-speed-pulse{0%,100%{opacity:.35;transform:scale(.8)}50%{opacity:1;transform:scale(1)}}',
+    'html[data-wbs-usage-motion="off"] .wbs-usage-speed-dot',
+    '.wbs-session-usage-section{display:flex;flex-direction:column;gap:7px;margin-top:8px;padding-top:8px;border-top:1px solid var(--wb-border-subtle,#eee)}',
+    '.wbs-session-usage-section[hidden]{display:none}',
+    '.wbs-session-usage-section-row{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0}',
+    '.wbs-session-usage-section-title{font-size:12px;font-weight:600;line-height:1.4;color:var(--wb-color-text-secondary,#5f6368)}',
+    '.wbs-session-usage-section-body{font-size:12px;line-height:1.6;color:var(--wb-color-text-secondary,#5f6368);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}',
+    '.wbs-session-usage-breakdown{display:flex;height:8px;border-radius:999px;overflow:hidden;background:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 10%,transparent)}',
+    '.wbs-session-usage-breakdown-part{display:block;height:100%;min-width:2px}',
+    '.wbs-session-usage-legend{display:flex;flex-direction:column;gap:1px}',
+    '.wbs-session-usage-legend[hidden]{display:none}',
+    '.wbs-session-usage-legend-toggle{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;margin-top:6px;padding:2px 0;border:0;background:transparent;color:var(--wbs-usage-text-tertiary);font:inherit;font-size:12px;line-height:1.6;cursor:pointer;text-align:left}',
+    '.wbs-session-usage-legend-toggle[hidden]{display:none}',
+    '.wbs-session-usage-legend-toggle:hover{color:var(--wbs-usage-text-secondary)}',
+    '.wbs-session-usage-legend-toggle-chevron{display:block;flex:0 0 auto;width:6px;height:6px;border-right:1px solid currentColor;border-bottom:1px solid currentColor;transform:rotate(225deg);transition:transform .14s ease}',
+    '.wbs-session-usage-legend-toggle.is-collapsed .wbs-session-usage-legend-toggle-chevron{transform:rotate(45deg)}',
+    '.wbs-session-usage-legend-item{display:grid;grid-template-columns:8px minmax(0,1fr) 54px 46px;align-items:center;gap:8px;min-width:0;padding:2px 0;font:inherit;font-size:12px;line-height:1.6;color:var(--wbs-usage-text-secondary)}',
+    '.wbs-session-usage-legend-value,.wbs-session-usage-legend-pct{text-align:right;font-variant-numeric:tabular-nums}',
+    '.wbs-session-usage-legend-dot{width:7px;height:7px;flex:0 0 7px;border-radius:50%}',
+    '.wbs-session-usage-legend-label{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.wbs-session-usage-legend-value{flex:0 0 auto;color:var(--wbs-usage-text-tertiary);font-size:12px;font-variant-numeric:tabular-nums;text-align:right}',
+    '.wbs-session-usage-legend-pct{flex:0 0 46px;text-align:right;color:var(--wb-color-text-primary,#1f1f1f);font-variant-numeric:tabular-nums;font-weight:500}',
+    '.wbs-session-usage-seg{display:flex;gap:2px;flex:0 0 auto;padding:2px;border-radius:8px;background:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 7%,transparent)}',
+    '.wbs-session-usage-seg-opt{padding:3px 9px;border:0;border-radius:6px;background:transparent;color:var(--wb-color-text-secondary,#5f6368);font:inherit;font-size:12px;line-height:1.4;cursor:pointer}',
+    '.wbs-session-usage-seg-opt.active{background:var(--wb-bg-popover,#fff);color:var(--wb-color-text-primary,#1f1f1f);font-weight:600;box-shadow:0 1px 3px rgba(0,0,0,.10)}',
+    '.wbs-session-usage-ctx{margin-top:2px}',
+    '.wbs-session-usage-ctx[hidden]{display:none}',
+    // 胶囊滑条：结构照搬 agy-capsule（MIT，Copyright (c) 2026 Lumidarin）——
+    // 28px 轨道 / 满高渐变填充 / 能量层 + 扫光 / 22 颗星尘 / 档位刻度 / 28px 白色手柄。
+    '.wbs-session-usage-slider{/* 配色由 applyUsageSliderStyle 写在浮层根节点，这里只保留几何。 */--wbs-slider-energy:0;display:flex;flex-direction:column;gap:6px;min-width:0}',
+    '.wbs-session-usage-slider-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}',
+    '.wbs-session-usage-slider-title{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;letter-spacing:.1px;color:var(--wbs-usage-text-secondary)}',
+    '.wbs-session-usage-slider-title::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--wbs-slider-color,#8b5cf6);box-shadow:0 0 0 3px color-mix(in srgb,var(--wbs-slider-color,#8b5cf6) 14%,transparent)}',
+    '.wbs-session-usage-slider-value{flex:0 0 auto;font-size:12px;font-weight:650;font-variant-numeric:tabular-nums;color:var(--wbs-slider-color,#8b5cf6);transition:color .15s ease}',
+    '.wbs-session-usage-slider-value.is-changing{animation:wbs-slider-value-rise .24s cubic-bezier(.2,.85,.25,1)}',
+    '@keyframes wbs-slider-value-rise{0%{opacity:.35}100%{opacity:1}}',
+    '.wbs-session-usage-slider.is-charged .wbs-session-usage-slider-value{text-shadow:0 0 10px color-mix(in srgb,var(--wbs-slider-color,#8b5cf6) 45%,transparent)}',
+    '.wbs-session-usage-slider-track{position:relative;display:flex;align-items:center;height:var(--wbs-slider-size,26px);min-width:0;border-radius:999px;background:rgba(128,128,145,.18);box-shadow:inset 0 1px 2px rgba(0,0,0,.24),inset 0 0 0 1px rgba(255,255,255,.06);cursor:pointer;touch-action:none;transition:box-shadow .2s ease,border-radius .18s ease,opacity .15s ease}',
+    '.wbs-session-usage-slider.is-charged .wbs-session-usage-slider-track{box-shadow:0 0 calc(var(--wbs-slider-energy,0) * 14px) color-mix(in srgb,var(--wbs-slider-color,#8b5cf6) 42%,transparent),inset 0 1px 2px rgba(0,0,0,.24)}',
+    '.wbs-session-usage-slider-fill{position:absolute;left:0;top:0;bottom:0;width:0;border-radius:999px;background:var(--wbs-slider-fill,linear-gradient(90deg,#4c1d95 0%,#7c3aed 38%,#a855f7 72%,#c084fc 100%));pointer-events:none;transition:width .18s cubic-bezier(.22,1,.36,1)}',
+    '.wbs-session-usage-slider-energy{position:absolute;left:0;top:0;bottom:0;width:0;border-radius:999px;overflow:hidden;pointer-events:none;opacity:var(--wbs-slider-energy,0);transition:opacity .2s ease,width .18s cubic-bezier(.22,1,.36,1);background:var(--wbs-slider-energy-bg,var(--wbs-slider-fill,linear-gradient(90deg,#3b1178 0%,#6d28d9 30%,#9333ea 62%,#c084fc 100%)))}',
+    '.wbs-session-usage-slider-sweep{position:absolute;inset:0;background:linear-gradient(100deg,transparent 18%,rgba(255,255,255,.30) 50%,transparent 82%);transform:translateX(100%);animation:wbs-slider-sweep 1.92s linear infinite;pointer-events:none}',
+    '@keyframes wbs-slider-sweep{0%{transform:translateX(100%)}100%{transform:translateX(-100%)}}',
+    '.wbs-session-usage-slider-stars{position:absolute;left:0;top:0;bottom:0;width:0;border-radius:999px;opacity:0;transition:opacity .2s ease,width .18s cubic-bezier(.22,1,.36,1);pointer-events:none;overflow:hidden}',
+    '.wbs-session-usage-slider-star{position:absolute;left:0;right:0;height:3px;margin-top:-1.5px;pointer-events:none;animation-name:wbs-slider-star-sweep;animation-timing-function:linear;animation-iteration-count:infinite}',
+    '.wbs-session-usage-slider-star-dot{position:absolute;left:100%;top:0;width:3px;height:3px;margin-left:-1.5px;border-radius:50%;background:var(--wbs-slider-star,#f5f3ff);box-shadow:0 0 5px color-mix(in srgb,var(--wbs-slider-star,#d8b4fe) 72%,transparent);opacity:var(--wbs-star-b,1);transform:scale(var(--wbs-star-b,1))}',
+    '@keyframes wbs-slider-star-sweep{0%{transform:translate3d(0,0,0);opacity:0}6%{opacity:1}94%{opacity:1}100%{transform:translate3d(-100%,0,0);opacity:0}}',
+    '.wbs-session-usage-slider-ticks{position:absolute;inset:0;pointer-events:none}',
+    '.wbs-session-usage-slider-tick{position:absolute;top:50%;width:3px;height:3px;margin:-1.5px 0 0 -1.5px;border-radius:50%;background:color-mix(in srgb,var(--wbs-usage-text) 26%,transparent);transition:background-color .12s ease}',
+    '.wbs-session-usage-slider-knob{position:absolute;top:50%;left:calc(12px + (100% - 24px) * 0);width:24px;height:24px;margin:-12px 0 0 -12px;border-radius:50%;background:#fff;box-shadow:0 1px 5px rgba(0,0,0,.34),0 0 0 .5px rgba(0,0,0,.06);pointer-events:none;transition:left .18s cubic-bezier(.22,1,.36,1),box-shadow .16s ease,transform .16s ease}',
+    '.wbs-session-usage-slider-track.is-dragging .wbs-session-usage-slider-knob{box-shadow:0 1px 6px rgba(0,0,0,.38),0 0 0 5px color-mix(in srgb,var(--wbs-slider-color,#8b5cf6) 22%,transparent)}',
+    '.wbs-session-usage-slider.is-disabled{opacity:.55}',
+    // 最低档＝没有填充：连零宽时可能溢出的阴影一起关掉，轨道只剩底色。
+    'html .wbs-session-usage-slider.is-empty .wbs-session-usage-slider-fill,html .wbs-session-usage-slider.is-empty .wbs-session-usage-slider-energy{background:none;box-shadow:none}',
+    'html .wbs-session-usage-slider.is-empty .wbs-session-usage-slider-track{box-shadow:inset 0 1px 2px rgba(0,0,0,.24),inset 0 0 0 1px rgba(255,255,255,.06)}',
+    '.wbs-session-usage-slider.is-disabled .wbs-session-usage-slider-fill{background:color-mix(in srgb,var(--wbs-usage-text) 20%,transparent)}',
+    '.wbs-session-usage-slider.is-disabled .wbs-session-usage-slider-knob{background:color-mix(in srgb,#fff 72%,var(--wbs-usage-surface));box-shadow:0 1px 3px rgba(0,0,0,.18)}',
+    '.wbs-session-usage-slider-input{position:absolute;inset:0;display:block;width:100%;height:100%;margin:0;padding:0;border:0;opacity:0;outline:0;background:transparent;cursor:pointer;-webkit-appearance:none;appearance:none}',
+    // 设置模式下只允许点开样式面板，不允许改档位：事件穿透给外层，键盘也禁用。
+    '.is-configuring .wbs-session-usage-slider-input{pointer-events:none}',
+    '.is-configuring .wbs-session-usage-slider{cursor:pointer}',
+    '.wbs-session-usage-slider-input::-webkit-slider-runnable-track{height:24px;background:transparent}',
+    '.wbs-session-usage-slider-input::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;box-sizing:border-box;width:24px;height:24px;margin-top:0;border:0;border-radius:50%;background:transparent;box-shadow:none}',
+    '.wbs-session-usage-slider-input::-moz-range-track{height:24px;background:transparent}',
+    '.wbs-session-usage-slider-input::-moz-range-thumb{box-sizing:border-box;width:24px;height:24px;border:0;border-radius:50%;background:transparent;box-shadow:none}',
+    '.wbs-session-usage-slider-input:focus,.wbs-session-usage-slider-input:focus-visible{outline:none!important;box-shadow:none!important}',
+    // 原生输入框透明，键盘焦点改画在手柄上，视觉焦点不会丢。
+    '.wbs-session-usage-slider-track:focus-within .wbs-session-usage-slider-knob{box-shadow:0 0 0 4px color-mix(in srgb,var(--wbs-slider-color,#8b5cf6) 42%,transparent),0 1px 5px rgba(0,0,0,.34)}',
+    '.wbs-session-usage-slider-input:disabled{cursor:default}',
+    // 刻度圆点：滑过的档位隐藏，只留还没到达的圆点。
+    '.wbs-session-usage-slider-tick.is-done{display:none}',
+
+    // 整套样式不只作用于两条滑条：强调色随样式铺到齿轮、图钉、提示条、抓手与选中态。
+    // 主题不只换强调色：顶部主题光、瓦片、表头、抓手与提示条都跟着走。
+    // 整窗主题光：右上主光 + 左下反光，切换胶囊样式时整个小窗随之换气色。
+    '.wbs-session-usage-popover{background-image:radial-gradient(120% 62% at 100% 0%,var(--wbs-usage-theme-glow,transparent),transparent 62%),radial-gradient(88% 46% at 0% 100%,var(--wbs-usage-theme-glow-soft,transparent),transparent 72%)}',
+    // 整窗主题：底色、描边、顶部渐变梁与标题圆点都跟随胶囊样式，切换时一眼能看出变化。
+    '.wbs-session-usage-popover{border-color:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 22%,var(--wbs-usage-border));background-color:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 5%,var(--wbs-usage-surface,#fff))}',
+    '.wbs-session-usage-popover::before{content:"";position:absolute;left:0;right:0;top:0;height:2px;background:var(--wbs-usage-theme-rail,linear-gradient(90deg,#4c1d95,#7c3aed 48%,#c084fc));opacity:.72;pointer-events:none}',
+    '.wbs-session-usage-detail-title{display:inline-flex;align-items:center;gap:6px}',
+    '.wbs-session-usage-detail-title::before{content:"";flex:0 0 6px;width:6px;height:6px;border-radius:50%;background:var(--wbs-usage-accent,#8b5cf6);box-shadow:0 0 0 3px color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 16%,transparent)}',
+    '.wbs-session-usage-popover .wbs-session-usage-hero{background:linear-gradient(150deg,var(--wbs-usage-theme-tint,transparent),var(--wbs-usage-surface-raised) 58%);border-color:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 16%,var(--wbs-usage-border-subtle))}',
+    '.wbs-usage-tile{background:linear-gradient(180deg,color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 5%,var(--wbs-usage-surface,#fff)),var(--wbs-usage-surface,#fff))}',
+    '.wbs-usage-tile:hover{border-color:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 35%,transparent)}',
+    '.wbs-session-usage-detail-head{background:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 6%,transparent)}',
+    '.wbs-usage-config-bar{box-shadow:0 4px 14px color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 12%,transparent)}',
+    '.wbs-usage-module-grip{background:var(--wbs-usage-accent-soft,rgba(139,92,246,.10));color:var(--wbs-usage-accent,#8b5cf6)}',
+    '.wbs-usage-module-grip:hover{background:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 24%,transparent)}',
+    '.wbs-session-usage-config[aria-pressed="true"]{background:var(--wbs-usage-accent-soft,rgba(139,92,246,.16));color:var(--wbs-usage-accent,#8b5cf6)}',
+    '.wbs-session-usage-pin[aria-pressed="true"]{color:var(--wbs-usage-accent,#8b5cf6);background:var(--wbs-usage-accent-soft,rgba(139,92,246,.14))}',
+    '.wbs-usage-config-bar{border-color:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 40%,transparent);background:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 7%,transparent)}',
+    '.is-configuring [data-usage-module]{outline-color:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 28%,transparent)}',
+    '.is-configuring [data-usage-module].is-dragging{outline-color:var(--wbs-usage-accent,#8b5cf6)}',
+    '.wbs-usage-tile.is-drop-target{outline-color:var(--wbs-usage-accent,#8b5cf6);background:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 10%,transparent)}',
+    '[data-usage-module].is-drop-target{outline-color:var(--wbs-usage-accent,#8b5cf6)}',
+    '.wbs-usage-drag-ghost{border-color:var(--wbs-usage-accent,#8b5cf6)}',
+    '.wbs-usage-slider-config-list button.is-active{border-color:var(--wbs-usage-accent,#8b5cf6);color:var(--wbs-usage-accent,#8b5cf6);background:var(--wbs-usage-accent-soft,rgba(139,92,246,.1))}',
+    '.wbs-usage-slider-config-list button:hover{border-color:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 45%,transparent)}',
+    // 选中样式后，强调数字与小标题也跟随主色。
+    '.wbs-session-usage-hero-pct,.wbs-session-usage-slider-value{color:var(--wbs-usage-accent,#8b5cf6)}',
+    '.wbs-session-usage-cache-fill{background:var(--wbs-usage-accent,#8b5cf6)}',
+    '.wbs-session-usage-slider-head{justify-content:space-between}',
+    // 标题栏图钉与钉住后的调宽手柄。
+    '.wbs-session-usage-title-actions{display:inline-flex;align-items:center;gap:2px;flex:0 0 auto}',
+    '.wbs-session-usage-pin{display:inline-flex;align-items:center;justify-content:center;flex:0 0 28px;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--wbs-usage-text-tertiary);font:inherit;line-height:1;cursor:pointer;transition:background var(--wbs-usage-duration-fast) var(--wbs-usage-ease),color var(--wbs-usage-duration-fast) var(--wbs-usage-ease)}',
+    '.wbs-session-usage-pin:hover,.wbs-session-usage-pin:focus-visible{background:var(--wb-bg-hover,#f2f2f7);color:var(--wb-color-text-primary,#1d1d1f)}',
+    '.wbs-session-usage-pin[aria-pressed="true"]{color:var(--wbs-primary,#8b5cf6);background:color-mix(in srgb,var(--wbs-primary,#8b5cf6) 14%,transparent)}',
+    '.wbs-session-usage-pin svg{display:block;width:14px;height:14px}',
+    // 调宽手柄平时完全隐形：以前左边缘常驻一条深色竖条，深色主题下就是小窗中间
+    // 粘了块黑胶布。现在只有指针进入左边缘（准备调宽）时才亮起。
+    '.wbs-session-usage-resize{position:absolute;left:0;top:20px;bottom:16px;width:10px;z-index:2;display:none;cursor:ew-resize;touch-action:none}',
+    '.wbs-session-usage-popover.is-pinned .wbs-session-usage-resize{display:block}',
+    '.wbs-session-usage-resize::after{content:"";position:absolute;left:4px;top:50%;width:2px;height:30px;margin-top:-15px;border-radius:2px;background:var(--wbs-usage-accent,#8b5cf6);opacity:0;transition:opacity .15s ease}',
+    '.wbs-session-usage-resize:hover::after{opacity:.8}',
+    'html.cb-dark .wbs-session-usage-pin,html[data-theme="dark"] .wbs-session-usage-pin,body[data-vscode-theme-name*="dark" i] .wbs-session-usage-pin{color:var(--wb-icon-secondary,rgba(255,255,255,.7))}',
+    // 视觉层只保留结构 refinements，颜色、圆角、阴影与动效全部引用统一令牌。
+    '.wbs-session-usage-detail-title-row{padding-bottom:10px}',
+    '.wbs-session-usage-hero{margin-top:10px;padding:12px;gap:8px;border:1px solid var(--wbs-usage-border-subtle);border-radius:var(--wbs-usage-radius-inner);background:var(--wbs-usage-surface-raised)}',
+    '.wbs-session-usage-hero-head{align-items:flex-end}',
+    '.wbs-session-usage-hero-pct{font-weight:700;letter-spacing:-.8px}',
+    '.wbs-session-usage-hero-used,.wbs-session-usage-hero-limit{font-size:12px}',
+    '.wbs-session-usage-hero-bar{height:var(--wbs-usage-hero-progress-height);gap:2px}',
+    '.wbs-session-usage-hero-bar-seg{border-radius:999px}',
+    '.wbs-session-usage-legend{gap:0}',
+    '.wbs-session-usage-legend-item{margin:0 -6px;padding:2px 6px}',
+    '.wbs-session-usage-legend-dot{width:6px;height:6px;flex:0 0 6px}',
+    '.wbs-session-usage-legend-pct{flex-basis:52px;font-size:12px;font-weight:600}',
+    '.wbs-session-usage-controls{display:flex;flex-direction:column;gap:14px;margin-top:12px;padding:12px;border:1px solid color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 14%,var(--wbs-usage-border-subtle));border-radius:12px;background:var(--wbs-usage-theme-tint-soft,transparent)}',
+    '.wbs-session-usage-controls[hidden]{display:none}',
+    '.wbs-session-usage-controls .wbs-session-usage-ctx{margin-top:0}',
+    '.wbs-session-usage-controls .wbs-session-usage-think{margin:0;padding:0;border:0}',
+    '.wbs-session-usage-slider{gap:6px}',
+    '.wbs-session-usage-slider-title{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;letter-spacing:.1px}',
+    '.wbs-session-usage-slider-title::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--wbs-slider-color,#8b5cf6);box-shadow:0 0 0 3px color-mix(in srgb,var(--wbs-slider-color,#8b5cf6) 14%,transparent)}',
+    '.wbs-session-usage-slider-value{font-size:12px;font-weight:650}',
+    '.wbs-session-usage-seg-opt:focus-visible{outline:2px solid color-mix(in srgb,var(--wbs-slider-color,#8b5cf6) 68%,transparent);outline-offset:2px;border-radius:5px}',
+    '.wbs-session-usage-detail-head{margin-top:10px;padding:8px 10px;border:1px solid var(--wbs-usage-border-subtle);border-radius:10px 10px 0 0;background:var(--wbs-usage-surface-raised);font-size:12px;font-weight:600}',
+    '.wbs-session-usage-detail-body{padding:0 10px;border:1px solid var(--wbs-usage-border-subtle);border-top:0;border-radius:0 0 10px 10px}',
+    // 明细表让位时的一行汇总，和表格同宽同字号，收起后不留断口。
+    '.wbs-session-usage-models-line{display:flex;justify-content:space-between;align-items:center;margin-top:8px;padding-top:8px;border-top:1px solid var(--wbs-usage-border-subtle);font-size:12px;color:var(--wbs-usage-text-secondary)}',
+    '.wbs-session-usage-models-line[hidden]{display:none}',
+    '.wbs-session-usage-detail-row{min-height:32px;font-size:12px}',
+    '.wbs-session-usage-popover .wbs-session-usage-copy{cursor:pointer}',
+    '.wbs-session-usage-think{display:flex;flex-direction:column;gap:8px;margin-top:11px;padding-top:11px;border-top:1px solid var(--wbs-usage-border-subtle)}',
+    '.wbs-session-usage-think[hidden]{display:none}',
+    '.wbs-session-usage-think .wbs-session-usage-effort{--wbs-slider-color:#a855f7;--wbs-slider-color-2:#6366f1;margin-top:0}',
+    'html.cb-dark .wbs-usage-metric-value,html[data-theme="dark"] .wbs-usage-metric-value,body[data-vscode-theme-name*="dark" i] .wbs-usage-metric-value{color:var(--wbs-usage-text)}',
+    '@media (prefers-reduced-motion: reduce){.wbs-session-usage-popover,.wbs-session-usage-popover.is-closing{animation:none}.wbs-session-usage-slider-fill,.wbs-session-usage-slider-energy,.wbs-session-usage-slider-stars,.wbs-session-usage-slider-knob,.wbs-session-usage-legend-item,.wbs-session-usage-hero-bar-fill,.wbs-usage-bar-fill{transition:none}.wbs-session-usage-slider-star,.wbs-session-usage-slider-sweep{animation:none}}',
+    ':is(html[data-wbs-usage-motion="off"],html[data-wbs-lite="1"]) :is(.wbs-session-usage-popover,.wbs-session-usage-copy,.wbs-session-usage-slider-fill,.wbs-session-usage-slider-energy,.wbs-session-usage-slider-sweep,.wbs-session-usage-slider-stars,.wbs-session-usage-slider-star,.wbs-session-usage-slider-star-dot,.wbs-session-usage-slider-sparks,.wbs-session-usage-slider-spark,.wbs-session-usage-slider-knob,.wbs-session-usage-legend-item,.wbs-session-usage-hero-bar-fill,.wbs-usage-bar-fill){animation:none;transition:none}',
+    ':is(html[data-wbs-usage-motion="off"],html[data-wbs-lite="1"]) ',
     '.wbs-daily-rings,.wbs-status-popover{--wbs-ring-growth:var(--wb-button-primary-bg);--wbs-ring-rewards:var(--wb-button-primary-bg);--wbs-ring-cat:var(--wb-button-primary-bg);--wbs-tip-credit:var(--wb-button-primary-bg);--wbs-liquid-fill:var(--wb-button-primary-bg);--wbs-liquid-bg:color-mix(in srgb,var(--wb-button-primary-bg) 12%,var(--wb-bg-secondary,#f6f7f8));--wbs-liquid-ink:color-mix(in srgb,var(--wb-button-primary-bg) 72%,var(--wb-color-text-primary,#1f1f1f))}',
     '.wbs-root.wbs-no-stash .wbs-stash-inline{display:none !important}',
     '.wbs-fork-button{display:flex;flex:0 0 24px;align-items:center;justify-content:center;width:24px;height:24px;box-sizing:border-box;padding:0;border:0;border-radius:8px;background:transparent;color:var(--wb-icon-secondary,rgba(0,0,0,.7));cursor:pointer;transition:color .15s ease,background-color .15s ease}',
@@ -21875,6 +28231,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     'html[data-wbs-theme-id="nebula"] .wbs-panel,html[data-wbs-theme-id="nebula"] .wbs-modal,html[data-wbs-theme-id="nebula"] .wbs-account-note-popover,html[data-wbs-theme-id="nebula"] .wbs-status-popover,html[data-wbs-theme-id="nebula"] .wbs-credit-rotation-notice{--wb-button-primary-bg:var(--wb-palette-white-90);--wb-button-primary-fg:var(--wb-bg-primary)}',
     '.wbs-panel{position:absolute;right:0;bottom:0;width:720px;max-width:94vw;height:650px;max-height:calc(100vh - 110px);background:color-mix(in srgb,var(--wb-bg-popover,#fff) 72%,transparent);border:1px solid var(--wb-border-subtle,#f0f0f0);border-radius:18px;box-shadow:0 20px 60px rgba(0,0,0,.28);display:none;flex-direction:column;overflow:hidden;backdrop-filter:blur(28px) saturate(1.25);-webkit-backdrop-filter:blur(28px) saturate(1.25)}',
     '.wbs-panel.show{display:flex}',
+    // 面板打开期间临时把宿主顶栏（窗口拖动条 + 顶部工具栏）切成 no-drag：Windows 上
+    // -webkit-app-region:drag 的区域按下就被窗口拖动接管，鼠标事件根本到不了 DOM，
+    // 于是点面板上方那片空白既不关面板也没反应，只有左侧非 drag 区域能关。
+    'html[data-wbs-panel-open="1"] #workbuddy-menubar-container,html[data-wbs-panel-open="1"] #workbuddy-menubar-container *,html[data-wbs-panel-open="1"] .workbuddy-topbar,html[data-wbs-panel-open="1"] .workbuddy-topbar *,html[data-wbs-panel-open="1"] .monaco-workbench .part.titlebar,html[data-wbs-panel-open="1"] .monaco-workbench .part.titlebar *{-webkit-app-region:no-drag!important;app-region:no-drag!important}',
+    // 顶部抓手：面板贴底停靠，往上拖变高、往下拖变矮，高度落盘后重开沿用。
+    // 只占顶部 10px 的窄条，落点在 header 的内边距里，不挡标题与关闭按钮。
+    '.wbs-panel-resize{position:absolute;top:0;left:16px;right:16px;height:10px;z-index:9;display:flex;align-items:center;justify-content:center;cursor:ns-resize;touch-action:none}',
+    '.wbs-panel-resize::before{content:"";width:46px;height:3px;border-radius:999px;background:var(--wb-icon-tertiary,#9aa0a6);opacity:.5;transition:opacity .12s,background .12s}',
+    '.wbs-panel-resize:hover::before,.wbs-panel-resize:focus-visible::before,.wbs-panel.is-resizing .wbs-panel-resize::before{opacity:1;background:var(--wb-button-primary-bg,#1f1f1f)}',
+    '.wbs-panel-resize:focus{outline:none}',
+    // 拖动期间关掉过渡，否则高度会追着指针慢慢补，手感发黏。
+    '.wbs-panel.is-resizing{transition:none}',
     '.wbs-root.wbs-panel-light,[data-wbs-appearance="light"]{color-scheme:light;--wb-bg-primary:#fff;--wb-bg-secondary:#fff;--wb-bg-tertiary:#f2f2f2;--wb-bg-popover:#fff;--wb-bg-input:#fff;--wb-bg-hover:#f5f5f5;--wb-bg-active:#eee;--wb-border-subtle:#f0f0f0;--wb-border-default:#e5e5e5;--wb-border-hover:#ccc;--wb-border-strong:#ccc;--wb-color-text-primary:#1f1f1f;--wb-color-text-secondary:#666;--wb-color-text-tertiary:#999;--wb-icon-secondary:#666;--wb-icon-tertiary:#999;--wb-button-primary-bg:#1f1f1f;--wb-button-primary-fg:#fff;--wb-button-primary-bg-hover:#333;--wb-button-primary-bg-disabled:#eee;--wb-button-primary-fg-disabled:#999}',
     '.wbs-panel-light .wbs-panel{background:var(--wb-bg-popover);color:var(--wb-color-text-primary)}',
     // CodeBuddy 的面板跟随官方浅色/深色；原生深色下必须在根节点同层覆盖
@@ -21893,7 +28261,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-rendering-card .wbs-pcard-sub{margin-top:6px;line-height:1.6;color:var(--wb-color-text-secondary);white-space:normal;overflow-wrap:anywhere}',
     '.wbs-lang-seg{flex:0 0 auto;width:auto;margin-bottom:0}',
     '.wbs-lang-seg .wbs-sess-seg-btn{padding:6px 14px}',
-    '.wbs-head{display:flex;align-items:center;justify-content:space-between;padding:16px 18px 12px;border-bottom:1px solid var(--wb-border-subtle,#f0f0f0);background:color-mix(in srgb,var(--wb-bg-secondary,#fff) 30%,transparent)}',
+    '.wbs-head{display:flex;flex:0 0 auto;align-items:center;justify-content:space-between;padding:16px 18px 12px;border-bottom:1px solid var(--wb-border-subtle,#f0f0f0);background:color-mix(in srgb,var(--wb-bg-secondary,#fff) 30%,transparent)}',
     '.wbs-head-left{display:flex;align-items:center;gap:9px;min-width:0}',
     '.wbs-brand{display:inline-flex;align-items:center;max-width:100%;padding:0;border:0;border-radius:8px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer;user-select:none}.wbs-brand:focus-visible{outline:2px solid var(--wb-accent-blue,#4f86ff);outline-offset:4px}.wbs-brand-copy{display:flex;flex-direction:column;align-items:flex-start;min-width:0;gap:0}',
     '.wbs-title-wrap{display:flex;flex-direction:column;align-items:flex-start;min-width:0}',
@@ -21906,14 +28274,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-pick-btn:hover{background:color-mix(in srgb,var(--wb-accent-blue,#4f86ff) 24%,transparent)}',
     '.wbs-btn-close{position:relative;z-index:1;border:none;background:none;color:var(--wb-icon-tertiary,#999);font-size:16px;cursor:pointer;padding:4px 6px;border-radius:6px;line-height:1}',
     '.wbs-btn-close:hover{color:var(--wb-color-text-primary,#1f1f1f);background:var(--wb-bg-hover,#f5f5f5)}',
-    '.wbs-body{overflow-y:auto;padding:10px 10px 6px;flex:1;min-height:0;height:calc(650px - 170px);max-height:none}',
+    // 面板高度由用户拖拽决定：头部与标签栏固定，body 只吃剩余空间（0 基准，不受内容多少影响），
+    // 这样切 tab 时高度不变；内容超了就自己滚，不再写死以 650 为基准的高度或按视口封顶。
+    '.wbs-body{overflow-y:auto;padding:10px 10px 6px;flex:1 1 0%;min-height:0;max-height:none}',
     /* 账号卡片：头像 + 信息 + 右侧操作 */
-    '.wbs-card{display:block;position:relative;padding:10px 12px;border-radius:12px;margin-bottom:4px;transition:background .12s}',
+    '.wbs-card{display:block;position:relative;padding:8px 12px;border-radius:12px;margin-bottom:4px;transition:background .12s}',
     '.wbs-card:hover{background:var(--wb-bg-hover,#f7f8fa)}',
     '.wbs-card.cur{background:var(--wb-bg-hover,#f5f5f5)}',
     '.wbs-ava{width:34px;height:34px;border-radius:50%;background:var(--wb-bg-tertiary,#f0f0f0);color:var(--wb-icon-secondary,#555);display:flex;align-items:center;justify-content:center;font-weight:600;flex-shrink:0;font-size:14px}',
     '.wbs-info{min-width:0}',
-    '.wbs-row1{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:7px;min-height:26px}',
+    '.wbs-row1{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:4px;min-height:22px}',
     '.wbs-name-group{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0}.wbs-checkin-slot{display:inline-flex;align-items:center;flex-wrap:wrap;gap:5px}',
     '.wbs-name{font-size:14px;font-weight:600;color:var(--wb-color-text-primary,#1f1f1f)}',
     '.wbs-account-name{position:relative;display:inline-flex;align-items:center;min-width:0;max-width:100%;margin:0;padding:0;border:0;background:transparent;font:inherit;text-align:left;cursor:pointer;isolation:isolate}.wbs-account-name .wbs-name{position:relative;z-index:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.wbs-account-name:before{content:"";position:absolute;inset:-4px -5px;border:1px solid var(--wb-border-subtle,#e5e7eb);border-radius:7px;background:var(--wb-bg-popover,#fff);box-shadow:0 2px 7px rgba(0,0,0,.08);opacity:0;transition:opacity 200ms ease;pointer-events:none}.wbs-account-name-edit{position:absolute;right:0;top:50%;z-index:2;display:flex;align-items:center;justify-content:center;width:20px;max-width:100%;height:20px;border-radius:3px;background:var(--wb-bg-popover,#fff);color:var(--wb-icon-secondary,#666);opacity:0;transform:translateY(-50%);transition:opacity 200ms ease;pointer-events:none}.wbs-account-name-edit svg{width:13px;height:13px}.wbs-account-name:hover,.wbs-account-name:focus-visible,.wbs-account-name[aria-expanded="true"]{z-index:2}.wbs-account-name:hover:before,.wbs-account-name:focus-visible:before,.wbs-account-name[aria-expanded="true"]:before{opacity:1}.wbs-account-name:hover .wbs-account-name-edit,.wbs-account-name:focus-visible .wbs-account-name-edit,.wbs-account-name[aria-expanded="true"] .wbs-account-name-edit{opacity:1;pointer-events:auto}.wbs-account-name-edit:hover{color:var(--wb-color-text-primary,#1f1f1f)}.wbs-root.wbs-acct-note-hover-off .wbs-account-name:hover:not(:focus-visible):not([aria-expanded="true"]) .wbs-account-name-edit{opacity:0;pointer-events:none}.wbs-root.wbs-acct-note-hover-off .wbs-account-name:hover:not(:focus-visible):not([aria-expanded="true"]):before{opacity:0}.wbs-account-name:focus-visible{outline:2px solid var(--wb-accent-primary,var(--wb-color-text-primary,#1f1f1f));outline-offset:4px;border-radius:4px}',
@@ -21947,11 +28317,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     'html.cb-dark .wbs-status-popover,html[data-theme="dark"] .wbs-status-popover,body[data-vscode-theme-name*="dark" i] .wbs-status-popover{background:color-mix(in srgb,var(--wb-bg-popover,#202126) 88%,transparent);border-color:var(--wb-border-subtle,rgba(255,255,255,.14));color:var(--wb-color-text-primary,#f2f3f5);box-shadow:0 14px 38px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.08)}',
     ':is(html.cb-dark,html[data-theme="dark"],body[data-vscode-theme-name*="dark" i],body[data-vscode-theme-name*="night" i]) .wbs-status-popover[data-wbs-profile^="codebuddy-"]{color-scheme:dark;--wb-bg-primary:#0a0a0c;--wb-bg-secondary:#131316;--wb-bg-tertiary:#1b1b20;--wb-bg-popover:#131316;--wb-bg-input:#131316;--wb-bg-hover:color-mix(in srgb,#ffffff 7%,transparent);--wb-bg-active:color-mix(in srgb,#ffffff 10%,transparent);--wb-border-subtle:#202025;--wb-border-default:color-mix(in srgb,#ffffff 13%,transparent);--wb-border-hover:color-mix(in srgb,#ffffff 22%,transparent);--wb-border-strong:#2c2c33;--wb-color-text-primary:#e6e6e9;--wb-color-text-secondary:rgba(230,230,233,.72);--wb-color-text-tertiary:rgba(230,230,233,.55);--wb-icon-secondary:rgba(230,230,233,.72);--wb-icon-tertiary:rgba(230,230,233,.55);--wb-button-primary-bg:rgba(255,255,255,.92);--wb-button-primary-fg:#0a0a0c;--wb-button-primary-bg-hover:rgba(255,255,255,.8);--wb-button-primary-bg-disabled:rgba(230,230,233,.18);--wb-button-primary-fg-disabled:rgba(230,230,233,.42)}',
     '@media (prefers-reduced-motion:reduce){.wbs-daily-rings,.wbs-daily-liquid,.wbs-growth-task-action{transition:none!important}.wbs-daily-cat-mark{animation:none!important}.wbs-daily-refresh-spinner,.wbs-growth-task-action-spinner{animation-duration:1.8s}}',
-    '.wbs-meta{display:flex;flex-direction:column;gap:2px}',
-    '.wbs-secondary-row{flex-direction:row;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px}',
-    '.wbs-mi{display:flex;align-items:center;gap:6px;font-size:12px;line-height:1.4}',
-    '.wbs-phone-cell,.wbs-token-cell{flex:1;min-width:0}',
-    '.wbs-phone-cell{gap:4px}',
+    /* 摘要行：剩余 / 手机 / 有效期至 / 今日已使用 共用一行，行高只算一次 */
+    '.wbs-mi{display:flex;align-items:center;gap:6px;font-size:12px;line-height:1.35}',
+    '.wbs-phone-cell,.wbs-token-cell{flex:0 1 auto;min-width:0}',
+    // margin-right:auto 把手机号钉在「剩余」右侧，剩下的空间全部推给有效期与用量
+    '.wbs-phone-cell{gap:4px;margin-right:auto}',
     // UIN 模式（国际版无手机号时用 UIN 替代）：标签与数字之间保留正常间距
     '.wbs-phone-cell.wbs-uin-cell{gap:4px}',
     '.wbs-token-cell{justify-content:flex-end}',
@@ -21965,8 +28335,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-credit-cell{display:block!important;width:100%;min-width:0}',
     '.wbs-credit-hidden{display:none!important}',
     '.wbs-credit-block{width:100%;min-width:0}',
-    '.wbs-credit-line{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:6px;min-width:0}',
-    '.wbs-credit-left{display:inline-flex;align-items:center;gap:4px;min-width:0}',
+    // 剩余与手机号一起贴左，有效期为右对齐，今日已使用贴最右：手机号不能飘到行中央，
+    // 否则核对「这个账号是哪个手机号」时视线要先跳到行中间。
+    '.wbs-credit-line{display:flex;align-items:center;justify-content:flex-start;gap:10px;margin-bottom:5px;min-width:0}',
+    '.wbs-credit-left{display:inline-flex;flex:0 0 auto;align-items:center;gap:4px;min-width:0;font-size:12px;line-height:1.35}',
     '.wbs-credit-total{display:inline-flex;align-items:center;gap:4px;color:var(--wb-color-text-primary,#1f1f1f);font-size:12px;font-variant-numeric:tabular-nums}',
     '.wbs-credit-total b{font-weight:700}',
     '.wbs-credit-bar{display:flex;align-items:stretch;gap:2px;width:100%;height:5px;min-height:5px;border-radius:0;overflow:visible;background:color-mix(in srgb,var(--wb-bg-tertiary,#e8e8eb) 70%,transparent)}',
@@ -21981,7 +28353,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-credit-segment,.wbs-credit-summary-fill{background:color-mix(in srgb,var(--wbs-credit-theme-color,var(--wbs-primary)) calc(var(--wbs-credit-alpha,1) * 100%),transparent);border-color:color-mix(in srgb,var(--wbs-credit-theme-color,var(--wbs-primary)) calc(var(--wbs-credit-alpha,1) * 100%),transparent)}',
     '.wbs-credit-empty{height:5px;border-radius:0;background:color-mix(in srgb,var(--wb-bg-tertiary,#e8e8eb) 70%,transparent);color:var(--wb-icon-tertiary,#999);font-size:10px;line-height:5px;text-align:center}',
     '.wbs-credit-hint{color:var(--wb-icon-tertiary,#999);font-size:10px;line-height:1.4;margin-top:2px}',
-    '.wbs-account-tags{display:inline-flex;align-items:center;gap:5px;min-width:0;margin-left:auto}',
+    '.wbs-account-tags{display:inline-flex;align-items:center;gap:5px;min-width:0;flex:0 0 auto}',
     '.wbs-usage-tag{display:inline-flex;align-items:center;gap:4px;min-width:0;white-space:nowrap;color:var(--wb-color-text-primary,#1f1f1f);font-size:12px;font-weight:400;font-variant-numeric:tabular-nums}',
     '.wbs-usage-tag svg{width:14px;height:14px;flex:0 0 14px}',
     '.wbs-usage-tag b{font-weight:700}',
@@ -22055,8 +28427,282 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 '.wbs-ac-log{margin:0;padding:6px 8px;max-height:180px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;line-height:1.55;color:var(--wb-icon-secondary,#555);white-space:pre-wrap;word-break:break-all}',
     /* 决策弹窗开关（iOS 风格 switch，跟随主题按钮色） */
     '.wbs-ask-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px}',
+    '.wbs-panel-row{display:flex;flex-direction:column;gap:6px;margin-top:10px}',
+    '.wbs-panel-row>.wbs-ask-label{font-weight:500}',
+    '.wbs-panel-row .wbs-theme-seg{width:100%;flex-wrap:wrap}',
+    // 显示内容：左右两个框。左边框是「显示」中的模块，右边框是「隐藏」的；
+    // 点左边任意一项收进右边，点右边装回左边（不是每行各挂一枚开关）。
+    '.wbs-usage-transfer{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:6px}',
+    '.wbs-usage-transfer-col{display:flex;flex-direction:column;gap:4px;min-width:0;box-sizing:border-box;padding:6px;border:1px solid var(--wb-border-subtle,#ececf0);border-radius:10px;background:var(--wb-bg-secondary,#f6f7f9)}',
+    '.wbs-usage-transfer-head{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:0 2px;color:var(--wb-color-text-secondary,#5f6368);font-size:11px;font-weight:600;line-height:1.4}',
+    '.wbs-usage-transfer-count{color:var(--wb-icon-tertiary,#9aa0aa);font-weight:500;font-variant-numeric:tabular-nums}',
+    '.wbs-usage-transfer-body{display:flex;flex-direction:column;gap:3px;min-height:24px}',
+    '.wbs-usage-transfer-item{display:flex;align-items:center;gap:6px;width:100%;min-width:0;margin:0;padding:4px 7px;border:0;border-radius:7px;background:var(--wb-bg-popover,#fff);color:var(--wb-color-text-primary,#1f1f1f);font:inherit;font-size:11.5px;line-height:1.35;text-align:left;cursor:pointer;transition:background .14s ease,color .14s ease,box-shadow .14s ease}',
+    '.wbs-usage-transfer-item:hover{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--wbs-theme-accent,#8b5cf6) 34%,transparent)}',
+    '.wbs-usage-transfer-item:focus-visible{outline:2px solid color-mix(in srgb,var(--wbs-theme-accent,#8b5cf6) 55%,transparent);outline-offset:1px}',
+    '.wbs-usage-transfer-item-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.wbs-usage-transfer-item-dot{flex:0 0 5px;width:5px;height:5px;border-radius:50%;opacity:.9}',
+    '[data-usage-transfer="off"] .wbs-usage-transfer-item{background:transparent;color:var(--wb-icon-tertiary,#8b9099);box-shadow:inset 0 0 0 1px var(--wb-border-subtle,#e8eaee)}',
+    '[data-usage-transfer="off"] .wbs-usage-transfer-item:hover{color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-usage-transfer-empty{padding:2px 7px;color:var(--wb-icon-tertiary,#9aa0aa);font-size:11px;line-height:1.4}',
+    // 打开方式复用「悬浮机器人」外观那套 chip 分段控件，只把外边距归零贴到行尾。
+    '.wbs-usage-mode-seg{flex:0 0 auto;margin:0;padding:2px;gap:2px}',
+    '.wbs-usage-mode-seg .wbs-theme-opt{padding:4px 10px}',
+    // 胶囊样式选择：每项带一枚缩略胶囊，预览该配色的填充与手柄。
+    '.wbs-usage-style-block{margin-top:10px}',
+    '.wbs-style-options{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:6px}',
+    '.wbs-style-options button{display:inline-flex;align-items:center;gap:6px;min-width:0;padding:5px 8px;border:1px solid var(--wb-border-subtle,#e8eaee);border-radius:9px;background:var(--wb-bg-popover,#fff);color:var(--wb-color-text-primary,#1f1f1f);font:inherit;font-size:12px;line-height:1.4;cursor:pointer;transition:border-color .15s ease,box-shadow .15s ease}',
+    '.wbs-style-options button:hover{border-color:color-mix(in srgb,#8b5cf6 45%,transparent)}',
+    '.wbs-style-options button.is-active{border-color:color-mix(in srgb,#8b5cf6 72%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,#8b5cf6 42%,transparent)}',
+    '.wbs-style-options button:focus-visible{outline:2px solid color-mix(in srgb,#8b5cf6 55%,transparent);outline-offset:1px}',
+    '.wbs-style-options button span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.wbs-style-swatch{position:relative;flex:0 0 26px;width:26px;height:10px;border-radius:999px;background:linear-gradient(90deg,#4c1d95 0%,#7c3aed 46%,#c084fc 100%);box-shadow:inset 0 0 0 1px rgba(255,255,255,.2)}',
+    '.wbs-style-swatch::after{content:"";position:absolute;right:0;top:50%;width:10px;height:10px;margin-top:-5px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25)}',
+    '.wbs-style-swatch.is-gemini{background:linear-gradient(90deg,#1e3a8a 0%,#4d93f8 52%,#c4b5fd 100%)}',
+    '.wbs-style-swatch.is-claude{background:linear-gradient(90deg,#3f2a21 0%,#d97757 58%,#f4a37f 100%)}',
+    '.wbs-style-swatch.is-deepseek{background:linear-gradient(90deg,#1e3a8a 0%,#4d6bfe 56%,#a5c4ff 100%)}',
+    '.wbs-style-swatch.is-kimi{background:linear-gradient(90deg,#0f0f0f 0%,#3f3f46 58%,#d4d4d8 100%)}',
+    // 小窗设置模式：齿轮入口、提示条、模块抓手、置灰与拖动态。
+    '.wbs-session-usage-config{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--wbs-usage-text-secondary);cursor:pointer;transition:background-color .15s ease,color .15s ease}',
+    '.wbs-session-usage-config:hover{background:color-mix(in srgb,var(--wbs-usage-text,#1f1f1f) 8%,transparent);color:var(--wbs-usage-text)}',
+    '.wbs-session-usage-config[aria-pressed="true"]{background:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 16%,transparent);color:var(--wbs-usage-accent,#8b5cf6)}',
+    '.wbs-usage-config-bar{display:flex;align-items:center;gap:7px;margin:0 0 10px;padding:8px 10px;border-radius:var(--wbs-usage-radius-inner);border:1px solid color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 28%,transparent);background:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 7%,transparent);font-size:12px;line-height:1.4;color:var(--wbs-usage-text-secondary)}',
+    '.wbs-usage-config-bar[hidden]{display:none}',
+    '.wbs-usage-config-text{flex:1 1 auto;min-width:0;font-weight:500}',
+    // 抓手放在模块左侧预留的空槽里并纵向居中：以前绝对定位压在左上角，
+    // 正好盖住「进行中」「模型」「上下文窗口」这些标题，进入设置就像两套 UI 打架。
+    '.wbs-usage-module-grip{display:none;position:absolute;left:0;top:50%;transform:translateY(-50%);z-index:2;width:14px;height:18px;align-items:center;justify-content:center;border-radius:4px;background:transparent;color:var(--wbs-usage-text-tertiary,#8a8f99);opacity:.75;font-size:11px;line-height:1;cursor:grab;touch-action:none}',
+    '.is-configuring .wbs-usage-module-grip{display:inline-flex}',
+    '.is-configuring .wbs-usage-module-grip:hover{opacity:1;color:var(--wbs-usage-accent,#8b5cf6);background:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 12%,transparent)}',
+    '.is-configuring [data-usage-module]{position:relative;padding-left:18px;outline:1px dashed color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 26%,transparent);outline-offset:2px;border-radius:10px}',
+    '.is-configuring [data-usage-module].is-dragging{opacity:.72;outline-color:var(--wbs-usage-accent,#8b5cf6)}',
+    '.is-configuring .wbs-usage-tile{cursor:pointer;touch-action:none}',
+    '.wbs-usage-tile.is-off{opacity:.42;border-style:dashed;filter:grayscale(.7)}',
+    '.wbs-usage-tile.is-dragging{opacity:.85;box-shadow:0 10px 24px rgba(0,0,0,.18);transform:scale(1.02);z-index:3}',
+    '.is-configuring .wbs-usage-tile:hover{border-color:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 45%,transparent)}',
+    '.wbs-usage-slider-config{position:fixed;z-index:2147483001;box-sizing:border-box;max-width:calc(100vw - 24px);padding:12px;border:1px solid color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 24%,var(--wbs-usage-border,#e5e7eb));border-radius:14px;background:linear-gradient(180deg,color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 7%,var(--wbs-usage-surface,#fff)),var(--wbs-usage-surface,#fff) 46%);color:var(--wbs-usage-text,#1f1f1f);box-shadow:var(--wbs-usage-shadow-panel,0 18px 40px rgba(0,0,0,.24)),0 0 0 1px color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 8%,transparent);font:inherit}',
+    '.wbs-usage-slider-config[hidden]{display:none}',
+    '.wbs-usage-slider-config-title{font-size:12px;font-weight:600;color:var(--wbs-usage-text,#1f1f1f);display:inline-flex;align-items:center;gap:6px}',
+    '.wbs-usage-slider-config-title::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--wbs-usage-accent,#8b5cf6);box-shadow:0 0 0 3px color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 16%,transparent)}',
+    '.wbs-style-swatch.is-off{background:repeating-linear-gradient(135deg,#c7c9d1 0 4px,#e5e7eb 4px 8px)}',
+    // 拖拽视觉：源位置虚线、目标虚线高亮、幽灵块跟手。
+    '.wbs-usage-tile.is-drag-source{opacity:.3;border-style:dashed;filter:grayscale(.5)}',
+    '.wbs-usage-tile.is-drop-target{outline:2px dashed var(--wbs-usage-accent,#8b5cf6);outline-offset:2px;background:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 10%,transparent)}',
+    '[data-usage-module].is-drag-source{opacity:.35}',
+    '[data-usage-module].is-drop-target{outline:2px dashed var(--wbs-usage-accent,#8b5cf6);outline-offset:2px}',
+    '.wbs-usage-drag-ghost{position:fixed;z-index:2147483000;pointer-events:none;margin:0!important;opacity:.96;transform:rotate(-1.2deg) scale(1.03);border:1px solid var(--wbs-usage-accent,#8b5cf6);border-radius:12px;box-shadow:0 18px 40px rgba(0,0,0,.28);overflow:hidden;transition:none}',
+    '.wbs-usage-module-ghost{padding:4px 0;background:var(--wbs-usage-surface,#fff)}',
+    // 设置模式下被隐藏的滑条仍然可点：整体降透明度并轻度去色，特效保留便于辨认样式。
+    '.is-off-slider{opacity:.55;filter:grayscale(.35)}',
+    // 滑条样式面板：名字在上、完整胶囊居中、样式标签排在底部。
+    '.wbs-usage-slider-config-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 14%,transparent)}',
+    '.wbs-usage-slider-config-close{width:22px;height:22px;border:0;border-radius:6px;background:transparent;color:var(--wbs-usage-text-secondary,#5f6368);font-size:16px;line-height:1;cursor:pointer}',
+    '.wbs-usage-slider-config-close:hover{background:color-mix(in srgb,var(--wbs-usage-text,#1f1f1f) 8%,transparent)}',
+    // 样式列表：每一项本身就是一条完整胶囊，名称在上、纹理标签在右。
+    '.wbs-usage-slider-config-list{display:flex;flex-direction:column;gap:4px;max-height:min(64vh,520px);overflow-y:auto;overscroll-behavior:contain;padding-right:2px}',
+    '.wbs-usage-slider-config-item{display:flex;flex-direction:column;gap:4px;width:100%;padding:7px 8px;border:1px solid transparent;border-radius:11px;background:transparent;text-align:left;font:inherit;cursor:pointer;transition:background-color .12s ease,border-color .12s ease,box-shadow .12s ease}',
+    '.wbs-usage-slider-config-item:hover{background:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 7%,transparent)}',
+    '.wbs-usage-slider-config-item.is-active{background:var(--wbs-usage-accent-soft,rgba(139,92,246,.12));border-color:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 42%,transparent);box-shadow:0 4px 14px color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 16%,transparent)}',
+    '.wbs-usage-slider-item-head{display:flex;align-items:center;gap:6px;min-width:0}',
+    '.wbs-usage-slider-item-name{font-size:12px;font-weight:600;color:var(--wbs-usage-text,#1f1f1f);line-height:1.4}',
+    '.wbs-usage-slider-item-tag{font-size:11px;line-height:1.4;color:var(--wbs-usage-text-tertiary,#8a8f98)}',
+    '.wbs-usage-slider-item-check{margin-left:auto;font-style:normal;font-size:12px;font-weight:700;color:var(--wbs-usage-accent,#8b5cf6);opacity:0;transition:opacity .12s ease}',
+    '.wbs-usage-slider-config-item.is-active .wbs-usage-slider-item-check{opacity:1}',
+    '.wbs-usage-slider-item-capsule{border-radius:inherit}',
+    '.wbs-usage-slider-item-fill{pointer-events:none}',
+    '.wbs-usage-slider-item-knob{pointer-events:none}',
+    '.wbs-usage-slider-item-sheen{pointer-events:none}',
+    '.wbs-usage-slider-item-dots{position:absolute;inset:0;pointer-events:none}',
+    '.wbs-usage-slider-item-dot{position:absolute;width:2px;height:2px;border-radius:50%;background:rgba(255,255,255,.92);box-shadow:0 0 4px rgba(255,255,255,.7)}',
+    '.wbs-usage-slider-config-item.is-gemini .wbs-usage-slider-item-sheen{animation:wbs-usage-preview-breathe 3.2s ease-in-out infinite}',
+    '.wbs-usage-slider-config-item.is-claude .wbs-usage-slider-item-capsule{box-shadow:inset 0 0 12px rgba(255,196,150,.45)}',
+    '.wbs-usage-slider-config-item.is-deepseek .wbs-usage-slider-item-capsule{box-shadow:inset 0 0 14px rgba(77,107,254,.35)}',
+    '.wbs-usage-slider-config-item.is-kimi .wbs-usage-slider-item-dots{background:repeating-linear-gradient(90deg,rgba(255,255,255,.20) 0 1px,transparent 1px 4px);opacity:.55}',
+    '.wbs-usage-slider-config-item.is-kimi .wbs-usage-slider-item-dot{display:none}',
+    '.wbs-usage-slider-config-item.is-hidden .wbs-usage-slider-item-capsule.is-off{background:transparent;border:1px dashed color-mix(in srgb,var(--wbs-usage-text,#1f1f1f) 22%,transparent)}',
+    '.wbs-usage-slider-config-item.is-hidden .wbs-usage-slider-item-fill{width:0;background:color-mix(in srgb,var(--wbs-usage-text,#1f1f1f) 10%,transparent)!important}',
+    '@keyframes wbs-item-sheen{0%{transform:translateX(-36%)}60%,100%{transform:translateX(120%)}}',
+    // 钉住状态只换颜色与底色，不再旋转图钉：rotate(45deg) 绕 14px 盒中心转，
+    // 图钉本身的重心偏低，转完会明显偏出按钮中心，三个图标看着就不齐。
+    '.wbs-session-usage-pin svg{transition:color .18s ease,fill .18s ease}',
+    '.wbs-session-usage-pin[aria-pressed="true"] svg{transform:none}',
+    // 瓦片精致化：数值层级更清楚，标签更轻。
+    '.wbs-usage-tile{padding:9px 10px;border-radius:12px;border:1px solid color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 12%,transparent);background:linear-gradient(180deg,color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 9%,var(--wbs-usage-surface,#fff)),var(--wbs-usage-surface,#fff) 72%)}',
+    '.wbs-usage-tile-label{font-size:11px;letter-spacing:.2px;opacity:.72}',
+    '.wbs-usage-tile-value{font-size:15px;font-weight:650;letter-spacing:-.2px;font-variant-numeric:tabular-nums}',
+    // 模型明细：表头做成轻底色，正文行距与数值对齐统一。
+    '.wbs-session-usage-detail-head{padding:7px 10px;font-size:11px;font-weight:600;letter-spacing:.3px;color:var(--wbs-usage-text-secondary);background:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 8%,transparent);border:1px solid var(--wbs-usage-border-subtle);border-bottom:0;border-radius:10px 10px 0 0}',
+    '.wbs-session-usage-detail-body{padding:0 10px;border:1px solid var(--wbs-usage-border-subtle);border-top:0;border-radius:0 0 10px 10px}',
+    // 胶囊增强：轨道高光、满档发光、低档也有清楚的填充边缘。
+    '.wbs-session-usage-slider-track::after{content:"";position:absolute;inset:0;border-radius:inherit;background:linear-gradient(180deg,rgba(255,255,255,.34),rgba(255,255,255,0) 46%);pointer-events:none}',
+    '.wbs-session-usage-slider.is-max .wbs-session-usage-slider-track{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--wbs-slider-color,#8b5cf6) 55%,transparent),0 0 14px color-mix(in srgb,var(--wbs-slider-color,#8b5cf6) 32%,transparent)}',
+    '.wbs-session-usage-slider.is-max .wbs-session-usage-slider-knob{box-shadow:0 0 0 3px color-mix(in srgb,var(--wbs-slider-color,#8b5cf6) 26%,transparent),0 2px 6px rgba(0,0,0,.3)}',
+    '.wbs-session-usage-slider.is-max .wbs-session-usage-slider-value{text-shadow:0 0 10px color-mix(in srgb,var(--wbs-slider-color,#8b5cf6) 55%,transparent)}',
+    // 满档粒子层：移植 dsh-reasoning-glow（MIT，Copyright (c) 2026 The dsh-reasoning-glow authors）。
+    '.wbs-session-usage-slider-sparks{position:absolute;inset:0;border-radius:inherit;overflow:hidden;opacity:0;transition:opacity .3s ease;pointer-events:none}',
+    '.wbs-session-usage-slider.is-max .wbs-session-usage-slider-sparks{opacity:1}',
+    '.wbs-session-usage-slider-spark{position:absolute;border-radius:50%;background:rgba(255,255,255,.95);box-shadow:0 0 5px rgba(255,255,255,.6);opacity:0;animation:wbs-slider-spark-float 4.6s ease-in-out infinite}',
+    '@keyframes wbs-slider-spark-float{0%{opacity:0;transform:translate3d(0,4px,0) scale(.55)}15%{opacity:.95}50%{opacity:.45;transform:translate3d(1.6px,-3px,0) scale(1.06)}78%{opacity:.9}100%{opacity:0;transform:translate3d(-1.2px,-6px,0) scale(.7)}}',
+    // 满档填充换成多段渐变，从“进度条”变成“能量槽”。
+    '.wbs-session-usage-slider.is-max .wbs-session-usage-slider-fill{background:var(--wbs-slider-max-fill,linear-gradient(94deg,#7ca4ff 0%,#93a2ff 12%,#a2a6ff 24%,#aba8ff 34%,#b2a3fe 45%,#af99fe 56%,#9766e4 68%,#8a5ad8 78%,#714dc7 90%,#6752c9 100%))}',
+    // 低档也有末端辉光，不是一块死色。
+    '.wbs-session-usage-slider.is-charged:not(.is-max) .wbs-session-usage-slider-fill{box-shadow:0 0 8px color-mix(in srgb,var(--wbs-slider-color,#8b5cf6) 45%,transparent)}',
+    // 手柄改成白色径向球 + 双层投影，拖动时轻微放大。
+    '.wbs-session-usage-slider-knob{background:radial-gradient(circle closest-side,#fff 0 97%,rgba(255,255,255,0) 100%);filter:drop-shadow(0 1px 1.5px rgba(10,20,40,.25)) drop-shadow(0 4px 10px rgba(10,20,40,.18))}',
+    '.wbs-session-usage-slider-track.is-dragging .wbs-session-usage-slider-knob{transform:scale(1.06)}',
+    // 各主题的满档渐变：同一个能量槽口径，只换配色。
+    // 紧凑密度：缩减留白与字号，但保留明确的信息层级和可点击区域。
+    '.wbs-session-usage-detail-title-row{padding-bottom:8px;border-bottom:1px solid var(--wbs-usage-border-subtle)}',
+    '.wbs-session-usage-detail-title{font-size:13px;font-weight:650;letter-spacing:-.1px}',
+    '.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy{flex-basis:26px;width:26px;height:26px;border-radius:7px}',
+    '.wbs-session-usage-config svg,.wbs-session-usage-pin svg,.wbs-session-usage-copy svg{width:13px;height:13px}',
+    '.wbs-usage-config-bar{flex-wrap:wrap;gap:3px 7px;margin-bottom:8px;padding:6px 8px;border-radius:8px;font-size:11px}',
+    '.wbs-session-usage-hero{gap:6px;margin-top:8px;padding:10px;border-radius:var(--wbs-usage-radius-inner)}',
+    '.wbs-session-usage-hero-label{font-size:11px;line-height:1.3}',
+    '.wbs-session-usage-hero-pct{font-size:24px;line-height:1;letter-spacing:-.7px}',
+    '.wbs-session-usage-hero-meta{gap:0;padding-top:1px}',
+    '.wbs-session-usage-hero-used,.wbs-session-usage-hero-limit{font-size:11px;line-height:1.35}',
+    '.wbs-session-usage-hero-bar{height:var(--wbs-usage-hero-progress-height)}',
+    '.wbs-session-usage-legend-toggle{margin-top:3px;padding:1px 0;font-size:11px;line-height:1.45}',
+    '.wbs-session-usage-legend-item{grid-template-columns:6px minmax(0,1fr) 48px 40px;gap:6px;padding:1px 0;font-size:11px;line-height:1.45}',
+    '.wbs-session-usage-legend-value,.wbs-session-usage-legend-pct{font-size:11px}',
+    '.wbs-session-usage-model{gap:8px;margin-top:8px;padding:8px 10px;border-radius:var(--wbs-usage-radius-inner)}',
+    '.wbs-session-usage-model-label{font-size:11px}',
+    '.wbs-session-usage-model-trigger{height:26px;border-radius:7px;font-size:11px}',
+    '.wbs-session-usage-controls{gap:10px;margin-top:8px;padding:10px;border-radius:var(--wbs-usage-radius-inner)}',
+    '.wbs-session-usage-slider{gap:4px}',
+    '.wbs-session-usage-slider-head{min-height:16px}',
+    '.wbs-session-usage-slider-title,.wbs-session-usage-slider-value{font-size:11px;line-height:1.3}',
+    '.wbs-session-usage-slider-title::before{width:4px;height:4px;box-shadow:0 0 0 2px color-mix(in srgb,var(--wbs-slider-color,#8b5cf6) 14%,transparent)}',
+    '.wbs-session-usage-popover.is-pinned{border-color:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 42%,var(--wbs-usage-border));box-shadow:0 0 0 1px color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 10%,transparent),var(--wbs-usage-shadow-panel)}',
+    '.wbs-session-usage-popover.is-configuring{border-color:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 52%,var(--wbs-usage-border))}',
+    '.wbs-usage-module-grip{display:none;width:14px;height:18px}',
+    '.is-configuring .wbs-usage-module-grip{display:flex}',
+    // 设置预览与正式胶囊使用同一套类名、尺寸、分层、主题手柄和关键帧。
+    '.wbs-usage-slider-config{padding:10px;border-radius:14px}',
+    '.wbs-usage-slider-config-head{margin-bottom:6px;padding-bottom:6px}',
+    '.wbs-usage-slider-config-list{gap:3px}',
+    '.wbs-usage-slider-config-item{gap:3px;padding:6px 7px;border-radius:9px}',
+    '.wbs-usage-slider-item-head{line-height:1.3}',
+    '.wbs-usage-slider-item-name{font-size:11px}',
+    '.wbs-usage-slider-item-tag{font-size:10px}',
+    '.wbs-usage-slider-item-slider{display:block;width:100%}',
+    '.wbs-usage-slider-item-slider .wbs-session-usage-slider-track{height:24px;cursor:inherit}',
+    '.wbs-usage-slider-item-slider .wbs-session-usage-slider-star-dot{background:var(--wbs-preview-star,#fff);box-shadow:0 0 5px var(--wbs-preview-star,#fff)}',
+    '.wbs-usage-slider-item-slider .wbs-session-usage-slider-energy{animation:none}',
+    '.wbs-usage-slider-config-item.is-hidden .wbs-usage-slider-item-capsule{height:24px}',
+    '.wbs-usage-slider-config-item.is-hidden .wbs-usage-slider-item-knob{width:24px;height:24px;top:0;margin-left:-12px}',
+    '@keyframes wbs-usage-preview-breathe{0%,100%{filter:brightness(1)}50%{filter:brightness(1.16)}}',
+    // Codex：精密、直角、扫描线，整窗采用更紧的几何与等宽数字。
+    '.wbs-session-usage-popover[data-usage-slider-style="codex"]{--wbs-usage-radius-panel:12px;--wbs-usage-radius-inner:7px;--wbs-usage-accent:#10a37f;--wbs-usage-accent-soft:rgba(16,163,127,.14);--wbs-usage-theme-rail:linear-gradient(90deg,#b1a7ff,#3941ff 58%,#10a37f);--wbs-usage-theme-tint:rgba(16,163,127,.08);--wbs-usage-theme-glow:rgba(57,65,255,.13);--wbs-usage-theme-glow-soft:rgba(16,163,127,.06)}',
+    '.wbs-session-usage-popover[data-usage-slider-style="codex"] .wbs-session-usage-hero-pct,.wbs-session-usage-popover[data-usage-slider-style="codex"] .wbs-session-usage-slider-value{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:-.06em}',
+    // Codex 不再叠扫描线：1px 横纹放在 24px 胶囊上只像脏点，星光与极光已经够用。
+    // Codex 也保留星尘：五套主题现在共用同一套「填充 + 流星光」语言，
+    // 差异只在颜色与几何，不再靠删掉整层效果制造所谓“风格”。
+    // Gemini：四色光谱梁、星形手柄与流动光带。
+    '.wbs-session-usage-popover[data-usage-slider-style="gemini"]{--wbs-usage-radius-panel:18px;--wbs-usage-radius-inner:12px;--wbs-usage-accent:#6366f1;--wbs-usage-accent-soft:rgba(99,102,241,.14);--wbs-usage-theme-rail:linear-gradient(90deg,#4285f4,#9b72cb 38%,#d96570 68%,#f4b400);--wbs-usage-theme-glow:rgba(66,133,244,.17);--wbs-usage-theme-glow-soft:rgba(217,101,112,.08)}',
+    '.wbs-session-usage-popover[data-usage-slider-style="gemini"]::before{height:3px;background:linear-gradient(90deg,#4285f4,#9b72cb 38%,#d96570 68%,#f4b400);opacity:.9}',
+    '.wbs-session-usage-popover[data-usage-slider-style="gemini"] .wbs-session-usage-hero-pct{background:linear-gradient(92deg,#4285f4,#8b5cf6 55%,#d96570);-webkit-background-clip:text;background-clip:text;color:transparent}',
+    // Claude：暖陶色、纸感圆角与衬线数字，去掉科技噪点。
+    '.wbs-session-usage-popover[data-usage-slider-style="claude"]{--wbs-usage-radius-panel:14px;--wbs-usage-radius-inner:10px;--wbs-usage-accent:#d97757;--wbs-usage-accent-soft:rgba(217,119,87,.14);--wbs-usage-theme-rail:linear-gradient(90deg,#b45309,#d97757 58%,#f4b183);--wbs-usage-theme-tint:rgba(217,119,87,.09);--wbs-usage-theme-glow:rgba(217,119,87,.12);--wbs-usage-theme-glow-soft:rgba(244,177,131,.06)}',
+    // Claude 保留能量层与星尘，只把色调压暖；「去掉噪点」不再靠删效果实现。
+    // DeepSeek：品牌蓝、星云纵深与柔和白色光点。
+    '.wbs-session-usage-popover[data-usage-slider-style="deepseek"]{--wbs-usage-radius-panel:16px;--wbs-usage-radius-inner:11px;--wbs-usage-accent:#4d6bfe;--wbs-usage-accent-soft:rgba(77,107,254,.15);--wbs-usage-theme-rail:linear-gradient(90deg,#1e3a8a,#4d6bfe 58%,#a5c4ff);--wbs-usage-theme-glow:rgba(77,107,254,.2);--wbs-usage-theme-glow-soft:rgba(165,196,255,.08)}',
+    // Kimi：银灰极简、环形手柄与克制的顶部光带。
+    '.wbs-session-usage-popover[data-usage-slider-style="kimi"]{--wbs-usage-radius-panel:18px;--wbs-usage-radius-inner:12px;--wbs-usage-accent:#71717a;--wbs-usage-accent-soft:rgba(113,113,122,.15);--wbs-usage-theme-rail:linear-gradient(90deg,#18181b,#71717a 58%,#d4d4d8);--wbs-usage-theme-tint:rgba(113,113,122,.07);--wbs-usage-theme-glow:rgba(161,161,170,.12);--wbs-usage-theme-glow-soft:rgba(212,212,216,.05)}',
+    ':is(html[data-wbs-usage-motion="off"],html[data-wbs-lite="1"]) :is(.wbs-usage-slider-item-slider .wbs-session-usage-slider-energy,.wbs-session-usage-slider-knob){animation:none}',
+    '@media (prefers-reduced-motion:reduce){.wbs-usage-slider-item-slider .wbs-session-usage-slider-energy,.wbs-session-usage-slider-knob{animation:none}}',
+    // 消息指标进一步收紧为轻量摘要卡，不抢占回答正文。
+    '.wbs-message-usage{max-width:560px;margin:8px 0 2px;padding:8px 10px 9px;border-radius:10px;font-size:11px;line-height:1.4}',
+    '.wbs-message-usage-head{margin-bottom:2px}',
+    '.wbs-message-usage-title{font-size:11px}',
+    '.wbs-message-usage-model{padding:1px 7px;font-size:10px}',
+    '.wbs-message-usage-line{gap:6px 10px;margin-top:4px}',
+    '.wbs-message-usage-stat{flex-basis:72px;gap:1px}',
+    '.wbs-message-usage-stat-label{font-size:11px;line-height:1.3}',
+    '.wbs-message-usage-stat-value{font-size:13px;line-height:1.25}',
+    '.wbs-message-usage-session{gap:0;margin-top:6px;padding-top:6px}',
+    '.wbs-message-usage-subhead{font-size:11px}',
+    '.wbs-message-usage-models{margin-top:6px;border-radius:7px}',
+    // 每条回答末尾的本轮指标卡：单行指标、紧凑内边距，只做信息补充；
+    // 颜色明暗两套写死，宿主浅色/深色切换时跟着走。
+    '.wbs-message-usage{--wbs-message-accent:#4d6bfe;--wbs-message-muted:#667085;max-width:640px;margin:12px 0 4px;padding:11px 13px 12px;border:1px solid color-mix(in srgb,var(--wbs-message-accent) 16%,rgba(15,23,42,.12));border-radius:12px;background:linear-gradient(135deg,color-mix(in srgb,var(--wbs-message-accent) 6%,transparent),transparent 58%),rgba(255,255,255,.94);color:#1f2329;font-size:12px;line-height:1.5;box-sizing:border-box}',
+    '.wbs-message-usage *{box-sizing:border-box}',
+    '.wbs-message-usage-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}',
+    '.wbs-message-usage-title{display:inline-flex;align-items:center;gap:6px;min-width:0;font-size:12px;font-weight:650;letter-spacing:.01em}',
+    '.wbs-message-usage-dot{width:5px;height:5px;border-radius:50%;background:var(--wbs-message-accent);box-shadow:0 0 0 2.5px color-mix(in srgb,var(--wbs-message-accent) 16%,transparent);flex:0 0 auto}',
+    '.wbs-message-usage-model{max-width:58%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 8px;border-radius:999px;background:color-mix(in srgb,var(--wbs-message-accent) 10%,transparent);color:var(--wbs-message-accent);font-size:12px;font-weight:500}',
+    '.wbs-message-usage-line{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px 12px;min-width:0;margin-top:6px}',
+    '.wbs-message-usage-stat{display:inline-flex;flex:1 1 84px;flex-direction:column;align-items:flex-start;gap:2px;min-width:0;white-space:nowrap}',
+    '.wbs-message-usage-stat-label{font-size:11px;line-height:1.3;color:var(--wbs-message-muted)}',
+    '.wbs-message-usage-stat-value{max-width:100%;overflow:hidden;text-overflow:ellipsis;font-size:13px;line-height:1.25;font-weight:650;letter-spacing:-.01em;font-variant-numeric:tabular-nums;color:var(--wbs-message-accent)}',
+    '.wbs-message-usage-session{display:grid;grid-template-columns:minmax(0,1fr);gap:0;margin-top:9px;padding-top:8px;border-top:1px solid color-mix(in srgb,var(--wbs-message-accent) 14%,rgba(15,23,42,.08))}',
+    '.wbs-message-usage-subhead{font-size:12px;font-weight:650;color:var(--wbs-message-muted)}',
+    '.wbs-message-usage-session .wbs-message-usage-stat-value{color:inherit}',
+    '.wbs-message-usage-models{grid-column:1/-1;margin-top:9px;border:1px solid color-mix(in srgb,var(--wbs-message-accent) 12%,rgba(15,23,42,.1));border-radius:9px;overflow:hidden;container-type:inline-size}',
+    '.wbs-message-usage-model-row{display:grid;grid-template-columns:18px minmax(0,1fr) 50px 64px 54px;align-items:center;column-gap:10px;row-gap:3px;min-height:30px;padding:5px 10px 6px;font-size:11.5px;line-height:1.45}',
+    '.wbs-message-usage-model-row+.wbs-message-usage-model-row{border-top:1px solid color-mix(in srgb,var(--wbs-message-accent) 8%,rgba(15,23,42,.07))}',
+    '.wbs-message-usage-model-head{min-height:26px;padding:0 10px;font-size:10.5px;letter-spacing:.02em;background:color-mix(in srgb,var(--wbs-message-accent) 6%,rgba(15,23,42,.03));color:var(--wbs-message-muted);font-weight:600}',
+    '.wbs-message-usage-model-cell{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.wbs-message-usage-model-num{text-align:right;font-size:11.5px;line-height:1.45;font-variant-numeric:tabular-nums}',
+    'html.cb-dark .wbs-message-usage,html[data-theme="dark"] .wbs-message-usage,body[data-vscode-theme-name*="dark" i] .wbs-message-usage{--wbs-message-muted:#a8adb7;color:#f2f3f5;border-color:color-mix(in srgb,var(--wbs-message-accent) 28%,rgba(255,255,255,.12));background:linear-gradient(135deg,color-mix(in srgb,var(--wbs-message-accent) 12%,transparent),transparent 58%),rgba(32,33,38,.94)}',
+    'html.cb-dark .wbs-message-usage-stat-label,html[data-theme="dark"] .wbs-message-usage-stat-label,body[data-vscode-theme-name*="dark" i] .wbs-message-usage-stat-label,html.cb-dark .wbs-message-usage-subhead,html[data-theme="dark"] .wbs-message-usage-subhead,body[data-vscode-theme-name*="dark" i] .wbs-message-usage-subhead,html.cb-dark .wbs-message-usage-model-head,html[data-theme="dark"] .wbs-message-usage-model-head,body[data-vscode-theme-name*="dark" i] .wbs-message-usage-model-head{color:rgba(235,236,240,.66)}',
+    'html.cb-dark .wbs-message-usage-session,html[data-theme="dark"] .wbs-message-usage-session,body[data-vscode-theme-name*="dark" i] .wbs-message-usage-session{border-top-color:color-mix(in srgb,var(--wbs-message-accent) 18%,rgba(255,255,255,.08))}',
+    'html.cb-dark .wbs-message-usage-models,html[data-theme="dark"] .wbs-message-usage-models,body[data-vscode-theme-name*="dark" i] .wbs-message-usage-models{border-color:color-mix(in srgb,var(--wbs-message-accent) 16%,rgba(255,255,255,.1))}',
+    'html.cb-dark .wbs-message-usage-model-row+.wbs-message-usage-model-row,html[data-theme="dark"] .wbs-message-usage-model-row+.wbs-message-usage-model-row,body[data-vscode-theme-name*="dark" i] .wbs-message-usage-model-row+.wbs-message-usage-model-row{border-top-color:color-mix(in srgb,var(--wbs-message-accent) 12%,rgba(255,255,255,.08))}',
+    'html.cb-dark .wbs-message-usage-model-head,html[data-theme="dark"] .wbs-message-usage-model-head,body[data-vscode-theme-name*="dark" i] .wbs-message-usage-model-head{background:color-mix(in srgb,var(--wbs-message-accent) 8%,rgba(255,255,255,.05))}',
+    // 小窗里的模型选择：原生 select 保证在 Electron 里稳定可用，只重绘外观。
+    '.wbs-session-usage-model{display:flex;align-items:center;gap:10px;margin-top:10px;padding:10px 12px;border:1px solid var(--wbs-usage-border-subtle);border-radius:var(--wbs-usage-radius-inner);background:var(--wbs-usage-surface-raised)}',
+    '.wbs-session-usage-model-label{flex:0 0 auto;font-size:12px;color:var(--wbs-usage-text-secondary)}',
+    '.wbs-session-usage-model-field{position:relative;flex:1 1 auto;min-width:0}',
+    // 自绘模型触发条：与滑条同宽，名称过长省略，右侧固定小箭头。
+    '.wbs-session-usage-model-trigger{display:flex;align-items:center;width:100%;height:28px;padding:0 26px 0 9px;border:1px solid var(--wbs-usage-border-subtle);border-radius:8px;background:var(--wbs-usage-surface);color:var(--wbs-usage-text);font:inherit;font-size:12px;line-height:1.4;text-align:left;cursor:pointer;overflow:hidden}',
+    '.wbs-session-usage-model-trigger:hover{border-color:color-mix(in srgb,var(--wbs-usage-accent) 35%,var(--wbs-usage-border-subtle))}',
+    '.wbs-session-usage-model-trigger:focus-visible{outline:2px solid var(--wbs-usage-accent);outline-offset:2px}',
+    '.wbs-session-usage-model-trigger:disabled{opacity:.6;cursor:default}',
+    '.wbs-session-usage-model-trigger[aria-expanded="true"]{border-color:color-mix(in srgb,var(--wbs-usage-accent) 55%,var(--wbs-usage-border-subtle))}',
+    '.wbs-session-usage-model-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    // 模型菜单：固定定位挂 body，按当前主题复制小窗变量，不被浮层裁剪。
+    '.wbs-usage-model-menu{position:fixed;z-index:2147483005;box-sizing:border-box;padding:5px;border:1px solid var(--wbs-usage-border-subtle,rgba(127,127,127,.24));border-radius:10px;background:var(--wbs-usage-surface,#fff);color:var(--wbs-usage-text,#1f1f1f);box-shadow:var(--wbs-usage-shadow-panel,0 10px 28px rgba(0,0,0,.18));font-size:12px;line-height:1.4}',
+    '.wbs-usage-model-menu[hidden]{display:none}',
+    '.wbs-usage-model-row{display:flex;align-items:center;gap:2px;border-radius:7px}',
+    '.wbs-usage-model-row:hover{background:color-mix(in srgb,var(--wbs-usage-accent,#4d6bfe) 9%,transparent)}',
+    '.wbs-usage-model-pick{flex:1 1 auto;display:flex;align-items:center;gap:7px;min-width:0;padding:6px 7px;border:0;border-radius:7px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}',
+    // 名称必须完整：折行也不省略号，长模型名（带版本/后缀）也要能读全。
+    // 但只在词/破折号处折行（break-word），不能用 anywhere——那会把
+    // DeepSeek-V4.1-Flash 拆成「DeepSe/ek-/V4.1-/Flash」四段，行高翻三倍。
+    '.wbs-usage-model-pick-body{flex:1 1 auto;display:flex;flex-direction:column;gap:1px;min-width:0}',
+    '.wbs-usage-model-pick-name{min-width:0;white-space:normal;overflow-wrap:break-word;word-break:normal;line-height:1.35}',
+    '.wbs-usage-model-pick-note{min-width:0;color:var(--wbs-usage-text-tertiary,currentColor);font-size:10px;line-height:1.3;opacity:.8;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.wbs-usage-model-row.is-active .wbs-usage-model-pick-name{color:var(--wbs-usage-accent,#4d6bfe);font-weight:600}',
+    '.wbs-usage-model-pick-glyph{flex:0 0 16px;width:16px;height:16px;display:inline-flex;align-items:center;justify-content:center}',
+    '.wbs-usage-model-pick-glyph svg,.wbs-usage-model-pick-glyph img{width:16px;height:16px;display:block;border-radius:4px}',
+    // 单色档位图标：SVG 当 <img> 加载时 currentColor 会解析成黑色，改用遮罩 + currentColor，
+    // 图标颜色就跟着所在行的文字色走（深浅主题都对）。
+    '.wbs-message-usage-model-icon.is-mask{display:block;width:16px;height:16px;background-color:currentColor;-webkit-mask-image:var(--wbs-icon-mask);-webkit-mask-size:100% 100%;-webkit-mask-repeat:no-repeat;-webkit-mask-position:center;mask-image:var(--wbs-icon-mask);mask-size:100% 100%;mask-repeat:no-repeat;mask-position:center}',
+    '.wbs-usage-model-pick-rate{flex:0 0 auto;padding:0 5px;border-radius:999px;border:1px solid color-mix(in srgb,var(--wbs-usage-accent,#4d6bfe) 30%,transparent);background:color-mix(in srgb,var(--wbs-usage-accent,#4d6bfe) 10%,transparent);color:var(--wbs-usage-accent,#4d6bfe);font-size:10px;font-weight:650;line-height:15px;font-variant-numeric:tabular-nums}',
+    '.wbs-usage-model-pick-rate.is-discount{background:color-mix(in srgb,var(--wbs-usage-accent,#4d6bfe) 22%,transparent)}',
+    // 删除按钮每行都常显，压到 45% 不抢模型名的注意力；指针进到这一行才提亮。
+    '.wbs-usage-model-del{opacity:.45;transition:opacity .15s ease}',
+    '.wbs-usage-model-row:hover .wbs-usage-model-del,.wbs-usage-model-row:focus-within .wbs-usage-model-del{opacity:.88}',
+    '.wbs-session-usage-model-glyph{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px}',
+    '.wbs-session-usage-model-glyph svg,.wbs-session-usage-model-glyph img{width:16px;height:16px;display:block;border-radius:4px}',
+    '.wbs-session-usage-rate{color:var(--wbs-usage-text-secondary);font-variant-numeric:tabular-nums;text-align:right}',
+    '.wbs-session-usage-rate.is-discount{color:var(--wbs-usage-accent);font-weight:700}',
+    '.wbs-usage-model-check{flex:0 0 auto;width:11px;color:var(--wbs-usage-accent,#4d6bfe);opacity:0;font-style:normal;font-size:11px}',
+    '.wbs-usage-model-row.is-active .wbs-usage-model-check{opacity:1}',
+    '.wbs-usage-model-del,.wbs-usage-model-add{flex:0 0 auto;width:22px;height:22px;margin-right:3px;border:0;border-radius:6px;background:transparent;color:var(--wbs-usage-text-tertiary,#8a8f99);font:inherit;font-size:14px;line-height:1;cursor:pointer}',
+    '.wbs-usage-model-del:hover{color:#e5484d;background:rgba(229,72,77,.12)}',
+    '.wbs-usage-model-add:hover{color:var(--wbs-usage-accent,#4d6bfe);background:color-mix(in srgb,var(--wbs-usage-accent,#4d6bfe) 12%,transparent)}',
+    '.wbs-usage-model-group{padding:7px 7px 3px;border-top:1px solid var(--wbs-usage-border-subtle,rgba(127,127,127,.2));margin-top:4px;font-size:11px;color:var(--wbs-usage-text-tertiary,#8a8f99)}',
+    '.wbs-usage-model-empty{padding:8px 7px;color:var(--wbs-usage-text-tertiary,#8a8f99)}',
+    '.wbs-session-usage-model-chevron{position:absolute;right:10px;top:50%;width:6px;height:6px;margin-top:-4px;border-right:1px solid var(--wbs-usage-text-secondary);border-bottom:1px solid var(--wbs-usage-text-secondary);transform:rotate(45deg);pointer-events:none}',
+    '.wbs-session-usage-chip.wbs-usage-think-chip{color:#8b5cf6}',
+    '.wbs-ask-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 14px}',
+    '.wbs-ask-grid .wbs-ask-row{margin-top:2px}',
+    '.wbs-pcard-group{display:flex;align-items:baseline;gap:6px;margin:10px 0 0;font-size:12px;font-weight:600;color:var(--wb-icon-tertiary,#8a8f99)}',
     '.wbs-ask-label{display:flex;align-items:baseline;gap:6px;font-size:12px;color:var(--wb-color-text-secondary,#444);font-weight:600;min-width:0;line-height:1.3}',
-    '.wbs-ask-hint{font-size:11px;color:#9a9a9a;font-weight:400}',
+    '.wbs-ask-hint{font-size:12px;color:var(--wb-icon-tertiary,#9a9a9a);font-weight:400}',
     '.wbs-fab-settings .wbs-ask-row{margin-top:0}.wbs-fab-settings .wbs-ask-label{flex-direction:column;align-items:flex-start;gap:4px}.wbs-fab-settings .wbs-ask-hint{color:var(--wb-color-text-tertiary,#9a9a9a);line-height:1.5;overflow-wrap:anywhere}',
     '.wbs-robot-option{position:relative;text-align:center;line-height:normal}.wbs-robot-option input{position:absolute;opacity:0;width:1px;height:1px}.wbs-robot-option:has(input:focus-visible){outline:2px solid var(--wb-icon-secondary);outline-offset:1px}',
     '.wbs-switch{position:relative;display:inline-block;width:36px;height:20px;flex-shrink:0;cursor:pointer}',
@@ -22075,29 +28721,34 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-blur-ctrl input[type=range]{flex:1;min-width:0;accent-color:#f2f2f4;height:4px;cursor:pointer}',
     '.wbs-blur-val{font-size:11px;color:var(--wb-icon-tertiary,#888);flex-shrink:0;min-width:22px;text-align:right;font-variant-numeric:tabular-nums}',
     /* 所见即所得定制器浮层 */
-    /* 暂存提示词：position: fixed 用 right 锚定（left:auto），hover 时 width 增大 → 左边向左展开（参考 wbs-fab）；默认隐藏，JS 控制 display */
-    '.wbs-stash-inline{position:fixed;left:auto;display:flex;align-items:center;justify-content:flex-start;gap:0;width:32px;height:32px;border-radius:50%;background:var(--wb-button-primary-bg);cursor:pointer;flex-shrink:0;color:var(--wb-button-primary-fg);box-shadow:0 1px 3px rgba(0,0,0,.2);overflow:hidden;padding:0 8px;transition:width .18s,border-radius .18s,padding .15s,background .15s;z-index:auto;top:0;right:0}',
-    // 新版布局内联进操作栏按钮组（flex）：取消 fixed 参与布局，保持与其他按钮一致的圆形
-    '.wbs-stash-inline.wbs-stash-inline-inline{position:static;left:auto;right:auto;top:auto;border-radius:50%;box-shadow:none}',
-    '.wbs-stash-inline.wbs-stash-inline-inline:hover{width:113px;border-radius:40px}',
+    /* 暂存提示词：和机器人入口同一套语言——透明底、主题强调色图标、
+       hover 才浮出淡强调色底与内描边；不再用一块主色实心圆压在操作栏上。 */
+    '.wbs-stash-inline{position:fixed;left:auto;display:flex;align-items:center;justify-content:flex-start;gap:0;width:28px;height:28px;border-radius:8px;background:transparent;cursor:pointer;flex-shrink:0;color:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 72%,var(--wb-icon-secondary,#666));overflow:hidden;padding:0 6px;transition:width .18s ease,border-radius .18s ease,padding .15s ease,background .15s ease,box-shadow .15s ease;z-index:auto;top:0;right:0}',
+    '.wbs-stash-inline:hover{background:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 11%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 26%,transparent);color:var(--wbs-theme-accent,#4d6bfe)}',
+    '.wbs-stash-inline:active{background:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 18%,transparent)}',
+    '.wbs-stash-inline:focus-visible{outline:2px solid color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 58%,transparent);outline-offset:2px}',
+    // 新版布局内联进操作栏按钮组（flex）：取消 fixed 参与布局
+    '.wbs-stash-inline.wbs-stash-inline-inline{position:static;left:auto;right:auto;top:auto;border-radius:8px;box-shadow:none}',
+    '.wbs-stash-inline.wbs-stash-inline-inline:hover{width:113px;border-radius:9px}',
     '.wbs-stash-inline .wbs-stash-ico{display:flex;align-items:center;justify-content:center;flex-shrink:0}',
     '.wbs-stash-inline .wbs-stash-ico svg{width:16px;height:16px;display:block}',
-    '.wbs-stash-inline .wbs-stash-txt{opacity:0;max-width:0;overflow:hidden;white-space:nowrap;font-size:13px;font-weight:500;margin-left:0;transition:opacity .2s,max-width .25s,margin-left .25s}',
-    '.wbs-stash-inline:hover{width:113px;border-radius:40px;padding-right:5px}',
-    '.wbs-stash-inline:hover .wbs-stash-txt{opacity:1;max-width:76px;margin-left:7px}',
+    '.wbs-stash-inline .wbs-stash-txt{opacity:0;max-width:0;overflow:hidden;white-space:nowrap;font-size:12px;font-weight:550;margin-left:0;transition:opacity .2s,max-width .25s,margin-left .25s}',
+    '.wbs-stash-inline:hover{width:113px;border-radius:9px;padding-right:8px}',
+    '.wbs-stash-inline:hover .wbs-stash-txt{opacity:1;max-width:76px;margin-left:6px}',
     // EN 文案更长（Stash prompt / Quote text）：加宽展开胶囊与文案上限，避免 "prompt" 截断；
-    // 宽度按 icon(16)+gap(7)+文字(~90)+padding(13) 收紧，不留过多右侧留白
+    // 宽度按 icon(16)+gap(6)+文字(~90)+padding(12) 收紧，不留过多右侧留白
     'html[data-wbs-language="en"] .wbs-stash-inline:hover,html[data-wbs-language="en"] .wbs-stash-inline.wbs-stash-inline-inline:hover{width:128px}',
     'html[data-wbs-language="en"] .wbs-stash-inline:hover .wbs-stash-txt{max-width:96px}',
     '.wbs-theme-takeover-row{display:flex;align-items:center;flex-shrink:0;gap:12px;margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid var(--wb-border-subtle)}.wbs-theme-takeover-row>.wbs-pcard-title{flex:1;min-width:0}',
     '.wbs-theme-takeover-row:has(#wbs-theme-takeover:not(:checked)){margin-bottom:0;padding-bottom:0;border-bottom:0}',
-    '.wbs-explore-inline{position:fixed;left:auto;display:flex;align-items:center;justify-content:center;cursor:pointer;flex-shrink:0;z-index:auto;top:0;right:0;overflow:visible;padding:0 8px}',
-    /* 复用暂存按钮视觉（wbs-stash-inline 提供 32px 圆形/背景/阴影），但 hover 不变宽 */
-    '.wbs-stash-inline.wbs-explore-inline:not(.wbs-composer-native):hover,.wbs-stash-inline.wbs-explore-inline.wbs-stash-inline-inline:not(.wbs-composer-native):hover{width:32px!important;min-width:32px!important;height:32px!important;border-radius:50%;padding:0 8px}',
+    '.wbs-explore-inline{position:fixed;left:auto;display:flex;align-items:center;justify-content:center;cursor:pointer;flex-shrink:0;z-index:auto;top:0;right:0;overflow:visible;padding:0 6px}',
+    /* 复用暂存按钮视觉（wbs-stash-inline 提供 28px 方形/强调色），但 hover 不变宽 */
+    '.wbs-stash-inline.wbs-explore-inline:not(.wbs-composer-native):hover,.wbs-stash-inline.wbs-explore-inline.wbs-stash-inline-inline:not(.wbs-composer-native):hover{width:28px!important;min-width:28px!important;height:28px!important;border-radius:8px;padding:0 6px}',
     /* 图标常显；hover 无任何自身动画 */
     '.wbs-explore-ico{display:flex;align-items:center;justify-content:center}',
     // CodeBuddy 原生 IconButton：24px 方形、4px 圆角；仅暂存按钮保留展开文案。
-    '.wbs-stash-inline.wbs-composer-native,.wbs-stash-inline.wbs-composer-native:hover{box-sizing:border-box;width:24px!important;min-width:24px!important;max-width:24px;height:24px!important;border-radius:4px!important;padding:0!important;justify-content:center;box-shadow:none;transition:background .15s}',
+    '.wbs-stash-inline.wbs-composer-native,.wbs-stash-inline.wbs-composer-native:hover{box-sizing:border-box;width:24px!important;min-width:24px!important;max-width:24px;height:24px!important;border-radius:5px!important;padding:0!important;justify-content:center;box-shadow:none;transition:background .15s}',
+    '.wbs-stash-inline.wbs-composer-native:hover{background:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 12%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 24%,transparent)}',
     '.wbs-stash-inline.wbs-composer-native:not(.wbs-explore-inline){max-width:none;padding:0 4px!important;justify-content:flex-start;transition:width .18s,background .15s}',
     '.wbs-stash-inline.wbs-composer-native:not(.wbs-explore-inline):hover{width:calc(39px + var(--wbs-stash-text-width,65px))!important;padding-right:12px!important}',
     '.wbs-composer-native .wbs-stash-ico svg,.wbs-composer-native .wbs-explore-ico svg{width:16px;height:16px}',
@@ -22106,16 +28757,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-explore-pop{position:fixed;bottom:0;left:0;transform:translateY(6px);width:280px;max-width:84vw;opacity:0;visibility:hidden;transition:opacity .18s ease,transform .18s ease,visibility 0s linear .18s;z-index:22;pointer-events:none;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}',
     '.wbs-explore-pop::before{content:"";position:absolute;left:-12px;right:-12px;bottom:-14px;height:14px}',
     '.wbs-explore-pop.is-open{opacity:1;visibility:visible;transform:translateY(0);pointer-events:auto}',
-    /* 弹窗卡片：适配插件主题的毛玻璃；面板整体为默认箭头，仅选项 hover 变点击手型 */
-    '.wbs-explore-card{position:relative;padding:8px;border-radius:12px;background:color-mix(in srgb,var(--wb-bg-popover,#fff) 62%,transparent);backdrop-filter:blur(18px) saturate(1.3);-webkit-backdrop-filter:blur(18px) saturate(1.3);border:1px solid var(--wb-border-subtle,#ececec);box-shadow:0 12px 32px rgba(0,0,0,.18);color:var(--wb-color-text-primary,#1f1f1f);cursor:default}',
-    'html[data-wbs-theme-id="nebula"] .wbs-explore-card{background:color-mix(in srgb,var(--wb-bg-popover,#1a1729) 88%,transparent);background-color:color-mix(in srgb,var(--wb-bg-popover,#1a1729) 88%,transparent);box-shadow:0 14px 36px rgba(0,0,0,.38)}',
-    '.wbs-explore-item{position:relative;display:flex;align-items:center;gap:8px;padding:9px 10px;border-radius:8px;font-size:12px;color:var(--wb-color-text-primary,#1f1f1f);line-height:1.4;cursor:pointer}',
-    '.wbs-explore-insert{display:flex;align-items:center;justify-content:center;position:absolute;right:7px;top:50%;transform:translateY(-50%);width:26px;height:26px;border:1px solid var(--wb-border-subtle,#ddd);border-radius:6px;background:var(--wb-bg-primary,#fff);color:var(--wb-icon-secondary,#666);opacity:0;pointer-events:none;cursor:pointer}',
+    /* 快捷短语弹窗：与 daddy 小窗同一套表面语言（主题色薄底 + 细描边 + 柔阴影），
+       不再用一块纯白毛玻璃白片；深色下整体压暗、只用主题色做点缀。 */
+    '.wbs-explore-card{position:relative;padding:8px;border-radius:12px;background:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 4%,var(--wb-bg-popover,#fff));background-image:linear-gradient(180deg,color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 7%,transparent),transparent 64px);backdrop-filter:blur(18px) saturate(1.2);-webkit-backdrop-filter:blur(18px) saturate(1.2);border:1px solid color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 16%,var(--wb-border-subtle,#ececec));box-shadow:0 1px 2px rgba(15,23,42,.05),0 18px 40px -18px rgba(15,23,42,.4);color:var(--wb-color-text-primary,#1f1f1f);cursor:default}',
+    'html[data-wbs-theme-id="nebula"] .wbs-explore-card{background:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 8%,var(--wb-bg-popover,#1a1729));background-color:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 8%,var(--wb-bg-popover,#1a1729));box-shadow:0 20px 44px -18px rgba(0,0,0,.62)}',
+    'html.cb-dark .wbs-explore-card,html[data-theme="dark"] .wbs-explore-card,body[data-vscode-theme-name*="dark" i] .wbs-explore-card{background:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 10%,rgba(32,33,38,.96));background-image:linear-gradient(180deg,color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 14%,transparent),transparent 64px);border-color:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 24%,rgba(255,255,255,.1));box-shadow:0 2px 6px rgba(0,0,0,.28),0 22px 48px -20px rgba(0,0,0,.66)}',
+    '.wbs-explore-item{position:relative;display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:8px;font-size:12px;color:var(--wb-color-text-primary,#1f1f1f);line-height:1.4;cursor:pointer;transition:background .14s ease}',
+    '.wbs-explore-insert{display:flex;align-items:center;justify-content:center;position:absolute;right:7px;top:50%;transform:translateY(-50%);width:24px;height:24px;border:1px solid color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 26%,transparent);border-radius:7px;background:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 9%,transparent);color:var(--wbs-theme-accent,#4d6bfe);opacity:0;pointer-events:none;cursor:pointer;transition:background .14s ease,opacity .14s ease}',
     '.wbs-explore-item:hover .wbs-explore-insert,.wbs-explore-item:focus-within .wbs-explore-insert{opacity:1;pointer-events:auto}',
-    '.wbs-explore-it:focus-visible,.wbs-explore-insert:focus-visible{outline:2px solid var(--wb-accent-color,var(--wb-button-primary-bg,#555));outline-offset:1px}',
-    '.wbs-explore-insert:hover{color:var(--wb-color-text-primary,#222);background:var(--wb-bg-hover,#f3f3f3)}',
+    '.wbs-explore-it:focus-visible,.wbs-explore-insert:focus-visible{outline:2px solid color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 58%,transparent);outline-offset:1px}',
+    '.wbs-explore-insert:hover{color:var(--wbs-theme-accent,#4d6bfe);background:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 18%,transparent)}',
     '.wbs-explore-it{flex:1;min-width:0;padding-right:34px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-    '.wbs-explore-item:hover{background:color-mix(in srgb,var(--wb-bg-hover,#f3f3f3) 76%,transparent)}',
+    '.wbs-explore-item:hover{background:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 8%,transparent)}',
     /* 选项 hover：antd 风格 tooltip（半透明毛玻璃小气泡，出现在选项左侧，完全展示文字） */
     '.wbs-explore-tip{position:absolute;right:calc(100% + 10px);top:50%;transform:translateY(-50%);display:block;width:max-content;padding:5px 11px;border-radius:8px;font-size:11px;line-height:1.35;white-space:normal;word-break:break-word;max-width:240px;color:var(--wb-color-text-primary,#1f1f1f);background:var(--wb-bg-popover,#fff);border:1px solid color-mix(in srgb,var(--wb-border-subtle,#ececec) 65%,transparent);box-shadow:0 6px 20px rgba(0,0,0,.16);opacity:0;visibility:hidden;transition:opacity .15s ease;pointer-events:none;z-index:2}',
     'html[data-wbs-theme-id="nebula"] .wbs-explore-tip{background:color-mix(in srgb,var(--wb-bg-popover,#1a1729) 94%,transparent);background-color:color-mix(in srgb,var(--wb-bg-popover,#1a1729) 94%,transparent);border-color:var(--wb-border-strong,#3a3160);box-shadow:0 8px 24px rgba(0,0,0,.4);backdrop-filter:blur(14px) saturate(1.12);-webkit-backdrop-filter:blur(14px) saturate(1.12)}',
@@ -22126,13 +28779,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-explore-tip-body:hover::-webkit-scrollbar-thumb,.wbs-explore-tip-body::-webkit-scrollbar-thumb:hover{background:color-mix(in srgb,var(--wb-icon-secondary,#666) 45%,transparent)}',
     '.wbs-explore-tip::before{content:"";position:absolute;left:100%;top:50%;transform:translateY(-50%);border:5px solid transparent;border-left-color:var(--wb-border-subtle,#ececec)}',
     /* tooltip 显隐由 JS（mouseenter/mouseleave + 延迟）控制，CSS 不参与（避免合成器 hover 判定差异导致闪烁） */
-    '.wbs-explore-foot{display:flex;align-items:center;justify-content:space-between;padding:10px 6px 4px;margin-top:2px;border-top:1px solid var(--wb-border-subtle,#ececec)}',
-    '.wbs-explore-send-txt{font-size:12px;color:color-mix(in srgb,var(--wb-color-text-primary) 40%,transparent)}',
-    '.wbs-explore-edit{font-size:12px;font-weight:500;color:var(--wb-icon-secondary,#666);text-decoration:none;cursor:pointer}',
-    '.wbs-explore-edit:hover{color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-explore-foot{display:flex;align-items:center;justify-content:space-between;padding:9px 6px 3px;margin-top:2px;border-top:1px solid color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 12%,var(--wb-border-subtle,#ececec))}',
+    '.wbs-explore-send-txt{font-size:11.5px;color:color-mix(in srgb,var(--wb-color-text-primary) 46%,transparent);cursor:pointer}',
+    '.wbs-explore-send-txt:hover{color:var(--wbs-theme-accent,#4d6bfe)}',
+    '.wbs-explore-edit{font-size:11.5px;font-weight:600;color:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 82%,var(--wb-color-text-secondary,#666));text-decoration:none;cursor:pointer}',
+    '.wbs-explore-edit:hover{color:var(--wbs-theme-accent,#4d6bfe)}',
     '.wbs-stash-inline:active{background:var(--wb-button-primary-bg)}',
     /* 队列消息「暂存提示词」标签：入队的暂存消息在操作按钮最左侧 */
-    '.wbs-queue-tag{display:inline-flex;align-items:center;gap:4px;background:color-mix(in srgb,var(--wb-color-text-primary) 8%,transparent);color:var(--wb-color-text-secondary);border-radius:999px;font-size:11px;line-height:1;padding:5px 10px 5px 8px;margin-right:6px;font-weight:600;user-select:none;vertical-align:middle;white-space:nowrap}',
+    '.wbs-queue-tag{display:inline-flex;align-items:center;gap:4px;background:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 10%,transparent);color:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 78%,var(--wb-color-text-primary,#1f1f1f));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 18%,transparent);border-radius:999px;font-size:11px;line-height:1;padding:5px 10px 5px 8px;margin-right:6px;font-weight:600;user-select:none;vertical-align:middle;white-space:nowrap}',
     '.wbs-queue-tag svg{flex-shrink:0}',
     /* 会话模块 · 快捷短语列表区（增强页） */
     '.wbs-qp-area{margin-top:10px;border-top:1px solid var(--wb-border-subtle,#eee);padding-top:10px}',
@@ -22169,7 +28823,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-spin{display:inline-block;width:13px;height:13px;border:2px solid rgba(255,255,255,.35);border-top-color:#fff;border-radius:50%;animation:wbs-spin-rotate .8s linear infinite;vertical-align:-2px}',
     '@keyframes wbs-spin-rotate{to{transform:rotate(360deg)}}',
     /* ===== 新版 Tab 布局（账号/主题/增强）===== */
-    '.wbs-tabs{display:flex;gap:6px;padding:10px 14px 0;background:color-mix(in srgb,var(--wb-bg-secondary,#fff) 25%,transparent);overflow-x:auto;scrollbar-width:none}',
+    // 头与标签栏不参与伸缩：面板变矮时只压内容区，否则标签会被挤到十几像素高，切 tab 时高度来回跳。
+    '.wbs-tabs{display:flex;flex:0 0 auto;gap:6px;padding:10px 14px 0;background:color-mix(in srgb,var(--wb-bg-secondary,#fff) 25%,transparent);overflow-x:auto;scrollbar-width:none}',
     '.wbs-tabs::-webkit-scrollbar{display:none}',
     '.wbs-tab{flex:1 0 66px;min-width:66px;display:flex;align-items:center;justify-content:center;gap:6px;padding:8px 4px;border:none;border-radius:10px;background:transparent;color:var(--wb-icon-secondary,#666);font-size:13px;font-weight:600;cursor:pointer;transition:all .18s;font-family:inherit;white-space:nowrap}',
     '.wbs-tab-ico{font-size:14px;line-height:1}',
@@ -22183,8 +28838,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-settings-copy strong{font-size:12px;color:var(--wb-color-text-primary,#1f1f1f);font-weight:650}',
     '.wbs-settings-copy span{font-size:11px;line-height:1.5;color:var(--wb-icon-tertiary,#999);white-space:normal;overflow-wrap:anywhere}',
     /* 分组卡片（主题/增强 tab） */
-    '.wbs-pcard{background:color-mix(in srgb,var(--wb-bg-secondary,#fff) 18%,transparent);border:1px solid var(--wb-border-subtle,#f0f0f0);border-radius:14px;padding:10px 12px;margin-bottom:8px;backdrop-filter:blur(16px) saturate(1.2);-webkit-backdrop-filter:blur(16px) saturate(1.2)}',
-    '.wbs-pcard-title{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:700;color:var(--wb-color-text-primary,#1f1f1f);margin-bottom:8px}',
+    '.wbs-pcard{background:color-mix(in srgb,var(--wb-bg-secondary,#fff) 18%,transparent);border:1px solid var(--wb-border-subtle,#f0f0f0);border-radius:14px;padding:9px 11px;margin-bottom:8px;backdrop-filter:blur(16px) saturate(1.2);-webkit-backdrop-filter:blur(16px) saturate(1.2)}',
+    '.wbs-pcard-title{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:700;color:var(--wb-color-text-primary,#1f1f1f);margin-bottom:6px}',
+    // daddy小窗标题右侧的总开关：关掉即隐藏机器人入口与浮层。
+    '.wbs-usage-card-head{justify-content:space-between;margin-bottom:8px}',
+    '.wbs-usage-card-head>span{min-width:0}',
     '.wbs-pcard-sub{font-size:11px;color:var(--wb-icon-tertiary,#999);font-weight:400}',
     '.wbs-auto-card{display:flex;flex:1;flex-direction:column;min-height:0;margin-bottom:0}',
     '.wbs-auto-toolbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;flex-shrink:0}.wbs-auto-toolbar .wbs-pcard-title{margin-bottom:0}.wbs-auto-toolbar>.wbs-auto-toolbar-actions{flex-basis:100%;justify-content:flex-start}.wbs-auto-toolbar .wbs-sess-bbtn{font-size:11px;padding:5px 8px}',
@@ -22202,6 +28860,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-auto-enabled{flex:0 0 auto;margin-left:4px}.wbs-auto-actions{display:flex;gap:2px;flex:0 0 auto}.wbs-auto-icon{display:inline-flex;align-items:center;justify-content:center;width:27px;height:27px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--wb-icon-secondary,#666);cursor:pointer;line-height:27px}.wbs-auto-icon svg{width:15px;height:15px;display:block;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round}.wbs-auto-icon:hover,.wbs-auto-icon:focus-visible{background:var(--wb-bg-hover,#f0f0f0);color:var(--wb-color-text-primary,#1f1f1f);outline:none}.wbs-auto-icon.danger:hover{color:#d04a4a}.wbs-auto-icon.is-running,.wbs-auto-icon.is-running:hover{opacity:1;filter:none;background:transparent;color:var(--wb-icon-secondary,#666);cursor:pointer}.wbs-auto-icon:disabled{opacity:.45;cursor:wait}',
     '.wbs-auto-icon.is-stopping,.wbs-auto-icon.is-stopping:hover{opacity:.5;background:transparent;color:var(--wb-icon-secondary,#999);cursor:wait}.wbs-auto-icon.is-stopping svg{fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round}.wbs-auto-icon.is-stopping .wbs-auto-stopping-svg{transform-origin:center;animation:wbs-auto-spin .9s linear infinite}@keyframes wbs-auto-spin{to{transform:rotate(360deg)}}',
     '.wbs-auto-empty{padding:18px 8px;text-align:center;color:var(--wb-icon-tertiary,#999);font-size:12px}',
+    '.wbs-auto-notice{flex:0 0 auto;margin:0 0 7px;padding:7px 9px;border:1px solid var(--wb-border-subtle,#e7e7e7);border-radius:8px;background:var(--wb-bg-tertiary,#f5f5f5);color:var(--wb-color-text-secondary,#666);font-size:11px;line-height:1.5;overflow-wrap:anywhere}',
     '.wbs-auto-cap-link{display:flex;justify-content:flex-end;margin-top:7px}.wbs-auto-textbtn{padding:3px 4px;border:0;background:transparent;color:var(--wb-color-text-secondary,#666);font:inherit;font-size:11px;cursor:pointer}.wbs-auto-textbtn:hover{color:var(--wb-color-text-primary,#1f1f1f);text-decoration:underline}',
     '#wbs-auto-discover.is-loading svg{animation:wbs-auto-discover-pulse 1s ease-in-out infinite}@keyframes wbs-auto-discover-pulse{50%{opacity:.35}}#wbs-auto-discover:disabled{cursor:wait;opacity:.68}',
     '.wbs-modal.wbs-auto-discovery-modal{display:grid;grid-template-rows:auto auto minmax(0,1fr);gap:9px;width:calc(100% - 24px);max-width:620px;height:min(560px,calc(100% - 28px));box-sizing:border-box;overflow:hidden}.wbs-auto-discovery-note{margin-top:3px;color:var(--wb-color-text-secondary,#666);font-size:11px;line-height:1.45}.wbs-auto-discovery-toolbar{display:flex;align-items:center;gap:7px;margin-top:8px}.wbs-auto-discovery-search{box-sizing:border-box;flex:1;min-width:0;height:32px;padding:6px 10px;border:1px solid var(--wb-border-default,#ddd);border-radius:8px;background:var(--wb-bg-popover,#fff);color:var(--wb-color-text-primary,#1f1f1f);font:inherit;font-size:12px;outline:none}.wbs-auto-discovery-search:focus{border-color:var(--wb-button-primary-bg,#1f1f1f);box-shadow:0 0 0 2px color-mix(in srgb,var(--wb-button-primary-bg,#1f1f1f) 18%,transparent)}.wbs-auto-discovery-search::placeholder{color:var(--wb-icon-tertiary,#888)}.wbs-auto-discovery-filter{flex:0 0 auto;height:32px;padding:0 10px;border:1px solid var(--wb-border-default,#ddd);border-radius:8px;background:var(--wb-bg-tertiary,#f5f5f5);color:var(--wb-color-text-secondary,#666);font:inherit;font-size:11px;cursor:pointer}.wbs-auto-discovery-filter:hover,.wbs-auto-discovery-filter.active{border-color:var(--wb-button-primary-bg,#1f1f1f);background:var(--wb-button-primary-bg,#1f1f1f);color:var(--wb-button-primary-fg,#fff)}.wbs-auto-discovery-filter:focus-visible{outline:2px solid var(--wb-button-primary-bg,#1f1f1f);outline-offset:1px}',
@@ -22215,6 +28874,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-modal.wbs-auto-cap-modal{display:flex;flex-direction:column;width:calc(100% - 24px);max-width:none;height:min(560px,calc(100% - 28px));box-sizing:border-box}.wbs-auto-protocol{flex:1;min-height:0;margin:0 0 12px;padding:10px;overflow:auto;border:1px solid var(--wb-border-subtle,#ededed);border-radius:8px;background:var(--wb-bg-tertiary,#f5f5f5);color:var(--wb-color-text-primary,#1f1f1f);font:10.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}',
     'html.cb-dark .wbs-auto-row,html[data-theme="dark"] .wbs-auto-row,body[data-vscode-theme-name*="dark" i] .wbs-auto-row{background:color-mix(in srgb,var(--wb-bg-secondary,#202126) 50%,transparent)}html.cb-dark .wbs-auto-status.off,html[data-theme="dark"] .wbs-auto-status.off,body[data-vscode-theme-name*="dark" i] .wbs-auto-status.off{background:rgba(255,255,255,.08)}html.cb-dark .wbs-auto-protocol,html[data-theme="dark"] .wbs-auto-protocol,body[data-vscode-theme-name*="dark" i] .wbs-auto-protocol,html.cb-dark .wbs-auto-log-output,html[data-theme="dark"] .wbs-auto-log-output,body[data-vscode-theme-name*="dark" i] .wbs-auto-log-output{background:rgba(255,255,255,.06)}html.cb-dark .wbs-auto-log-run,html[data-theme="dark"] .wbs-auto-log-run,body[data-vscode-theme-name*="dark" i] .wbs-auto-log-run,html.cb-dark .wbs-auto-discovery-item,html[data-theme="dark"] .wbs-auto-discovery-item,body[data-vscode-theme-name*="dark" i] .wbs-auto-discovery-item{background:color-mix(in srgb,var(--wb-bg-secondary,#202126) 50%,transparent)}html.cb-dark .wbs-auto-field input,html.cb-dark .wbs-auto-field select,html.cb-dark .wbs-auto-field textarea,html.cb-dark .wbs-auto-discovery-search,html[data-theme="dark"] .wbs-auto-field input,html[data-theme="dark"] .wbs-auto-field select,html[data-theme="dark"] .wbs-auto-field textarea,html[data-theme="dark"] .wbs-auto-discovery-search,body[data-vscode-theme-name*="dark" i] .wbs-auto-field input,body[data-vscode-theme-name*="dark" i] .wbs-auto-field select,body[data-vscode-theme-name*="dark" i] .wbs-auto-field textarea,body[data-vscode-theme-name*="dark" i] .wbs-auto-discovery-search{background:var(--wb-bg-popover,#202126);border-color:var(--wb-border-subtle,rgba(255,255,255,.18));color:var(--wb-color-text-primary,#f2f3f5)}',
     '.wbs-auto-schedule{margin-top:5px}.wbs-auto-schedule [hidden]{display:none!important}.wbs-auto-weekdays{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;flex-basis:100%}.wbs-auto-schedule select{width:auto;max-width:100%;height:28px;padding:3px 7px;border:1px solid var(--wb-border-default,#ddd);border-radius:7px;background:var(--wb-bg-popover,#fff);color:var(--wb-color-text-primary,#1f1f1f);font:inherit}.wbs-auto-schedule input[type="time"]{width:106px;height:28px;padding:3px 6px}.wbs-auto-schedule input[type="datetime-local"]{width:205px;max-width:100%;height:28px;padding:3px 6px}.wbs-auto-schedule label{max-width:100%}.wbs-auto-schedule-hint{flex-basis:100%;font-size:10px;color:var(--wb-color-text-secondary,#666);line-height:1.45}.wbs-auto-schedule select:focus-visible{outline:2px solid var(--wb-button-primary-bg,#1f1f1f);outline-offset:1px}',
+    // 内置任务提示是这条只读弹窗里唯一的说明，字号要比 10px 的定时提示更大才读得清
+    '.wbs-auto-builtin-notice{flex:0 0 auto;margin:0 0 8px;padding:8px 10px;border:1px solid var(--wb-border-subtle,#e7e7e7);border-radius:8px;background:var(--wb-bg-tertiary,#f5f5f5);color:var(--wb-color-text-primary,#1f1f1f);font-size:13px;line-height:1.55;overflow-wrap:anywhere}',
     '.wbs-auto-check input,.wbs-auto-trigger-options input[type="checkbox"],.wbs-auto-schedule input[type="checkbox"]{appearance:none;-webkit-appearance:none;display:inline-grid;place-content:center;flex:0 0 14px;width:14px;height:14px;margin:0;padding:0;border:1px solid var(--wb-border-default,#bbb);border-radius:4px;background:var(--wb-bg-popover,#fff);cursor:pointer}.wbs-auto-check input:checked,.wbs-auto-trigger-options input[type="checkbox"]:checked,.wbs-auto-schedule input[type="checkbox"]:checked{background:var(--wb-button-primary-bg,#1f1f1f);border-color:var(--wb-button-primary-bg,#1f1f1f)}.wbs-auto-check input:checked:after,.wbs-auto-trigger-options input[type="checkbox"]:checked:after,.wbs-auto-schedule input[type="checkbox"]:checked:after{content:"";width:6px;height:3px;border-left:1.5px solid var(--wb-button-primary-fg,#fff);border-bottom:1.5px solid var(--wb-button-primary-fg,#fff);transform:translateY(-1px) rotate(-45deg)}.wbs-auto-check input:focus-visible,.wbs-auto-trigger-options input[type="checkbox"]:focus-visible,.wbs-auto-schedule input[type="checkbox"]:focus-visible{outline:2px solid var(--wb-button-primary-bg,#1f1f1f);outline-offset:2px}',
     /* 免打扰：标题行右置批量开关 + 三列 grid 对齐（标题/小标题/开关，所有小标题左对齐） */
     '.wbs-nd-head{display:flex;align-items:center;gap:6px}',
@@ -22529,7 +29190,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-telemetry-help:hover,.wbs-telemetry-help:focus{color:var(--wb-color-text-primary,#1f1f1f)}',
     '.wbs-telemetry-tooltip{position:absolute;z-index:20;left:0;top:calc(100% + 7px);width:245px;padding:7px 9px;border:1px solid var(--wb-border-default,rgba(0,0,0,.14));border-radius:7px;background:var(--wb-bg-primary,#fff);box-shadow:0 6px 18px rgba(0,0,0,.14);color:var(--wb-color-text-primary,#1f1f1f);font-size:11px;font-weight:400;line-height:1.5;white-space:normal;opacity:0;visibility:hidden;pointer-events:none;transform:translateY(-2px);transition:opacity .12s,transform .12s,visibility .12s}',
     '.wbs-telemetry-help:hover .wbs-telemetry-tooltip,.wbs-telemetry-help:focus .wbs-telemetry-tooltip{opacity:1;visibility:visible;transform:translateY(0)}',
-    '.wbs-qp-insert-tooltip{position:fixed;z-index:2147483647;box-sizing:border-box;width:max-content;max-width:calc(100vw - 16px);transform:none;overflow-wrap:anywhere}.wbs-qp-insert-tooltip.is-visible{opacity:1;visibility:visible;transform:none}',
+    '.wbs-qp-insert-tooltip{position:fixed;z-index:2147483647;box-sizing:border-box;width:max-content;max-width:calc(100vw - 16px);transform:none;overflow-wrap:anywhere;border-radius:8px;border-color:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 20%,var(--wb-border-default,rgba(0,0,0,.14)));background:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 5%,var(--wb-bg-primary,#fff));box-shadow:0 1px 2px rgba(15,23,42,.05),0 8px 22px -10px rgba(15,23,42,.32)}.wbs-qp-insert-tooltip.is-visible{opacity:1;visibility:visible;transform:none}',
     '.wbs-explore-action-tip .wbs-explore-tip{opacity:0!important;visibility:hidden!important;pointer-events:none!important}',
     'html.cb-dark .wbs-qp-insert-tooltip,html[data-theme="dark"] .wbs-qp-insert-tooltip,body[data-vscode-theme-name*="dark" i] .wbs-qp-insert-tooltip{background:var(--wb-bg-popover,#202126);color:var(--wb-color-text-primary,#f2f3f5);border-color:var(--wb-border-default,rgba(255,255,255,.16));box-shadow:0 6px 18px rgba(0,0,0,.4)}',
     '.wbs-fork-tooltip{position:fixed;z-index:2147483647;box-sizing:border-box;width:max-content;max-width:min(255px,calc(100vw - 16px));transform:none;overflow-wrap:anywhere;white-space:normal}.wbs-fork-tooltip.is-visible{opacity:1;visibility:visible;transform:none}',
@@ -22606,10 +29267,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-wp-custom.active::before{content:"";position:absolute;top:8px;right:8px;width:8px;height:5px;border-left:2px solid var(--wb-button-primary-fg,#fff);border-bottom:2px solid var(--wb-button-primary-fg,#fff);transform:rotate(-45deg);z-index:2}',
     '.wbs-wp-custom .wbs-wp-badge{background:rgba(0,0,0,.35)}',
     /* 主题切换 segmented（默认 / WorkDaddy / 官方内置深色主题）：样式与下方壁纸来源切换按钮统一 */
-    '.wbs-theme-seg{display:flex;background:var(--wb-bg-tertiary,#f0f0f0);border-radius:10px;padding:3px;gap:3px;margin-bottom:8px}',
+    '.wbs-theme-seg{display:flex;flex-wrap:wrap;justify-content:flex-start;background:var(--wb-bg-tertiary,#f0f0f0);border-radius:10px;padding:3px;gap:3px;margin-bottom:8px}',
     '.wbs-theme-status{min-height:16px;margin:-2px 0 8px;color:var(--wb-color-text-secondary,#68686d);font-size:11px;line-height:16px}.wbs-theme-status[data-state="saved"],.wbs-theme-status[data-state="saved-error"]{color:var(--wb-status-warning,#9a5b00)}.wbs-theme-status[data-state="error"]{color:var(--wb-status-error,#a52828)}',
     '.wbs-theme-option{position:relative;text-align:center;line-height:normal}.wbs-theme-option input{position:absolute;opacity:0;width:1px;height:1px}.wbs-theme-option:has(input:focus-visible){outline:2px solid var(--wb-icon-secondary);outline-offset:1px}',
-    '.wbs-theme-opt{flex:1;min-width:0;padding:6px 4px;border:none;border-radius:8px;background:transparent;color:var(--wb-icon-secondary,#666);font-size:12px;font-weight:600;cursor:pointer;transition:all .15s;font-family:inherit;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.wbs-theme-opt{flex:0 0 auto;min-width:0;padding:6px 11px;border:none;border-radius:8px;background:transparent;color:var(--wb-icon-secondary,#666);font-size:12px;font-weight:600;cursor:pointer;transition:background .15s,color .15s,box-shadow .15s;font-family:inherit;white-space:nowrap}',
     '#wbs-theme-seg .wbs-theme-option:has(input[value="system"]){flex:1.5}',
     '.wbs-theme-opt:hover{color:var(--wb-color-text-primary,#1f1f1f)}',
     '.wbs-theme-opt.active{background:var(--wb-button-primary-bg,#1f1f1f);color:var(--wb-button-primary-fg,#fff);box-shadow:0 1px 4px rgba(0,0,0,.2)}',
@@ -22770,7 +29431,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-usage-period{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:16px 0 12px;color:var(--wb-color-text-secondary,#667085);font-size:11px}.wbs-usage-segment{display:inline-flex;align-items:center;gap:2px;max-width:100%;padding:3px;border:1px solid var(--wb-border-subtle,#eee);border-radius:9px;background:var(--wb-bg-tertiary,#f5f6f8)}.wbs-usage-segment button{min-width:55px;height:27px;padding:0 9px;border:0;border-radius:6px;background:transparent;color:var(--wb-color-text-secondary,#667085);font:inherit;font-size:11px;cursor:pointer;white-space:nowrap}.wbs-usage-segment button.active{background:var(--wb-bg-popover,#fff);color:var(--wb-color-text-primary,#1f1f1f);font-weight:600;box-shadow:0 1px 4px rgba(0,0,0,.1)}.wbs-usage-segment button:disabled{opacity:.55;cursor:wait}.wbs-usage-segment button:focus-visible,.wbs-trend-legend button:focus-visible{outline:2px solid var(--wbs-primary);outline-offset:2px}',
     // 分组统计（按账号/按模型）：总览沿用主题色，其余序列改用互不相同的色相，
     // 每个色相在浅色/深色主题各有一份定义（--wbs-series-*），避免同色明度梯变难以区分。
-    '.wbs-trend-panel,.wbs-usage-pie-section{--wbs-chart-base:var(--wbs-credit-theme-color,var(--wbs-primary));--wbs-trend-series-1:var(--wbs-chart-base);--wbs-trend-series-2:var(--wbs-series-2);--wbs-trend-series-3:var(--wbs-series-3);--wbs-trend-series-4:var(--wbs-series-4);--wbs-trend-series-5:var(--wbs-series-5);--wbs-trend-series-6:var(--wbs-series-6);--wbs-trend-series-7:var(--wbs-series-7);--wbs-trend-series-8:var(--wbs-series-8);--wbs-trend-series-9:var(--wbs-series-9);--wbs-trend-series-10:var(--wbs-series-10);--wbs-trend-series-11:var(--wbs-series-11);--wbs-trend-series-12:var(--wbs-series-12)}',
+    '.wbs-trend-panel,.wbs-usage-pie-section,.wbs-usage-stack-section{--wbs-chart-base:var(--wbs-credit-theme-color,var(--wbs-primary));--wbs-trend-series-1:var(--wbs-chart-base);--wbs-trend-series-2:var(--wbs-series-2);--wbs-trend-series-3:var(--wbs-series-3);--wbs-trend-series-4:var(--wbs-series-4);--wbs-trend-series-5:var(--wbs-series-5);--wbs-trend-series-6:var(--wbs-series-6);--wbs-trend-series-7:var(--wbs-series-7);--wbs-trend-series-8:var(--wbs-series-8);--wbs-trend-series-9:var(--wbs-series-9);--wbs-trend-series-10:var(--wbs-series-10);--wbs-trend-series-11:var(--wbs-series-11);--wbs-trend-series-12:var(--wbs-series-12)}',
     '.wbs-trend-controls{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:9px}.wbs-trend-modes{flex-shrink:0}.wbs-trend-modes button{min-width:48px}.wbs-trend-legend{display:flex;align-items:center;gap:6px;flex:1;flex-wrap:wrap;min-width:140px;max-height:74px;overflow-y:auto;scrollbar-width:none}.wbs-trend-legend::-webkit-scrollbar{display:none}.wbs-trend-legend button{display:inline-flex;align-items:center;gap:6px;max-width:165px;height:27px;padding:0 8px;border:1px solid var(--wb-border-subtle,#eee);border-radius:6px;background:var(--wb-bg-popover,#fff);color:var(--wb-color-text-secondary,#667085);font:inherit;font-size:11px;cursor:pointer;opacity:.55}.wbs-trend-legend button.active{opacity:1;color:var(--wb-color-text-primary,#1f1f1f)}.wbs-trend-legend button i{flex:none;width:8px;height:8px;border-radius:50%;background:var(--wbs-series-color);color:var(--wbs-series-color)}.wbs-trend-legend button span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.wbs-trend-no-series{font-size:11px;color:var(--wb-color-text-secondary,#667085)}',
     '.wbs-token-stats-actions{display:flex;justify-content:flex-end;gap:7px;margin:2px 0 12px}.wbs-token-stats-actions button{height:30px;padding:0 14px;border-radius:7px;font:inherit;font-size:11px;cursor:pointer}.wbs-token-stats-search{border:1px solid var(--wb-button-primary-bg,#1f1f1f);background:var(--wb-button-primary-bg,#1f1f1f);color:var(--wb-button-primary-fg,#fff)}.wbs-token-stats-reset{border:1px solid var(--wb-border-default,#e2e4e8);background:var(--wb-bg-tertiary,#f5f6f8);color:var(--wb-color-text-secondary,#667085)}.wbs-token-stats-actions button:disabled{opacity:.55;cursor:wait}',
     '.wbs-token-stats-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px}',
@@ -22782,6 +29443,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-pie-row.is-preview{background:var(--wb-bg-hover);border-radius:5px}.wbs-pie-row{padding:3px 4px;box-sizing:border-box}@media(max-width:900px) and (min-width:701px),(max-width:420px){.wbs-usage-pie{grid-template-columns:90px minmax(0,1fr);gap:8px}.wbs-pie-plot{width:90px;height:90px}.wbs-pie-row{grid-template-columns:6px minmax(0,1fr) auto;gap:4px}.wbs-pie-percent{grid-column:3;font-size:10px}.wbs-pie-row>b{align-self:end}.wbs-pie-name{grid-row:span 2}}',
     '.wbs-token-stats-section{margin-top:20px;border-top:1px solid var(--wb-border-subtle,#eee);padding-top:14px}.wbs-token-stats-section-title{font-size:12.5px;font-weight:700;color:var(--wb-color-text-primary,#1f1f1f);margin-bottom:11px}',
     '.wbs-token-stats-chart{display:block;height:176px;overflow-x:auto;overflow-y:hidden;padding:5px 12px;border:1px solid var(--wb-border-subtle,#eee);border-radius:10px;background:var(--wb-bg-secondary,#fafafa);scrollbar-width:none}.wbs-token-stats-chart::-webkit-scrollbar{display:none}.wbs-usage-trend-canvas{display:block;height:166px}.wbs-usage-trend-canvas:focus-visible{outline:2px solid var(--wb-color-text-primary);outline-offset:-3px;border-radius:5px}.wbs-usage-trend-tooltip{width:max-content;min-width:104px;max-width:min(320px,calc(100vw - 20px));display:flex;flex-direction:column;gap:6px;padding:8px 11px;font-size:11px;line-height:1.35;pointer-events:none;white-space:nowrap}.wbs-usage-trend-tooltip[hidden]{display:none}.wbs-usage-trend-tooltip span{color:var(--wb-color-text-secondary,#5f6368)}.wbs-usage-trend-tooltip [data-trend-values]{display:flex;flex-direction:column;gap:3px}.wbs-usage-trend-tooltip [data-trend-values]>div{display:flex;justify-content:space-between;gap:18px}.wbs-usage-trend-tooltip [data-trend-values] span{max-width:180px;overflow:hidden;text-overflow:ellipsis}.wbs-usage-trend-tooltip strong{font-size:13px;font-variant-numeric:tabular-nums}',
+    '.wbs-stack-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:9px}.wbs-stack-grains{flex:none}.wbs-stack-grains button{min-width:46px}.wbs-stack-legend{display:flex;align-items:center;gap:6px;flex:1;flex-wrap:wrap;min-width:120px;max-height:56px;overflow-y:auto;scrollbar-width:none}.wbs-stack-legend::-webkit-scrollbar{display:none}.wbs-stack-chip{display:inline-flex;align-items:center;gap:6px;max-width:158px;height:24px;padding:0 8px;border:1px solid var(--wb-border-subtle,#eee);border-radius:6px;background:var(--wb-bg-popover,#fff);color:var(--wb-color-text-secondary,#667085);font-size:11px}.wbs-stack-chip i{flex:none;width:8px;height:8px;border-radius:2px;background:var(--wbs-series-color);color:var(--wbs-series-color)}.wbs-stack-chip span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.wbs-usage-stack-canvas{display:block;height:166px}.wbs-usage-stack-canvas[hidden]{display:none}.wbs-stack-empty{display:flex;align-items:center;justify-content:center;min-height:166px}.wbs-stack-empty[hidden]{display:none}',
+    '.wbs-heatmap-layout{display:flex;align-items:flex-start;gap:20px;flex-wrap:wrap}.wbs-heatmap-weeks{display:flex;gap:3px;min-width:0;max-width:100%;overflow-x:auto;padding:2px 0;scrollbar-width:none}.wbs-heatmap-weeks::-webkit-scrollbar{display:none}.wbs-heatmap-week{display:flex;flex-direction:column;gap:3px}.wbs-heatmap-cell{flex:none;width:13px;height:13px;border-radius:3px;background:rgba(127,127,127,.18)}.wbs-heatmap-cell.is-blank{background:transparent}.wbs-heatmap-cell[data-heat-level="1"]{background:rgba(var(--wbs-primary-rgb,34,197,94),.18)}.wbs-heatmap-cell[data-heat-level="2"]{background:rgba(var(--wbs-primary-rgb,34,197,94),.38)}.wbs-heatmap-cell[data-heat-level="3"]{background:rgba(var(--wbs-primary-rgb,34,197,94),.62)}.wbs-heatmap-cell[data-heat-level="4"]{background:rgba(var(--wbs-primary-rgb,34,197,94),1)}.wbs-heatmap-cell[data-heat-level]:hover{outline:1.5px solid var(--wb-color-text-primary,#1f1f1f);outline-offset:1px}.wbs-heatmap-summary{display:flex;flex-direction:column;gap:8px;min-width:156px;font-size:11px;color:var(--wb-color-text-secondary,#667085)}.wbs-heatmap-summary>div{display:flex;justify-content:space-between;gap:16px}.wbs-heatmap-summary strong{font-weight:600;color:var(--wb-color-text-primary,#1f1f1f);font-variant-numeric:tabular-nums;text-align:right}',
+    '.wbs-heat-title{flex:1 1 auto;margin:0}',
+    '.wbs-heat-ranges button,.wbs-heat-grains button{min-width:52px}',
+    '.wbs-heatmap-weekcells{display:flex;flex-wrap:wrap;gap:3px;min-width:0;max-width:100%}',
+    '.wbs-heatmap-weekcell{flex:none}',
     '.wbs-token-model-scroll{position:relative;overflow:visible}.wbs-token-model-scroll:after{display:none}.wbs-token-stats-table{display:flex;flex-direction:column}.wbs-token-stats-table>div{display:grid;grid-template-columns:minmax(0,1fr) 88px 58px;gap:8px;align-items:center;min-height:30px;border-bottom:1px solid var(--wb-border-subtle,#eee);font-size:11px;color:var(--wb-color-text-secondary,#667085)}.wbs-token-stats-table>div:last-child{border-bottom:0}.wbs-token-stats-table span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.wbs-token-stats-table b{color:var(--wb-color-text-primary,#1f1f1f);font-variant-numeric:tabular-nums;text-align:right}.wbs-token-stats-table em{font-style:normal;color:var(--wb-icon-tertiary,#8a8f98);text-align:right}',
     '.wbs-token-stats-loading{min-height:410px;display:flex;align-items:center;justify-content:center;color:var(--wb-icon-secondary,#667085);font-size:12px}.wbs-token-stats-content{position:relative;min-height:410px}.wbs-token-stats-body{min-height:410px}.wbs-token-stats-overlay{position:absolute;inset:0;z-index:2;display:flex;align-items:center;justify-content:center;border-radius:9px;background:color-mix(in srgb,var(--wb-bg-popover,#fff) 38%,transparent);color:var(--wb-icon-secondary,#667085);backdrop-filter:blur(1.5px);-webkit-backdrop-filter:blur(1.5px)}.wbs-token-stats-overlay[hidden],.wbs-token-stats-overlay span[hidden]{display:none!important}.wbs-token-stats-spinner{display:flex;flex-direction:column;align-items:center;gap:10px;color:var(--wb-icon-secondary,#667085);font-size:11px}.wbs-token-stats-spinner svg{width:24px;height:24px;animation:wbs-token-spin .8s linear infinite;color:var(--wb-icon-secondary,#667085)}.wbs-token-stats-spinner circle{fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-dasharray:36 22}@keyframes wbs-token-spin{to{transform:rotate(360deg)}}.wbs-token-stats-empty{font-size:12px;line-height:1.6;color:var(--wb-icon-tertiary,#8a8f98)}.wbs-token-empty-trend{margin:auto;text-align:center}.wbs-token-empty-model{display:flex!important;align-items:center;justify-content:center;min-height:150px;text-align:center}.wbs-token-model-scroll.no-overflow:has(.wbs-token-empty-model){max-height:none}',
     'html.cb-dark #wbs-token-stats-modal,html[data-theme="dark"] #wbs-token-stats-modal,body[data-vscode-theme-name*="dark" i] #wbs-token-stats-modal{color-scheme:dark;background:rgba(0,0,0,.56)}#wbs-token-stats-modal .wbs-token-stats-modal{box-sizing:border-box}.wbs-token-stats-modal{position:relative}.wbs-credit-stats-toolbar{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;font-size:11px;color:var(--wb-icon-secondary,#667085)}.wbs-token-stats-grid.wbs-credit-stats-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.wbs-credit-chart{height:176px}.wbs-credit-sync{height:auto;min-height:28px;white-space:normal}.wbs-credit-sync-overlay{position:absolute;inset:0;z-index:5;display:flex;align-items:center;justify-content:center;padding:16px;background:color-mix(in srgb,var(--wb-bg-popover,#fff) 84%,transparent);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);border-radius:inherit;pointer-events:auto}.wbs-credit-sync-overlay[hidden],[data-credit-result][hidden],[data-usage-pane][hidden]{display:none!important}.wbs-credit-sync-progress{display:flex;flex-direction:column;align-items:stretch;gap:12px;width:min(100%,340px);font-size:12px;line-height:1.6;overflow-wrap:anywhere;color:var(--wb-color-text-primary,#1f1f1f)}.wbs-credit-sync-progress>span{color:var(--wb-icon-secondary,#667085)}.wbs-credit-sync-progress progress{width:100%;height:8px;accent-color:var(--wb-button-primary-bg,#1f1f1f)}.wbs-credit-sync-progress button{align-self:center}.wbs-usage-tabs button:focus-visible,.wbs-credit-sync:focus-visible{outline:2px solid var(--wb-color-text-primary,#1f1f1f);outline-offset:2px}',
@@ -22835,8 +29502,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 主操作的交互色使用 WorkBuddy 正式 token；禁用态放在悬浮态之后，避免鼠标覆盖禁用颜色。
     ':is(.wbs-modal-btn.wbs-modal-ok,.wbs-account-note-footer .primary,.wbs-sess-bbtn.active,.wbs-sess-done,.wbs-acc-switch.armed,.wbs-token-stats-search,.wbs-growth-task-action,.wbs-auto-normal-actions .wbs-auto-pick-btn,.wbs-update-btn,.wbs-credit-rotation-switch,.wbs-auto-discovery-head-actions [data-auto-discovery-guide]):hover:not(:disabled){background:var(--wb-button-primary-bg-hover,var(--wb-button-primary-bg,#2a2a2e));border-color:var(--wb-button-primary-bg-hover,var(--wb-button-primary-bg,#2a2a2e));color:var(--wb-button-primary-fg,#fff);opacity:1}',
     ':is(.wbs-modal-btn.wbs-modal-ok,.wbs-account-note-footer .primary,.wbs-sess-bbtn.active,.wbs-sess-done,.wbs-acc-switch.armed,.wbs-token-stats-search,.wbs-growth-task-action,.wbs-auto-normal-actions .wbs-auto-pick-btn,.wbs-update-btn,.wbs-credit-rotation-switch,.wbs-auto-discovery-head-actions [data-auto-discovery-guide]):disabled{background:var(--wb-button-primary-bg-disabled,color-mix(in srgb,var(--wb-button-primary-bg,#141416) 25%,transparent));border-color:var(--wb-button-primary-bg-disabled,color-mix(in srgb,var(--wb-button-primary-bg,#141416) 25%,transparent));color:var(--wb-button-primary-fg-disabled,var(--wb-button-primary-fg,#fff));opacity:1}',
-    /* body 高度：无底部功能区后最大化 */
-    '.wbs-body{max-height:calc(min(78vh,660px) - 118px)}',
+    /* body 高度跟随面板：拉高面板时各页一起长，滚动交给页内列表 */
+    '.wbs-body{max-height:none}',
     // 账号页填满面板剩余空间：少量账号时登录按钮靠底部，长列表仍在列表内滚动。
     '.wbs-body:has(>[data-pane="account"].active){max-height:none;overflow:hidden}',
     // 重复副本管理弹窗：统计条 + 分组列表 + 只读告警
@@ -22888,6 +29555,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 会一直显在窗口最右侧（截图里那条粗灰条）。它只是网格的 1px 溢出产物，
     // 没有实际滚动内容，直接隐藏；编辑器/侧边栏自己的滚动条不受影响。
     'html[data-wbs-host-scrollbar="vscode"] .monaco-grid-view > .monaco-grid-branch-node > .monaco-split-view2 > .monaco-scrollable-element > .scrollbar{display:none!important}',
+    // daddy 小窗的独立 UI 层由 daemon 从 scripts/daddy-ui.css 注入；保留 typeof 兜底，
+    // 让 inject.js 单独做语法检查或旧 daemon 拼接时仍然可用。
+    (typeof __WBS_DADDY_UI_CSS__ === 'string' ? __WBS_DADDY_UI_CSS__ : ''),
     // ===== 低负载模式：只降绘制成本，不改布局、不改颜色 =====
     // 1) 毛玻璃（backdrop-filter）是合成器最重的一项：宿主内容区与注入层一并停掉，
     //    视觉上从「半透明模糊」变成「半透明」，层级和可读性不变。
@@ -22899,6 +29569,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 3) 注入层的过渡与装饰动画瞬间完成；宿主自己的动画保持原样，
     //    否则流式输出的光标、加载态会静止，看起来像卡死。
     'html[data-wbs-lite="1"] :is(.wbs-root,.wbs-root *,#wbs-ide-statusbar-root,#wbs-ide-statusbar-root *,.wbs-status-popover,.wbs-status-popover *,.wbs-credit-summary-popover,.wbs-credit-summary-popover *,.wbs-session-usage-popover,.wbs-session-usage-popover *,.wbs-message-nav-tooltip,.wbs-message-nav-tooltip *,#wbs-token-stats-modal,#wbs-token-stats-modal *,[data-wbs-panel-overlay],[data-wbs-panel-overlay] *){transition-duration:0s!important;animation-duration:0s!important;animation-delay:0s!important}',
+    // 4) 滑条星尘与满档粒子是两条滑条上的常驻合成层：低负载下整层停绘，
+    //    inject.js 的 syncUsageSliderStars 也同步早退，不再逐颗写动画样式。
+    'html[data-wbs-lite="1"] :is(.wbs-session-usage-slider-stars,.wbs-session-usage-slider-sparks){display:none!important}',
+    // 5) 新增的消息指标卡 / 模型菜单 / 滑条样式面板挂在会话正文或 body 上，
+    //    不在上面的注入层名单里：单独停掉过渡、动画与毛玻璃。
+    'html[data-wbs-lite="1"] :is(.wbs-message-usage,.wbs-message-usage *,.wbs-usage-model-menu,.wbs-usage-model-menu *,.wbs-usage-slider-config,.wbs-usage-slider-config *){transition-duration:0s!important;animation-duration:0s!important;animation-delay:0s!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}',
+    // 6) 重阴影逐帧参与合成：低负载下新 UI 表面只保留边框与底色。
+    'html[data-wbs-lite="1"] :is(.wbs-session-usage-popover,.wbs-usage-model-menu,.wbs-usage-slider-config,.wbs-message-usage,.wbs-message-usage .wbs-message-usage-pop){box-shadow:none!important}',
+    // 7) 呼吸点与光环保留静态形态，但停掉无限动画，避免后台常驻唤醒合成器。
+    'html[data-wbs-lite="1"] :is(.wbs-message-usage .wbs-message-usage-dot,.wbs-usage-unit-ring){animation:none!important}',
   ].join('');
   (document.head || document.documentElement).appendChild(css);
 
@@ -22928,11 +29608,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
     } catch (_) {}
   }
+  // 低负载开关会改变星尘层是否绘制：清掉滑条的「无变化」键，
+  // 关闭低负载后下一次渲染能把星尘/粒子补回当前档位，而不是停在降级前的状态。
+  // 读数缓存本身按动态 TTL 失效，不需要在这里跨作用域清理。
+  function invalidateUsagePerfCaches() {
+    try {
+      var roots = document.querySelectorAll('.wbs-session-usage-slider[data-rail-key]');
+      for (var i = 0; i < roots.length; i++) roots[i].removeAttribute('data-rail-key');
+    } catch (_) {}
+  }
   function setLiteMode(enabled, options) {
     wbsLiteMode = !!enabled;
     try { localStorage.setItem(WBS_LITE_MODE_KEY, wbsLiteMode ? '1' : '0'); } catch (_) {}
     syncLiteModeAttribute();
     applyLiteModeToWallpaper();
+    invalidateUsagePerfCaches();
     // themePane / toast 都是 build() 内部变量，在顶层作用域直接访问会抛
     // ReferenceError：拨开关时 localStorage 与 html[data-wbs-lite] 已生效、
     // 复选框又由 change 事件天然同步，看起来正常，但异常会中断后续逻辑，
@@ -22957,6 +29647,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       wbsLiteMode = next;
       syncLiteModeAttribute();
       applyLiteModeToWallpaper();
+      invalidateUsagePerfCaches();
       var liteInput = document.querySelector('.wbs-root [data-pane="theme"] #wbs-lite-mode');
       if (liteInput) liteInput.checked = wbsLiteMode;
     };

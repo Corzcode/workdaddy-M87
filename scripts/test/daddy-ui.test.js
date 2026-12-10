@@ -1,0 +1,216 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+const root = path.join(__dirname, '..', '..');
+const scriptsDir = path.join(root, 'scripts');
+const read = (name) => fs.readFileSync(path.join(root, name), 'utf8')
+  .replace(/^\uFEFF/, '')
+  .replace(/\r\n/g, '\n');
+
+const injectSource = read('scripts/inject.js');
+const daemonSource = read('scripts/daemon.js');
+const daddyUiCss = read('scripts/daddy-ui.css');
+const notice = read('NOTICE');
+
+function createInjectBuilder() {
+  const start = daemonSource.indexOf('const INJECT_SOURCE_FILES = [');
+  const end = daemonSource.indexOf('function injectWidgetManual()', start);
+  assert.ok(start > 0 && end > start, '注入组装器必须保持独立边界');
+  const cssPath = path.join(scriptsDir, 'daddy-ui.css');
+  const reads = [];
+  let cssStatOffset = 0;
+  const instrumentedFs = {
+    ...fs,
+    readFileSync(file, encoding) {
+      reads.push(path.resolve(String(file)));
+      return fs.readFileSync(file, encoding);
+    },
+    statSync(file) {
+      const stat = fs.statSync(file);
+      if (path.resolve(String(file)) === cssPath) {
+        return { mtimeMs: stat.mtimeMs + cssStatOffset, size: stat.size };
+      }
+      return stat;
+    },
+  };
+  const sandbox = {
+    fs: instrumentedFs,
+    path,
+    __dirname: scriptsDir,
+    ACTUAL_PORT: 19456,
+    API_TOKEN: 'test-token',
+    DAEMON_VERSION: '0.0.0-test',
+    PROFILE: {
+      id: 'workbuddy-cn',
+      kind: 'workbuddy',
+      appName: 'WorkDaddy',
+      capabilities: {},
+    },
+    diagnosticsEnabled: () => false,
+    process: { platform: 'win32' },
+    HOST: '127.0.0.1',
+    rendererBridgeSource: () => '',
+    injectionTargetConfig: () => ({ profile: 'workbuddy-cn' }),
+    console,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(daemonSource.slice(start, end) + [
+    'this.__build = buildInjectScript;',
+    'this.__files = INJECT_SOURCE_FILES;',
+  ].join('\n'), sandbox, { filename: 'daemon-inject.extracted.js' });
+  return {
+    build: sandbox.__build,
+    files: sandbox.__files,
+    reads,
+    cssPath,
+    setCssStatOffset(value) { cssStatOffset = value; },
+  };
+}
+
+test('daddy UI CSS 自包含，不加载 CDN、字体或远程资源', () => {
+  const cssWithoutComments = daddyUiCss.replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.doesNotMatch(cssWithoutComments, /@import\b/i, '禁止外部样式表');
+  assert.doesNotMatch(cssWithoutComments, /url\s*\(/i, '禁止远程或本地 url 资源');
+  assert.doesNotMatch(cssWithoutComments, /https?:\/\//i, '运行时不能依赖网络');
+  assert.match(daddyUiCss, /--wbs-ui-bg:/, '表面色使用语义令牌');
+  assert.match(daddyUiCss, /--wbs-ui-accent:/, '强调色使用语义令牌');
+  assert.match(daddyUiCss, /prefers-reduced-motion: reduce/, '尊重减少动态效果偏好');
+  assert.match(daddyUiCss, /html\[data-theme="dark"\]/, '覆盖 WorkBuddy 深色主题');
+  assert.match(daddyUiCss, /html\.cb-dark/, '覆盖 CodeDaddy 深色主题');
+});
+
+test('五套主题只有一份配色来源，正式胶囊与预览共享几何和动效', () => {
+  // 配色表在 inject.js 的 USAGE_SLIDER_THEMES 里，applyUsageSliderStyle 把它内联
+  // 写到浮层根节点。CSS 里再写一份逐主题规则就会出现「预览翡翠绿、真胶囊紫色」。
+  for (const key of ['codex', 'gemini', 'claude', 'deepseek', 'kimi']) {
+    assert.match(injectSource, new RegExp(`key:\\s*'${key}'`), `${key} 主题已登记`);
+  }
+  assert.match(injectSource, /'--wbs-slider-fill':\s*theme\.fill/, '填充渐变来自主题表');
+  assert.match(injectSource, /'--wbs-slider-energy-bg':\s*theme\.energy/, '能量层渐变来自主题表');
+  assert.match(injectSource, /'--wbs-usage-theme-rail':\s*theme\.rail/, '顶部光束来自主题表');
+  assert.doesNotMatch(daddyUiCss, /\[data-usage-slider-style="[a-z]+"\]\s*\{[\s\S]{0,200}--wbs-usage-accent/, 'CSS 不再写第二份主题强调色');
+  assert.doesNotMatch(injectSource, /\[data-usage-slider-style="[a-z]+"\] \.wbs-session-usage-(ctx|effort)\{--wbs-slider-fill/, 'CSS 不再写第二份胶囊填充');
+  assert.match(daddyUiCss, /height:\s*24px;/, '轨道高度统一为 24px');
+  assert.match(daddyUiCss, /width:\s*24px;\s*height:\s*24px;/, '手柄直径等于 24px 轨道高度');
+  assert.match(daddyUiCss, /@keyframes wbs-ui-capsule-drift/, '流动交给填充渐变的缓慢漂移');
+  assert.doesNotMatch(daddyUiCss, /@keyframes wbs-ui-capsule-sheen/, '胶囊中间不再叠一道亮线');
+  assert.doesNotMatch(daddyUiCss, /@keyframes wbs-ui-capsule-flow/, '横向亮带关键帧已删除');
+  assert.match(daddyUiCss, /\.wbs-session-usage-slider-sweep[\s\S]{0,60}display:\s*none/, '旧扫光层被强制隐藏');
+  // 主题只换颜色：几何、星尘、极光与粒子五套共用，不再按主题删层或改手柄形状。
+  assert.match(daddyUiCss, /\.wbs-session-usage-slider-stars\s*\{[\s\S]{0,200}display:\s*block/, '星尘层五套主题共用');
+  assert.match(daddyUiCss, /\.wbs-session-usage-slider-stars\s*\{[\s\S]{0,260}overflow:\s*hidden/, '星点不会飘出胶囊圆角');
+  assert.match(daddyUiCss, /@keyframes wbs-ui-star-twinkle/, '星尘呼吸动效共用');
+  assert.match(daddyUiCss, /\.wbs-session-usage-slider-fill[\s\S]{0,420}animation:\s*wbs-ui-capsule-drift/, '填充自身缓慢漂移');
+  assert.doesNotMatch(daddyUiCss, /wbs-session-usage-slider-(?:stars|sparks|ticks)[\s\S]{0,120}display:\s*none !important/, '不再整层隐藏粒子');
+  assert.match(daddyUiCss, /\.wbs-message-usage\.wbs-message-usage\s*\{[\s\S]*?font-size:\s*11px;/, '消息指标卡整体字号收紧');
+  assert.match(daddyUiCss, /\.wbs-message-usage-stat-value\s*\{[\s\S]*?font-size:\s*12px;/, '消息指标数值保持可读');
+});
+
+test('daemon 把 daddy-ui.css 内嵌一次并纳入缓存签名', () => {
+  const builder = createInjectBuilder();
+  assert.ok(builder.files.includes('daddy-ui.css'), 'CSS 必须进入注入缓存签名');
+  const first = builder.build();
+  assert.doesNotMatch(first, /__WBS_DADDY_UI_CSS__/, '占位符必须全部替换');
+  assert.equal(first.split('daddy UI surface layer').length - 1, 1, 'CSS 只能进入注入脚本一次');
+  assert.match(first, /\.wbs-session-usage-popover\.wbs-session-usage-popover\s*\{/, '正式浮层样式已进入注入脚本');
+  assert.doesNotThrow(() => new vm.Script(first), '拼接后的注入脚本必须通过语法解析');
+  assert.equal(builder.reads.filter((file) => file === builder.cssPath).length, 1, '首次构建读取一次 CSS');
+
+  builder.setCssStatOffset(1);
+  const second = builder.build();
+  assert.equal(builder.reads.filter((file) => file === builder.cssPath).length, 2, 'CSS 签名变化后必须重建缓存');
+  assert.equal(second, first, '相同内容的重复构建保持输出稳定');
+});
+
+test('daddy-ui.css 进入四产品共享运行时清单', () => {
+  const profiles = require('../profiles.js');
+  assert.ok(profiles.BUILD_RUNTIME_FILES.includes('daddy-ui.css'), '构建清单必须携带独立 UI 层');
+  assert.deepEqual(Object.keys(profiles.BUILD_PRODUCTS).sort(), [
+    'codebuddy-cn',
+    'codebuddy-intl',
+    'workbuddy-ai',
+    'workbuddy-cn',
+  ], '四产品构建矩阵保持完整');
+  for (const profileId of Object.keys(profiles.BUILD_PRODUCTS)) {
+    assert.ok(profiles.BUILD_RUNTIME_FILES.includes('daddy-ui.css'), `${profileId} 共用同一份 CSS`);
+  }
+});
+
+test('NOTICE 保留 shadcn、Element Plus 与 Lucide 的完整许可', () => {
+  for (const text of [
+    'shadcn/ui, MIT License',
+    'Copyright (c) 2023 shadcn',
+    'Element Plus 2.14.9, MIT License',
+    'Copyright (c) 2020-PRESENT Element Plus',
+    'Lucide 0.544.0, ISC License',
+    'Cole Bemis 2013-2023',
+    'Permission to use, copy, modify, and/or distribute this software for any',
+  ]) {
+    assert.ok(notice.includes(text), `NOTICE 缺少 ${text}`);
+  }
+  assert.match(notice, /Lucide\s+Contributors 2025/, 'NOTICE 保留 Lucide 贡献者版权行');
+  assert.ok(injectSource.includes('var USAGE_ICONS = {'), 'Lucide 图标路径内联在注入脚本中');
+  assert.ok(injectSource.includes('var USAGE_ROBOT_SVG = usageIcon(\'bot\');'), '机器人入口使用内联 SVG');
+});
+
+test('主题强调色挂到根节点，浮层外的 UI 也跟着主题走', () => {
+  assert.match(injectSource, /rootEl\.style\.setProperty\('--wbs-theme-accent', vars\['--wbs-usage-accent'\]\);/,
+    '主题强调色写到根节点，暂存/快捷短语不退回默认蓝');
+  assert.match(injectSource, /rootEl\.setAttribute\('data-wbs-theme-accent', theme\.key\)/, '根节点同时记下当前主题');
+  assert.match(injectSource, /listen\(window, 'wbs-usage-prefs', onUsagePrefsChanged\);[\s\S]{0,260}applyUsageSliderStyle\(\);[\s\S]{0,120}setBuildInterval\(syncConversationUsage, 800\);/,
+    '启动即应用一次，关掉小窗也有主题色');
+  assert.match(injectSource, /function setWbsUsagePref\(key, value\)[\s\S]{0,400}wbs-usage-prefs/, '换主题会广播，浮层外节点同步变色');
+});
+
+test('显示内容与打开方式在深浅色下都适配，不出现白色亮片', () => {
+  assert.match(injectSource, /\.wbs-usage-transfer-item\{[^']*background:var\(--wb-bg-popover,#fff\)/, '浅色是白卡片');
+  assert.match(injectSource, /\.wbs-usage-transfer-col\{[^']*background:var\(--wb-bg-secondary/, '浅色框底用次级面');
+  assert.match(injectSource, /\[data-usage-transfer="off"\] \.wbs-usage-transfer-item\{background:transparent;color:var\(--wb-icon-tertiary/,
+    '隐藏框里的条目退成描边 + 灰字');
+  assert.match(daddyUiCss, /\.wbs-usage-transfer-col \{[\s\S]{0,160}rgba\(255, 255, 255, \.035\)/, '深色框底换成白薄底，不是一块白底');
+  assert.match(daddyUiCss, /\.wbs-usage-transfer-item \{[\s\S]{0,160}rgba\(255, 255, 255, \.07\)/, '深色条目压成半透明');
+  assert.match(daddyUiCss, /\.wbs-usage-mode-seg \{[\s\S]{0,120}rgba\(255, 255, 255, \.05\)/, '深色分段轨道不能是白底');
+});
+
+test('暂存提示词与快捷短语跟机器人同一种语言', () => {
+  assert.match(injectSource, /\.wbs-stash-inline\{[^']*background:transparent;cursor:pointer[^']*color:color-mix\(in srgb,var\(--wbs-theme-accent/,
+    '暂存按钮不再是一块主色实心圆，改成透明底 + 主题强调色');
+  assert.doesNotMatch(injectSource, /\.wbs-stash-inline\{[^']*background:var\(--wb-button-primary-bg\)/, '不再压主色底盘');
+  assert.match(injectSource, /\.wbs-stash-inline:hover\{background:color-mix\(in srgb,var\(--wbs-theme-accent,#4d6bfe\) 11%,transparent\)/,
+    'hover 才浮出淡强调色底与内描边');
+  assert.match(injectSource, /\.wbs-explore-card\{[^']*border-radius:12px;background:color-mix\(in srgb,var\(--wbs-theme-accent/,
+    '快捷短语弹窗与小窗同一套表面语言');
+  assert.match(injectSource, /\.wbs-explore-item:hover\{background:color-mix\(in srgb,var\(--wbs-theme-accent/,
+    '选项 hover 用主题色而不是灰色块');
+  assert.match(injectSource, /\.wbs-explore-insert\{[^']*color:var\(--wbs-theme-accent/, '插入按钮用主题色');
+  assert.match(injectSource, /html\.cb-dark \.wbs-explore-card[\s\S]{0,240}rgba\(32,33,38,\.96\)/,
+    '深色下整块压暗，只留主题色点缀');
+  assert.match(injectSource, /\.wbs-qp-insert-tooltip\{[^']*border-color:color-mix\(in srgb,var\(--wbs-theme-accent/, '插入提示气泡也跟着主题');
+});
+
+test('暂存提示词与快捷短语按钮完全跟随主题，不再是一块白胶囊', () => {
+  // 真实故障：applyThemeButtonColors() 把发送按钮的 --wb-button-primary-bg 内联到
+  // 两枚插件按钮上；WorkBuddy 深色主题里这个变量是白色，于是「暂存提示词 / 快捷短语」
+  // 变成两块白胶囊压在深色输入栏上，而且内联样式赢过 .wbs-stash-inline 的透明底。
+  const fn = injectSource.slice(
+    injectSource.indexOf('function applyThemeButtonColors()'),
+    injectSource.indexOf('function positionStash()'),
+  );
+  assert.ok(fn.length > 0, '配色函数必须还在（供初始化与同步调用）');
+  assert.doesNotMatch(fn, /--wb-button-primary-bg|--cb-button-primary/,
+    '不能再把宿主主按钮色写进插件按钮');
+  assert.doesNotMatch(fn, /\.style\.background\s*=\s*bg|\.style\.color\s*=\s*fg/,
+    '不再内联 background/color');
+  assert.match(fn, /stashBtn\.style\.background = ''[\s\S]{0,120}exploreBtn\.style\.color = ''/,
+    '调用点仍要清掉历史内联样式，旧版本注入过的值才不会残留');
+  // 透明底 + 主题强调色图标由 CSS 负责（深浅色都成立）。
+  assert.match(injectSource, /\.wbs-stash-inline\{[^']*background:transparent/,
+    '两枚按钮的底是透明的，跟随背后输入栏');
+  assert.match(injectSource, /\.wbs-stash-inline\{[^']*color:color-mix\(in srgb,var\(--wbs-theme-accent/,
+    '图标颜色来自当前主题强调色');
+});
