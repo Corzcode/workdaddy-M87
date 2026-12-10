@@ -87,18 +87,16 @@ function Invoke-WindowsZipBuild {
     [string]$GoExecutable
   )
 
+  # PowerShell 5 会把传给原生程序参数里的双引号剥掉，命令字符串中内嵌的带空格路径
+  # （如 Program Files\Python310）会被拆成多个参数，导致 bash 静默失败。
+  # 改用进程环境变量传递，由 bash 直接继承，不经过命令行参数拼接。
+  $env:WORKDADDY_BUILD_PROFILE = $Profile
+  $env:WORKDADDY_BUILD_VERSION = $ReleaseVersion
+  if ($CachedPython) { $env:WORKDADDY_PYTHON = $CachedPython }
+  if ($GoExecutable) { $env:WORKDADDY_GO = $GoExecutable }
+
   $bashRepo = ConvertTo-GitBashPath $repoRoot
-  $pythonAssignment = ''
-  if ($CachedPython) {
-    $pythonBash = ConvertTo-GitBashPath $CachedPython
-    $pythonAssignment = " WORKDADDY_PYTHON=`"$pythonBash`""
-  }
-  $goAssignment = ''
-  if ($GoExecutable) {
-    $goBash = ConvertTo-GitBashPath $GoExecutable
-    $goAssignment = " WORKDADDY_GO=`"$goBash`""
-  }
-  $command = "cd `"$bashRepo`" && WORKDADDY_BUILD_PROFILE=`"$Profile`" WORKDADDY_BUILD_VERSION=`"$ReleaseVersion`"$pythonAssignment$goAssignment bash scripts/build-win-zip.sh"
+  $command = "cd '$bashRepo' && bash scripts/build-win-zip.sh"
   Write-Host "`n==> 生成 $Profile staging ZIP"
   & $Bash -lc $command
   if ($LASTEXITCODE -ne 0) {
@@ -153,7 +151,7 @@ try {
   & $nodeCommand.Source @versionCheckArgs
   if ($LASTEXITCODE -ne 0) { throw '发布版本一致性检查失败，已停止构建。' }
 
-  $buildProductJson = & $nodeCommand.Source -e 'console.log(JSON.stringify(require("./scripts/profiles.js").BUILD_PRODUCTS))'
+  $buildProductJson = & $nodeCommand.Source -e "console.log(JSON.stringify(require('./scripts/profiles.js').BUILD_PRODUCTS))"
   if ($LASTEXITCODE -ne 0) { throw '无法读取集中式产品构建矩阵。' }
   $buildProducts = ConvertFrom-Json ($buildProductJson -join "`n")
   $profileIds = @($buildProducts.PSObject.Properties.Name)
