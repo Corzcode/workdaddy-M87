@@ -16,6 +16,27 @@ const LEGACY_ASSET_PREFIXES = {
   codedaddycn: ['CodeDaddy-CN', 'CodeDaddyCN'],
 };
 
+// Linux 安装包命名与 Windows/macOS 不同：<产品名>_<版本>_<架构>.deb。
+// 必须按产品精确匹配，避免 WorkDaddy 抢到 WorkDaddy-AI 的包。
+const LINUX_DEB_PREFIXES = {
+  workdaddy: ['WorkDaddy'],
+  workdaddyai: ['WorkDaddy-AI', 'WorkDaddyAI'],
+  codedaddycn: ['CodeDaddy-CN', 'CodeDaddyCN'],
+  codedaddy: ['CodeDaddy'],
+};
+
+function linuxDebPrefixesFor(profileId) {
+  return (LINUX_DEB_PREFIXES[packageNameFor(profileId)] || []).slice();
+}
+
+// Node 的 process.arch（x64/arm64）与 Debian 架构名（amd64/arm64）映射。
+function linuxDebArch(arch) {
+  const value = String(arch == null ? '' : arch).trim().toLowerCase();
+  if (value === 'arm64' || value === 'aarch64') return 'arm64';
+  if (value === 'x64' || value === 'amd64' || value === 'x86_64') return 'amd64';
+  return '';
+}
+
 const ALLOWED_ASSET_HOSTS = new Set([
   'github.com',
   'api.github.com',
@@ -65,6 +86,22 @@ function selectReleaseAsset(release, options) {
   if (!packageName) return null;
   const version = releaseVersion(release);
   if (!version || !Array.isArray(release && release.assets)) return null;
+  if (opts.deb === true) {
+    const arch = linuxDebArch(opts.arch);
+    if (!arch) return null;
+    const prefixes = LINUX_DEB_PREFIXES[packageName] || [];
+    if (!prefixes.length) return null;
+    const pattern = new RegExp(
+      '^(?:' + prefixes.map(escapeRegExp).join('|') + ')_' +
+      escapeRegExp(version) + '_' + escapeRegExp(arch) + '\\.deb$',
+      'i'
+    );
+    return release.assets.find((asset) =>
+      asset && typeof asset.name === 'string' &&
+      typeof asset.browser_download_url === 'string' &&
+      pattern.test(asset.name)
+    ) || null;
+  }
   const isDmg = opts.dmg === true;
   const suffix = isDmg ? '' : (opts.portable ? 'Portable' : 'Setup');
   const ext = isDmg ? 'dmg' : (opts.portable ? 'zip' : 'exe');
@@ -368,6 +405,9 @@ function parseUpdateAttemptReceipts(text, attemptId) {
 
 module.exports = {
   PACKAGE_NAMES,
+  LINUX_DEB_PREFIXES,
+  linuxDebPrefixesFor,
+  linuxDebArch,
   UPDATE_STAGES,
   UPDATE_STAGE_TIMEOUT_MS,
   UPDATE_ATTEMPT_TIMEOUT_MS,

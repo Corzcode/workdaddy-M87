@@ -102,6 +102,51 @@ Sub WriteSpawnFailureReceipt(errNumber, description)
   On Error GoTo 0
 End Sub
 
+' ShellExecute can return 0 even when PowerShell was started successfully.
+' Do not write a terminal failure receipt from rc=0 alone: that makes daemon
+' report a failed update while the script is still replacing files. Wait for
+' apply-attempt.json to contain an installing receipt with the same attemptId;
+' only a timeout is a real spawn failure.
+Function ReadAllText(path)
+  Dim stream, text
+  text = ""
+  On Error Resume Next
+  Set stream = CreateObject("ADODB.Stream")
+  stream.Type = 2
+  stream.Charset = "utf-8"
+  stream.Open
+  stream.LoadFromFile path
+  text = stream.ReadText
+  stream.Close
+  On Error GoTo 0
+  ReadAllText = text
+End Function
+
+Function WaitForScriptStart(attemptId, timeoutMs)
+  Dim fso, logPath, receiptPath, waited, text
+  Set fso = CreateObject("Scripting.FileSystemObject")
+  logPath = FindArgument("-LogPath")
+  If logPath = "" Then
+    WaitForScriptStart = False
+    Exit Function
+  End If
+  receiptPath = fso.BuildPath(fso.GetParentFolderName(logPath), "apply-attempt.json")
+  waited = 0
+  Do
+    If fso.FileExists(receiptPath) Then
+      text = ReadAllText(receiptPath)
+      If InStr(text, """attemptId"":""" & attemptId & """") > 0 And _
+         InStr(text, """status"":""installing""") > 0 Then
+        WaitForScriptStart = True
+        Exit Function
+      End If
+    End If
+    WScript.Sleep 200
+    waited = waited + 200
+  Loop While waited < timeoutMs
+  WaitForScriptStart = False
+End Function
+
 cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File "
 For i = 0 To WScript.Arguments.Count - 1
   cmd = cmd & " """ & WScript.Arguments(i) & """"
@@ -121,8 +166,14 @@ rc = shell.Run(cmd, 0, False)
 errNum = Err.Number
 errDesc = Err.Description
 On Error GoTo 0
-If errNum <> 0 Or rc = 0 Then
-  If errNum = 0 Then errDesc = "ShellExecute 未返回有效的 PowerShell 进程 ID"
+If errNum <> 0 Then
   WriteSpawnFailureReceipt errNum, errDesc
   WScript.Quit 1
+End If
+' rc=0 is not always a failure: confirm from the installing receipt instead.
+If rc = 0 Then
+  If Not WaitForScriptStart(FindArgument("-AttemptId"), 30000) Then
+    WriteSpawnFailureReceipt 0, "ShellExecute did not return a valid PowerShell process id and the script did not start within 30 seconds"
+    WScript.Quit 1
+  End If
 End If

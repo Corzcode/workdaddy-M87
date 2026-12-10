@@ -138,8 +138,18 @@ log "target daemon version=$TARGET_DAEMON_VERSION"
 open -n "$APP_PATH" || rollback 27
 log "已派发新版应用，等待 daemon 端口恢复"
 READY=0
+TARGET_VERSION_VALUE="$(printf '%s' "$TARGET_DAEMON_VERSION" | sed -n "s/.*'\([^']*\)'.*/\1/p" || true)"
 for i in $(seq 1 45); do
-  if curl -fsS --max-time 1 "http://127.0.0.1:${UI_PORT}/api/status" >/dev/null 2>&1; then READY=1; break; fi
+  STATUS_JSON="$(curl -fsS --max-time 1 "http://127.0.0.1:${UI_PORT}/api/status" 2>/dev/null || true)"
+  if [ -n "$STATUS_JSON" ]; then
+    # 端口上必须真的是目标版本，而不是残留旧 daemon 或其它进程；旧版仍在跑时
+    # 不能误报成功，否则面板会一直等不到版本变化。
+    if [ -z "$TARGET_VERSION_VALUE" ] ||
+       printf '%s' "$STATUS_JSON" | grep -q "\"version\"[[:space:]]*:[[:space:]]*\"${TARGET_VERSION_VALUE}\""; then
+      READY=1
+      break
+    fi
+  fi
   sleep 1
 done
 if [ "$READY" != "1" ]; then

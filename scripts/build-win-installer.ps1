@@ -80,9 +80,14 @@ try {
     throw 'Portable ZIP is missing its marker, start/stop entry or native launcher.'
   }
   $launcherFileName = $launcherFile.Name
-  # 图标文件名也跟随产品：暂存包里是 <fileBase>.ico（WorkDaddy.ico / CodeDaddyCN.ico …）。
-  # 写死 WorkDaddy.ico 会让其余三个产品的 ISCC 直接报 Source file does not exist。
-  $iconFile = @(Get-ChildItem -LiteralPath $scriptsPayload -Filter '*.ico' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+  # 图标文件名必须与产品一致：优先取与启动器同名的 <fileBase>.ico。
+  # 暂存目录里还留着 WorkDaddy-1.2.23.ico（旧版回退图标），按「第一个 .ico」
+  # 选择会让 WorkDaddy 拿到旧图标，而其余产品拿到改名后的新图标。
+  $iconBase = $launcherFileName -replace 'Launcher\.exe$', ''
+  $iconFile = Get-Item -LiteralPath (Join-Path $scriptsPayload ($iconBase + '.ico')) -ErrorAction SilentlyContinue
+  if (-not $iconFile) {
+    $iconFile = @(Get-ChildItem -LiteralPath $scriptsPayload -Filter '*.ico' -File -ErrorAction SilentlyContinue | Select-Object -First 1)[0]
+  }
   if (-not $iconFile) { throw 'Portable ZIP 的 scripts 目录缺少产品图标 (.ico)。' }
   $iconFileName = $iconFile.Name
   $stagedProfile = (Get-Content -LiteralPath (Join-Path $scriptsPayload 'profile-id.txt') -Raw -Encoding UTF8).Trim()

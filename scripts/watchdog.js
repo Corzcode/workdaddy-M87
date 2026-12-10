@@ -82,8 +82,31 @@ function writeUpdateAttemptReceipt(attempt) {
   }
 }
 
+// 与 daemon 的 armInstallingWatchdog 同一上限：脚本越过统一截止时间后仍存活时，
+// 最多再等一个有界宽限，之后必须落成可诊断终态，不能让 watchdog 永久等脚本。
+const UPDATE_SCRIPT_GRACE_MS = 10 * 60 * 1000;
+// 旧版本安装器写的 installing 回执可能没有 deadlineAt。依次回退阶段开始时间、
+// 尝试开始时间与回执文件 mtime；全部无效时视为已越过宽限，避免永久挂起。
+function updateScriptDeadlineMs(attempt) {
+  const candidates = [
+    Date.parse(String(attempt && attempt.deadlineAt || '')),
+    Date.parse(String(attempt && attempt.stageDeadlineAt || '')),
+    Date.parse(String(attempt && attempt.stageStartedAt || '')),
+    Date.parse(String(attempt && attempt.startedAt || '')),
+  ];
+  for (const candidate of candidates) {
+    if (Number.isFinite(candidate)) return candidate;
+  }
+  try { return fs.statSync(UPDATE_ATTEMPT_FILE).mtimeMs; } catch (_) { return NaN; }
+}
+function updateScriptGraceExpired(attempt, now) {
+  const deadline = updateScriptDeadlineMs(attempt);
+  if (!Number.isFinite(deadline)) return true;
+  return Number(now) >= deadline + UPDATE_SCRIPT_GRACE_MS;
+}
+
 // 更新脚本脱离 daemon 运行后，watchdog 不得抢先用旧文件拉起 daemon。
-// 若回执进程已消失或超过统一截止时间，则落成可诊断的手动处理终态。
+// 若回执进程已消失或超过统一截止时间，则落成可诊断的终态。
 function reconcileUpdateAttempt() {
   let attempt;
   try {
@@ -92,13 +115,30 @@ function reconcileUpdateAttempt() {
     return false;
   }
   if (!attempt || attempt.status !== 'installing') return false;
-  if (isUpdateAttemptActive(attempt, Date.now()) && updateAttemptProcessAlive(attempt)) return true;
-  const reason = isUpdateAttemptActive(attempt, Date.now())
+  // 回滚允许越过总截止时间，安装脚本也可能仍在替换文件。脚本进程还活着时
+  // 绝不能判超时：那会释放 installing 互斥并拉起旧版 daemon，与脚本并发互毁。
+  if (updateAttemptProcessAlive(attempt)) {
+    // 与 daemon 一致：回滚等仍处活动阶段时无条件继续等待，不能被宽限提前判失败。
+    if (isUpdateAttemptActive(attempt, Date.now())) return attempt;
+    if (!updateScriptGraceExpired(attempt, Date.now())) return attempt;
+    const stuck = failUpdateAttempt(attempt, '更新脚本超过截止时间后仍然存活，需手动处理', {
+      errorCode: 'script-still-running',
+    });
+    writeUpdateAttemptReceipt(stuck);
+    log('更新脚本越过宽限仍未结束 attempt=' + stuck.attemptId + ' stage=' + stuck.stage
+      + ' errorCode=' + stuck.errorCode);
+    return false;
+  }
+  const active = isUpdateAttemptActive(attempt, Date.now());
+  const reason = active
     ? '更新脚本进程已消失且没有终态回执'
     : '更新脚本超过统一截止时间且没有终态回执';
-  const failed = failUpdateAttempt(attempt, reason, { errorCode: 'no-receipt' });
+  // 与 daemon 侧 armInstallingWatchdog 保持一致：真正越过截止时间算可重试的
+  // timeout；截止时间之前脚本消失属于状态未知，必须标记 no-receipt 手动处理。
+  const failed = failUpdateAttempt(attempt, reason, { errorCode: active ? 'no-receipt' : 'timeout' });
   writeUpdateAttemptReceipt(failed);
-  log('更新尝试需手动处理 attempt=' + failed.attemptId + ' stage=' + failed.stage + ': ' + reason);
+  log('更新尝试无终态回执 attempt=' + failed.attemptId + ' stage=' + failed.stage
+    + ' errorCode=' + failed.errorCode + ': ' + reason);
   return false;
 }
 
@@ -167,7 +207,20 @@ lockServer.once('error', (error) => {
 lockServer.listen({ host: '127.0.0.1', port: LOCK_PORT, exclusive: true }, () => {
   writePidFile();
   log('watchdog 已获取回环单实例锁 port=' + LOCK_PORT + ' pid=' + process.pid);
-  if (reconcileUpdateAttempt()) {
+  const activeAttempt = reconcileUpdateAttempt();
+  if (activeAttempt) {
+    // restart/verify 阶段更新脚本已经完成文件替换，正等着新版 daemon 起来做
+    // 版本校验。此时若仍按「旧版 daemon 抢跑」退出，就形成死锁：脚本等
+    // daemon、daemon 等 watchdog、watchdog 等脚本结束，最后必然验证超时并
+    // 触发回滚（回滚还可能因新启动的 launcher 占用安装目录而失败）。
+    // rollback 阶段同样必须由 watchdog 拉起 daemon：回滚脚本已经把旧版本目录
+    // 放回原位，正等待旧版 daemon 通过 /api/status 校验；此时退出会让回滚永远
+    // 等不到服务，客户端停在“已关闭且无服务”的状态。
+    if (activeAttempt.stage === 'restart' || activeAttempt.stage === 'verify' || activeAttempt.stage === 'rollback') {
+      log('更新已进入 ' + activeAttempt.stage + ' 阶段，watchdog 启动新版 daemon 供脚本校验');
+      startDaemon();
+      return;
+    }
     log('检测到活动更新尝试，watchdog 退出，等待更新脚本启动新版');
     removePidFile();
     try { lockServer.close(); } catch (_) {}

@@ -108,6 +108,8 @@ tar -xzf "$TEMP/$WS_ARCHIVE_NAME" -C "$COMMON_SCRIPTS/node_modules/ws" --strip-c
 
 # Explicit source list: no account data, macOS bundle, repair prompt, tests or staging archives.
 cp scripts/*.js "$COMMON_SCRIPTS/"
+# daemon 运行时直接读取独立 UI 层 CSS；只复制 *.js 会让面板样式注入失败。
+cp scripts/*.css "$COMMON_SCRIPTS/"
 cp scripts/*-linux.sh "$COMMON_SCRIPTS/"
 cp -R scripts/builtin "$COMMON_SCRIPTS/builtin"
 cp -R scripts/builtin-overrides "$COMMON_SCRIPTS/builtin-overrides"
@@ -148,6 +150,45 @@ build_package() {
   cp "$COMMON/usr/share/icons/hicolor/1024x1024/apps/workdaddy.png" \
     "$stage/usr/share/icons/hicolor/1024x1024/apps/$package_name.png"
   chmod 755 "$scripts/"*-linux.sh
+
+  # 分发合规：NOTICE 的第三方 MIT 归属要求随每份分发物携带，Linux 按 Debian
+  # 惯例放到 /usr/share/doc/<package>/，与 deb 内 control 元数据同级可查。
+  local doc_dir="$stage/usr/share/doc/$package_name"
+  mkdir -p "$doc_dir"
+  for license_file in NOTICE LICENSE LICENSE.AGPL-3.0.txt; do
+    if [ ! -s "$license_file" ]; then
+      echo "错误：缺少许可文件 $license_file（分发物必须携带）" >&2
+      exit 2
+    fi
+    cp "$license_file" "$doc_dir/$license_file"
+  done
+
+  # 桌面图标索引：安装/卸载后主动刷新 hicolor 缓存，避免部分桌面环境
+  # 已经创建了菜单项却仍显示空白图标。
+  cat > "$stage/DEBIAN/postinst" <<'POSTINST'
+#!/bin/sh
+set -e
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t /usr/share/icons/hicolor 2>/dev/null || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications 2>/dev/null || true
+fi
+exit 0
+POSTINST
+  chmod 755 "$stage/DEBIAN/postinst"
+  cat > "$stage/DEBIAN/postrm" <<'POSTRM'
+#!/bin/sh
+set -e
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t /usr/share/icons/hicolor 2>/dev/null || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications 2>/dev/null || true
+fi
+exit 0
+POSTRM
+  chmod 755 "$stage/DEBIAN/postrm"
 
   cat > "$stage/DEBIAN/control" <<EOF
 Package: $package_name
@@ -239,9 +280,19 @@ with tempfile.TemporaryDirectory() as tmp:
     with tarfile.open(data, 'r:xz') as archive:
         names = archive.getnames()
         prefix = './' + install_root.lstrip('/') + '/scripts/'
-        for required in (prefix + 'runtime/node/node', prefix + 'daemon.js'):
+        for required in (prefix + 'runtime/node/node', prefix + 'daemon.js', prefix + 'daddy-ui.css'):
             if required not in names:
                 raise SystemExit(f'Missing payload file: {required}')
+        for license_name in ('NOTICE', 'LICENSE', 'LICENSE.AGPL-3.0.txt'):
+            if './usr/share/doc/' + package_name + '/' + license_name not in names:
+                raise SystemExit(f'Missing license file: {license_name}')
+        if './usr/share/icons/hicolor/1024x1024/apps/' + package_name + '.png' not in names:
+            raise SystemExit('Missing desktop icon payload')
+    with tarfile.open(control, 'r:xz') as archive:
+        control_names = archive.getnames()
+        for hook in ('./postinst', './postrm'):
+            if hook not in control_names:
+                raise SystemExit(f'Missing maintainer script: {hook}')
         if any('安装失败自主解决提示词' in name or name.endswith('.zip') for name in names):
             raise SystemExit('Forbidden payload file')
         daemon = archive.extractfile(prefix + 'daemon.js').read().decode()
@@ -258,6 +309,13 @@ PY
     dpkg-deb --contents "$out" > "$TEMP/manifest-$profile"
     grep -q "$install_root/scripts/runtime/node/node$" "$TEMP/manifest-$profile"
     grep -q "$install_root/scripts/daemon.js$" "$TEMP/manifest-$profile"
+    grep -q "$install_root/scripts/daddy-ui.css$" "$TEMP/manifest-$profile"
+    for license_name in NOTICE LICENSE LICENSE.AGPL-3.0.txt; do
+      grep -q "usr/share/doc/$package_name/$license_name$" "$TEMP/manifest-$profile"
+    done
+    grep -q "usr/share/icons/hicolor/1024x1024/apps/$package_name.png$" "$TEMP/manifest-$profile"
+    dpkg-deb --info "$out" | grep -q './postinst'
+    dpkg-deb --info "$out" | grep -q './postrm'
     if grep -q '安装失败自主解决提示词\|\.zip$' "$TEMP/manifest-$profile"; then
       echo '发行包包含禁止交付的文件' >&2
       exit 2

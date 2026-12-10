@@ -6,7 +6,7 @@ WorkBuddy / CodeBuddy 桌面端增强工具。一套源码构建 WorkDaddy、Wor
 
 - 仓库：https://github.com/M87shaonv/workdaddy-M87
 - 镜像：https://gitee.com/M87monster/workdaddy-M87
-- 当前版本：`5.2.0.8`（`DAEMON_BUILD_ID = release-5.2.0.8-official-space-groups`）
+- 当前版本：`5.2.0.10`（`DAEMON_BUILD_ID = release-5.2.0.10-official-space-groups`）
 - 产品：`workbuddy-cn`（WorkDaddy）、`workbuddy-ai`（WorkDaddy AI）、`codebuddy-cn`（CodeDaddy CN）、`codebuddy-intl`（CodeDaddy）
 - 源码：`scripts/`，纯 Node.js 与浏览器 JavaScript
 - 平台：Windows 10/11、macOS 11+、Linux x64/arm64
@@ -81,7 +81,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-powershell.ps1
 powershell -File scripts/build-windows-native.ps1
 
 # 四个产品全量构建（需要 Git Bash、Inno Setup 6、Python、Go）
-powershell -File scripts/build-win-release.ps1 -Version 5.2.0.8
+powershell -File scripts/build-win-release.ps1 -Version 5.2.0.10
 
 # 只打一个产品的便携包（不清理 release/）
 WORKDADDY_BUILD_PROFILE=codebuddy-cn bash scripts/build-win-zip.sh

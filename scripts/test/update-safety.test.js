@@ -184,6 +184,38 @@ test('Windows release assets accept both current and legacy product names', () =
   assert.equal(selectReleaseAsset(dmgRelease, { profileId: 'workbuddy-ai', dmg: true }).name, 'workdaddyai-5.2.0.5.dmg');
 });
 
+test('Linux release assets select the matching product and Debian architecture', () => {
+  const base = 'https://github.com/M87shaonv/workdaddy-M87/releases/download/v5.2.0.8/';
+  const release = {
+    tag_name: 'v5.2.0.8',
+    assets: [
+      { name: 'WorkDaddy_5.2.0.8_amd64.deb', browser_download_url: base + 'WorkDaddy_5.2.0.8_amd64.deb' },
+      { name: 'WorkDaddy_5.2.0.8_arm64.deb', browser_download_url: base + 'WorkDaddy_5.2.0.8_arm64.deb' },
+      { name: 'WorkDaddy-AI_5.2.0.8_amd64.deb', browser_download_url: base + 'WorkDaddy-AI_5.2.0.8_amd64.deb' },
+      { name: 'CodeDaddy-CN_5.2.0.8_arm64.deb', browser_download_url: base + 'CodeDaddy-CN_5.2.0.8_arm64.deb' },
+    ],
+  };
+  assert.equal(selectReleaseAsset(release, { profileId: 'workbuddy-cn', deb: true, arch: 'x64' }).name, 'WorkDaddy_5.2.0.8_amd64.deb');
+  assert.equal(selectReleaseAsset(release, { profileId: 'workbuddy-cn', deb: true, arch: 'arm64' }).name, 'WorkDaddy_5.2.0.8_arm64.deb');
+  assert.equal(selectReleaseAsset(release, { profileId: 'workbuddy-ai', deb: true, arch: 'x64' }).name, 'WorkDaddy-AI_5.2.0.8_amd64.deb');
+  assert.equal(selectReleaseAsset(release, { profileId: 'codebuddy-cn', deb: true, arch: 'aarch64' }).name, 'CodeDaddy-CN_5.2.0.8_arm64.deb');
+  assert.equal(selectReleaseAsset(release, { profileId: 'workbuddy-ai', deb: true, arch: 'arm64' }), null, '不能把国内版 deb 当成 AI 安装包');
+  assert.equal(selectReleaseAsset(release, { profileId: 'workbuddy-cn', deb: true }), null, '缺少架构时不能猜');
+});
+
+test('Linux updater installs the verified deb and restarts the new daemon', () => {
+  assert.doesNotMatch(daemon, /当前平台（Linux）暂不支持自动更新/, 'Linux 不能再直接拒绝更新');
+  assert.match(daemon, /if \(IS_LINUX\) \{\n\s*const asset = selectReleaseAsset\(rel, \{ profileId: PROFILE\.id, deb: true, arch: process\.arch \}\);/);
+  assert.match(daemon, /const debPath = path\.join\(UPDATE_DIR, updatePrefix \+ updateState\.latest \+ '\.deb'\)/);
+  assert.match(daemon, /spawn\('bash', \[\n\s*scriptPath, debPath, PROFILE\.id, DATA_DIR/);
+  const apply = readSource('apply-update-linux.sh');
+  assert.match(apply, /pkexec "\$DPKG_BIN" -i "\$DEB"/, '优先走 PolicyKit 图形授权');
+  assert.match(apply, /sudo -n true/, '无图形会话时允许免密 sudo');
+  assert.match(apply, /setsid nohup env/, '安装后必须脱离旧 daemon 启动新版');
+  assert.match(apply, /WBSWITCH_PROFILE="\$PROFILE"/, '重启时必须沿用原 profile');
+  assert.match(apply, /WBSWITCH_DATA_DIR="\$DATA_DIR"/, '重启时必须沿用原数据目录');
+});
+
 test('Windows update check tries GitHub and Gitee with the same sticky source order', () => {
   assert.match(daemon, /const order = updateSourceOrder\(\);/);
   assert.match(daemon, /httpsGet\(source\.api\)/);
@@ -372,6 +404,42 @@ test('VBS 启动失败也写统一回执，watchdog 不抢占活动更新', () =
   assert.match(watchdog, /更新尝试正在运行，watchdog 退出以避免旧版 daemon 抢跑/);
 });
 
+// 5.2.0.7 → 5.2.0.8 的 CodeDaddy 更新失败链：apply-update.ps1 进入 restart
+// 后拉起 launcher，watchdog 看到 installing 回执就退出，daemon 永远不启动，
+// 脚本等满 60 秒 verify 超时再回滚。restart/verify 阶段必须允许 watchdog 启动
+// 新版 daemon，否则「脚本等 daemon、daemon 等 watchdog、watchdog 等脚本」死锁。
+test('restart/verify/rollback 阶段 watchdog 必须启动 daemon，不能继续等待更新结束', () => {
+  const watchdog = readSource('watchdog.js');
+  assert.match(watchdog, /activeAttempt\.stage === 'restart' \|\| activeAttempt\.stage === 'verify' \|\| activeAttempt\.stage === 'rollback'/);
+  assert.match(watchdog, /watchdog 启动新版 daemon 供脚本校验/);
+  assert.match(watchdog, /log\('检测到活动更新尝试，watchdog 退出，等待更新脚本启动新版'\)/);
+});
+
+test('Linux 更新在新版无法启动时回滚旧文件并恢复旧版 daemon', () => {
+  const sh = readSource('apply-update-linux.sh');
+  assert.match(sh, /backup_current_install\(\)/, '安装前必须备份当前安装目录');
+  assert.match(sh, /restore_previous_install\(\)/, '启动失败时必须能恢复旧文件');
+  assert.match(sh, /--exclude='\.\/scripts\/runtime'/, '备份排除 node 运行时，避免每次更新复制上百 MB');
+  assert.match(sh, /已回滚到版本 .* 并恢复运行/, '回滚后必须确认旧版 daemon 真正在跑');
+});
+
+test('更新验证接受 standard 与 elevated 两种 daemon 权限', () => {
+  const boundary = readSource('windows-process-boundary.ps1');
+  assert.match(boundary, /@\('standard', 'elevated'\) -notcontains \[string\]\$Status\.privilege/,
+    'elevated 会话是受支持的模式，不能写死 standard 导致 verify 超时回滚');
+});
+
+test('ShellExecute 返回 0 时以脚本回执确认启动，且更新进程不占用安装目录', () => {
+  const vbs = readSource('apply-update.vbs');
+  assert.match(vbs, /If rc = 0 Then/);
+  assert.match(vbs, /WaitForScriptStart\(FindArgument\("-AttemptId"\), 30000\)/);
+  assert.match(vbs, /""status"":""installing""/);
+  assert.doesNotMatch(vbs, /If errNum <> 0 Or rc = 0 Then/);
+  const apply = readSource('apply-update.ps1');
+  assert.match(apply, /-WorkingDirectory \$env:TEMP/);
+  assert.match(apply, /for \(\$i = 0; \$i -lt 20; \$i\+\+\)/, '回滚删除必须重试，避免新 launcher 句柄未释放就放弃');
+});
+
 test('更新时没有任何子进程把安装目录当作工作目录', () => {
   // wscript 与 PowerShell 都必须离开 <AppDir>\scripts，否则便携版 Move-Item 会因
   // “目录正在使用中”失败；防休眠 PowerShell 在 daemon 被强杀后还会多活 90 秒，
@@ -385,10 +453,232 @@ test('更新时没有任何子进程把安装目录当作工作目录', () => {
   const apply = readSource('apply-update.ps1');
   assert.match(apply, /Set-Location -LiteralPath \$env:TEMP/);
   assert.match(apply, /\[Environment\]::CurrentDirectory = \$env:TEMP/);
+  const hiddenLauncher = readSource('launcher-hidden.vbs');
+  assert.match(
+    hiddenLauncher,
+    /shell\.CurrentDirectory = shell\.ExpandEnvironmentStrings\("%TEMP%"\)/,
+    'launcher-hidden.vbs 拉起的 node 不能把安装目录当 cwd'
+  );
   assert.match(
     daemon,
     /spawn\('powershell', \['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps\], \{ stdio: 'ignore', windowsHide: true, cwd: os\.tmpdir\(\) \}\)/
   );
+});
+
+// ── 安装脚本长期存活：有界宽限与可诊断终态 ────────────────────────────────
+function loadApplyScriptHelpers() {
+  const start = daemon.indexOf('const APPLY_SCRIPT_GRACE_MS');
+  const end = daemon.indexOf('function applyScriptProcessAlive(attemptId) {');
+  assert.ok(start > 0 && end > start, '宽限常量与判定函数必须可定位');
+  const graceSource = daemon.slice(start, end);
+  const aliveStart = end;
+  const aliveEnd = daemon.indexOf('\n}', aliveStart) + 2;
+  return graceSource + '\n' + daemon.slice(aliveStart, aliveEnd);
+}
+
+function scriptSandbox(dir) {
+  const sandbox = { fs, path, process, UPDATE_DIR: dir };
+  vm.createContext(sandbox);
+  vm.runInContext(
+    loadApplyScriptHelpers() +
+      '\nthis.applyScriptGraceExpired = applyScriptGraceExpired;' +
+      '\nthis.applyScriptProcessAlive = applyScriptProcessAlive;' +
+      '\nthis.APPLY_SCRIPT_GRACE_MS = APPLY_SCRIPT_GRACE_MS;',
+    sandbox
+  );
+  return sandbox;
+}
+
+test('安装脚本越过截止后的宽限有界：超过 10 分钟必须判定超限', (t) => {
+  const sandbox = scriptSandbox(temporaryDir(t));
+  const deadline = 1_000_000;
+  const grace = sandbox.APPLY_SCRIPT_GRACE_MS;
+  assert.equal(grace, 10 * 60 * 1000);
+  assert.equal(sandbox.applyScriptGraceExpired(deadline, deadline + grace - 1), false);
+  assert.equal(sandbox.applyScriptGraceExpired(deadline, deadline + grace), true, '到达宽限上限必须结束等待');
+  assert.equal(sandbox.applyScriptGraceExpired(null, Date.now()), false, '没有截止时间时不能误判');
+});
+
+test('脚本存活检测受 attemptId 约束：PID 复用不会让旧脚本永久占用安装态', (t) => {
+  const dir = temporaryDir(t);
+  const sandbox = scriptSandbox(dir);
+  const receiptPath = path.join(dir, 'apply-attempt.json');
+  assert.equal(sandbox.applyScriptProcessAlive('attempt-1'), false, '没有回执时不算存活');
+
+  // PID 复用：回执指向另一个 attempt，即使 PID 当前存活也不能算本次脚本。
+  fs.writeFileSync(receiptPath, JSON.stringify({ attemptId: 'attempt-old', pid: process.pid }), 'utf8');
+  assert.equal(sandbox.applyScriptProcessAlive('attempt-1'), false);
+
+  // 回执与本次 attempt 一致且进程存活（用当前进程模拟）才算存活。
+  fs.writeFileSync(receiptPath, JSON.stringify({ attemptId: 'attempt-1', pid: process.pid }), 'utf8');
+  assert.equal(sandbox.applyScriptProcessAlive('attempt-1'), true);
+});
+
+test('超过宽限后进入 manualRequired 终态，且仍阻止并发启动第二个安装器', () => {
+  assert.match(daemon, /errorCode: 'script-still-running'/);
+  assert.match(daemon, /apply-script-still-running-timeout/);
+  const failed = failUpdateAttempt(createUpdateAttempt({ attemptId: 'attempt-stuck', pid: 1 }), '仍存活', {
+    errorCode: 'script-still-running',
+  });
+  assert.equal(failed.manualRequired, true, '脚本仍存活必须可诊断、需人工处理');
+  assert.equal(failed.retryable, false);
+
+  // 终态后仍要拦截新的 apply-update，避免两个安装器并发。
+  const guard = daemon.slice(daemon.indexOf('const stillRunning = updateState.scriptStillRunning;'));
+  assert.match(guard.slice(0, 900), /applyScriptProcessAlive\(stillRunning\.attemptId\)/);
+  assert.match(guard.slice(0, 900), /alreadyRunning: true/);
+  // 不能再按「PID 复用」猜测放行：只要进程仍存活就保持拒绝。
+  assert.doesNotMatch(guard.slice(0, 1200), /按 PID 复用处理/);
+
+  const watchdog = readSource('watchdog.js');
+  assert.match(watchdog, /UPDATE_SCRIPT_GRACE_MS = 10 \* 60 \* 1000/);
+  assert.match(watchdog, /function updateScriptGraceExpired\(attempt, now\)/);
+  assert.match(watchdog, /errorCode: 'script-still-running'/);
+});
+
+// 把 apply-update 的并发守卫原样放进沙箱：进程仍存活必须继续拒绝，只有
+// applyScriptProcessAlive 返回 false（进程消失或 attemptId 不匹配）才解除拦截。
+function applyGuardSandbox(alive) {
+  const start = daemon.indexOf('const stillRunning = updateState.scriptStillRunning;');
+  const end = daemon.indexOf('  if (!updateState.downloaded || !updateState.verified || !updateState.packagePath) {', start);
+  assert.ok(start > 0 && end > start, '并发守卫必须可定位');
+  const sandbox = {
+    updateState: { scriptStillRunning: { attemptId: 'attempt-1', since: 1, graceMs: 1 } },
+    applyScriptProcessAlive: () => alive,
+    log: () => {},
+    updateDebug: () => {},
+  };
+  vm.createContext(sandbox);
+  vm.runInContext('this.run = function () {\n' + daemon.slice(start, end) + '\n};', sandbox);
+  return sandbox;
+}
+
+test('终态后只有安装脚本进程消失才放行重试，仍存活则继续拒绝', () => {
+  const alive = applyGuardSandbox(true);
+  const blocked = alive.run();
+  assert.ok(blocked, '进程仍存活时必须拒绝');
+  assert.equal(blocked.started, false);
+  assert.equal(blocked.alreadyRunning, true);
+  assert.equal(blocked.manualRequired, true);
+  assert.match(blocked.message, /请结束该进程或重启客户端后再试/);
+  assert.ok(alive.updateState.scriptStillRunning, '仍存活时不能清除拦截状态');
+
+  const gone = applyGuardSandbox(false);
+  assert.equal(gone.run(), undefined, '进程消失后不应再拦截');
+  assert.equal(gone.updateState.scriptStillRunning, null, '进程消失后解除拦截');
+});
+
+// watchdog 的宽限判定：旧回执缺 deadlineAt 时要回退到阶段/尝试开始时间或
+// apply-attempt.json 的 mtime；全部无效时视为已越过宽限，不能永久挂起。
+function watchdogGraceSandbox(attemptFile) {
+  const source = readSource('watchdog.js');
+  const start = source.indexOf('const UPDATE_SCRIPT_GRACE_MS');
+  const end = source.indexOf('// 更新脚本脱离 daemon 运行后', start);
+  assert.ok(start > 0 && end > start, 'watchdog 宽限判定必须可定位');
+  const sandbox = { fs, UPDATE_ATTEMPT_FILE: attemptFile };
+  vm.createContext(sandbox);
+  vm.runInContext(
+    source.slice(start, end) +
+      '\nthis.updateScriptGraceExpired = updateScriptGraceExpired;' +
+      '\nthis.UPDATE_SCRIPT_GRACE_MS = UPDATE_SCRIPT_GRACE_MS;',
+    sandbox
+  );
+  return sandbox;
+}
+
+test('watchdog 宽限判定在回执缺 deadlineAt 时有兜底，全部无效视为超限', (t) => {
+  const dir = temporaryDir(t);
+  const receiptPath = path.join(dir, 'apply-attempt.json');
+  const sandbox = watchdogGraceSandbox(receiptPath);
+  const grace = sandbox.UPDATE_SCRIPT_GRACE_MS;
+  const now = 2_000_000_000_000;
+  const iso = (value) => new Date(value).toISOString();
+
+  assert.equal(sandbox.updateScriptGraceExpired({ deadlineAt: iso(now - grace - 1) }, now), true);
+  assert.equal(sandbox.updateScriptGraceExpired({ deadlineAt: iso(now) }, now), false, '截止后仍在宽限内');
+  assert.equal(sandbox.updateScriptGraceExpired({ deadlineAt: iso(now - grace) }, now), true);
+
+  // 旧回执没有 deadlineAt：回退 stageStartedAt / startedAt。
+  assert.equal(sandbox.updateScriptGraceExpired({ stageStartedAt: iso(now - grace - 1) }, now), true);
+  assert.equal(sandbox.updateScriptGraceExpired({ stageStartedAt: iso(now) }, now), false);
+  assert.equal(sandbox.updateScriptGraceExpired({ startedAt: iso(now - grace - 1) }, now), true);
+  // stageDeadlineAt 优先于 stageStartedAt：阶段截止仍有效时不能因阶段开始得早而误判。
+  assert.equal(sandbox.updateScriptGraceExpired({
+    stageDeadlineAt: iso(now), stageStartedAt: iso(now - grace - 1),
+  }, now), false);
+  assert.equal(sandbox.updateScriptGraceExpired({ stageDeadlineAt: iso(now - grace - 1) }, now), true);
+
+  // 时间字段全缺：回执文件 mtime 兜底；文件不存在则视为已越过宽限。
+  assert.equal(sandbox.updateScriptGraceExpired({}, now), true, '无任何时间来源时必须判定超限');
+  fs.writeFileSync(receiptPath, JSON.stringify({ attemptId: 'old', status: 'installing' }), 'utf8');
+  fs.utimesSync(receiptPath, new Date(now), new Date(now));
+  assert.equal(sandbox.updateScriptGraceExpired({}, now), false, 'mtime 在宽限内时继续等待');
+  fs.utimesSync(receiptPath, new Date(now - grace - 1), new Date(now - grace - 1));
+  assert.equal(sandbox.updateScriptGraceExpired({}, now), true, 'mtime 越过宽限后必须结束等待');
+});
+
+// watchdog 的 reconcileUpdateAttempt：脚本存活时先判「是否仍在活动阶段」，
+// 回滚允许越过总截止时间，不能被宽限提前判失败并拉起旧 daemon。
+function watchdogReconcileSandbox(attemptFile, alive) {
+  const source = readSource('watchdog.js');
+  const start = source.indexOf('const UPDATE_SCRIPT_GRACE_MS');
+  const end = source.indexOf('\nfunction startDaemon', start);
+  assert.ok(start > 0 && end > start, 'reconcileUpdateAttempt 必须可定位');
+  const sandbox = {
+    fs,
+    UPDATE_ATTEMPT_FILE: attemptFile,
+    logs: [],
+    receipts: [],
+    log: (line) => sandbox.logs.push(line),
+    updateAttemptProcessAlive: () => alive,
+    writeUpdateAttemptReceipt: (receipt) => sandbox.receipts.push(receipt),
+    isUpdateAttemptActive,
+    failUpdateAttempt,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(
+    source.slice(start, end) + '\nthis.reconcileUpdateAttempt = reconcileUpdateAttempt;',
+    sandbox
+  );
+  return sandbox;
+}
+
+function writeAttemptReceipt(file, attempt) {
+  fs.writeFileSync(file, JSON.stringify(attempt) + '\n', 'utf8');
+}
+
+test('watchdog 在回滚阶段越过 deadline 仍存活时不得判失败', (t) => {
+  const dir = temporaryDir(t);
+  const file = path.join(dir, 'apply-attempt.json');
+  const now = Date.now();
+  // 总截止已过，但回滚阶段预算仍未用完：isUpdateAttemptActive 必须优先于宽限判定。
+  writeAttemptReceipt(file, {
+    attemptId: 'rollback-1', status: 'installing', stage: 'rollback', pid: process.pid,
+    startedAt: new Date(now - 3600000).toISOString(),
+    stageStartedAt: new Date(now - 60000).toISOString(),
+    stageDeadlineAt: new Date(now + 600000).toISOString(),
+    deadlineAt: new Date(now - 3600000).toISOString(),
+  });
+  const sandbox = watchdogReconcileSandbox(file, true);
+  const result = sandbox.reconcileUpdateAttempt();
+  assert.ok(result, '回滚仍在进行时必须继续返回活动尝试，不能拉起旧 daemon');
+  assert.equal(result.attemptId, 'rollback-1');
+  assert.equal(sandbox.receipts.length, 0, '回滚阶段不得写入 script-still-running 终态');
+  assert.doesNotMatch(sandbox.logs.join('\n'), /越过宽限/);
+
+  // 非回滚阶段同样越过 deadline 且超过宽限：此时才落成可诊断终态。
+  writeAttemptReceipt(file, {
+    attemptId: 'install-1', status: 'installing', stage: 'install', pid: process.pid,
+    startedAt: new Date(now - 3600000).toISOString(),
+    stageStartedAt: new Date(now - 3600000).toISOString(),
+    stageDeadlineAt: new Date(now - 3600000).toISOString(),
+    deadlineAt: new Date(now - 3600000).toISOString(),
+  });
+  const stuckSandbox = watchdogReconcileSandbox(file, true);
+  assert.equal(stuckSandbox.reconcileUpdateAttempt(), false);
+  assert.equal(stuckSandbox.receipts.length, 1);
+  assert.equal(stuckSandbox.receipts[0].errorCode, 'script-still-running');
+  assert.equal(stuckSandbox.receipts[0].manualRequired, true);
 });
 
 test('下载失败按源轮转，不在同一个被墙/404 的 URL 上重试', () => {
@@ -417,4 +707,83 @@ test('镜像站没发布 SHA256SUMS.txt 时，release notes 里的哈希仍能�
   );
   assert.match(daemon, /async function downloadChecksumsMap\(dest, urls, assetName\)/, '校验文件也要支持跨源获取');
   assert.match(daemon, /for \(const item of mirrors\) addChecksums\(item\.checksumsUrl\)/, '缺失时要尝试镜像上的校验文件');
+});
+
+// 打开「关于」面板原本每次都带 force=1，反复开关面板就会连续请求 GitHub API，
+// 未认证限流 60 次/小时后检查直接 403。现在面板打开/启动检查走缓存，手动按钮才强制。
+test('面板打开与启动检查不再强制请求上游，force=1 也有最小间隔', () => {
+  const inject = readSource('inject.js');
+  assert.match(inject, /打开关于页不再强制打上游[\s\S]{0,200}checkForUpdate\(false\);/, '打开关于页必须用缓存检查');
+  assert.match(inject, /每次 WorkDaddy 启动[\s\S]{0,300}checkForUpdate\(false\);/, '启动检查必须用缓存检查');
+  assert.match(inject, /updateCheckBtn\.addEventListener\('click', function \(\) \{ checkForUpdate\(true\); \}\)/, '只有手动按钮才允许强制刷新');
+  assert.match(daemon, /const UPDATE_FORCE_MIN_INTERVAL = 60 \* 1000;/, 'daemon 必须有 force 最小间隔');
+  assert.match(
+    daemon,
+    /sinceLastCheck < \(force \? UPDATE_FORCE_MIN_INTERVAL : UPDATE_CHECK_INTERVAL\)/,
+    'force=1 也必须受最小间隔约束，避免反复开关面板打爆限流'
+  );
+});
+
+// Gitee 的 owner 与 GitHub 不同；仓库暂时没有 Release 时接口返回 404，
+// 这不该反复重试、写失败日志，更不该把 GitHub 的正常结果判成「所有源不可用」。
+test('Gitee 源使用独立仓库名，404 静默冷却且不参与源全不可用判定', () => {
+  assert.match(daemon, /WBSWITCH_GITEE_REPO \|\| 'M87monster\/workdaddy-M87'/, 'Gitee 默认必须是真实存在的 M87monster 仓库');
+  assert.doesNotMatch(daemon, /WBSWITCH_GITEE_REPO \|\| UPDATE_REPO/, '不能再用 GitHub 的 owner 拼 Gitee 地址');
+  assert.match(daemon, /const UPDATE_SOURCE_EMPTY_COOLDOWN = 6 \* 3600 \* 1000;/, '404 源需要冷却窗口');
+  assert.match(daemon, /function isUpdateSourceEmpty\(error\)/, '404 必须单独分类');
+  assert.match(daemon, /updateDebug\('check-source-empty'/, '404 只记录调试日志，不写失败日志');
+  assert.match(daemon, /updateSourceCooldowns\[source\.id\] = Date\.now\(\) \+ UPDATE_SOURCE_EMPTY_COOLDOWN/, '404 后必须记住并跳过该源');
+  assert.match(daemon, /emptySources >= order\.length/, '所有源都 404 时按“暂无 Release”处理而不是失败');
+  assert.match(daemon, /sourceCooldowns: updateSourceCooldowns/, '冷却状态要随缓存落盘');
+  assert.match(daemon, /for \(const candidate of candidates\) \{\n\s*if \(candidate && candidate\.source\) delete updateSourceCooldowns\[candidate\.source\.id\];/,
+    '所有正常返回 Release 的源都必须解除冷却（不能只解除最终被选中的那个）');
+});
+
+// daemon 重启后 updateState 归零，但下载完成并校验通过的安装包仍在磁盘上。
+// 点「安装新版本」前必须先从缓存恢复，否则会误报“尚未下载并校验更新包”。
+test('daemon 重启后从磁盘恢复已下载并校验的更新包', () => {
+  assert.match(daemon, /function restoreDownloadedUpdateState\(\)/, '必须有磁盘恢复入口');
+  assert.match(daemon, /已从磁盘恢复已校验更新包/, '恢复成功必须写日志');
+  assert.match(daemon, /try \{ restoreDownloadedUpdateState\(\); \} catch \(_\) \{\}/, '启动时必须尝试恢复');
+  const applyBlock = daemon.slice(daemon.indexOf('async function applyUpdateWindowsInternal'));
+  assert.match(
+    applyBlock,
+    /if \(!updateState\.downloaded \|\| !updateState\.verified \|\| !updateState\.packagePath\) \{\n\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*restoreDownloadedUpdateState\(\);/,
+    '安装入口发现内存态缺失时必须先尝试从磁盘恢复'
+  );
+  assert.match(applyBlock, /尚未下载并校验更新包，请先点击「立即更新」完成下载后再安装/, '恢复失败时文案要给出可操作指引');
+});
+
+// 安装脚本被安全软件拦截时 apply.log 永远不会出现，旧逻辑只能干等 30 分钟；
+// 前端 8 秒「未接管」阈值又会把仍在 stop 阶段的正常安装误判为失败。
+test('安装脚本 30 秒无回执快速失败，前端宽限与阶段回执判定一致', () => {
+  assert.match(daemon, /const APPLY_START_GRACE_MS = 30 \* 1000;/, '启动回执宽限必须是 30 秒');
+  assert.match(daemon, /function applyScriptStarted\(attemptId, startedAt, applyLogPath\)/, '必须能判断脚本是否真正启动');
+  assert.match(daemon, /updateDebug\('apply-never-started'/, '快速失败要留下调试记录');
+  assert.match(daemon, /安装脚本未能启动（可能被安全软件拦截）/, '失败文案必须指向安全软件');
+  assert.match(daemon, /errorCode: 'no-receipt'/, '未启动属于需要手动处理的终态');
+  const inject = readSource('inject.js');
+  assert.match(inject, /Date\.now\(\) - applyRequestedAt < 30000/, '前端「未接管」宽限必须放宽到 30 秒');
+  assert.match(inject, /if \(s\.applyStage && s\.applyStage !== 'precheck'\) return;/, '已有真实 STAGE 回执时不能自行判失败');
+  assert.doesNotMatch(inject, /Date\.now\(\) - applyRequestedAt < 8000/, '旧的 8 秒误判阈值必须移除');
+});
+
+// 独立复审发现的边界：检查失败也要退避、并发检查单飞、全源 404 清掉旧“新版本”、
+// watchdog 必须对齐真实 spawn 时刻、恢复安装包必须校验产品前缀与版本。
+test('复审加固：失败退避、检查单飞、404 清缓存、watchdog 对齐真实启动', () => {
+  assert.match(daemon, /updateState\.lastCheckAttemptAt = Date\.now\(\);/, '每次真实检查都要更新时间基准');
+  assert.match(daemon, /updateState\.lastCheckAttemptAt \|\| updateState\.checkedAt/, '缓存守卫必须包含失败退避时间');
+  assert.match(daemon, /if \(updateCheckPromise\) return updateCheckPromise;/, '并发检查必须复用同一 Promise');
+  assert.match(daemon, /\.finally\(\(\) => \{ updateCheckPromise = null; \}\);/, '检查完成后必须释放单飞锁');
+  assert.match(daemon, /updateState\.latest = DAEMON_VERSION;[\s\S]{0,200}updateState\.hasUpdate = false;/, '全源 404 时不能沿用旧缓存的新版本');
+  assert.match(daemon, /setTimeout\(\(\) => \{ checkUpdate\(false\)\.catch\(\(\) => \{\}\); \}, 8000\);/, 'daemon 启动检查必须走缓存');
+  const spawnIndex = daemon.indexOf("child.once('spawn'");
+  const watchdogIndex = daemon.indexOf('armInstallingWatchdog(attempt.id');
+  assert.ok(spawnIndex >= 0 && watchdogIndex > spawnIndex, 'watchdog 必须在 spawn 回调内、对齐真实启动时刻');
+  assert.match(daemon, /updateState\.scriptStillRunning = \{ attemptId, since: Date\.now\(\), graceMs: APPLY_SCRIPT_GRACE_MS \};/, '快速失败也要保留并发安装拦截');
+  assert.match(daemon, /assetName\.startsWith\(packageNameFor\(PROFILE\.id\) \+ '-'\)/, '恢复 Windows/macOS 安装包前必须校验产品前缀');
+  assert.match(daemon, /linuxDebPrefixesFor\(PROFILE\.id\)\.some\(\(prefix\) => assetName\.startsWith\(prefix \+ '_'\)\)/, '恢复 Linux deb 前必须按产品前缀校验');
+  assert.match(daemon, /semverCompare\(cachedLatest, DAEMON_VERSION\) <= 0\) return false;/, '恢复安装包必须要求版本高于当前版本');
+  const inject = readSource('inject.js');
+  assert.match(inject, /applyRequestedAt > 30 \* 60 \* 1000/, '前端必须有 30 分钟安装兜底，不能永久转圈');
 });

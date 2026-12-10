@@ -17,6 +17,15 @@ const ROOT = path.resolve(__dirname, '..');
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:\.\d+)?$/;
 const EXPECTED_PROFILES = ['workbuddy-cn', 'workbuddy-ai', 'codebuddy-cn', 'codebuddy-intl'];
 const LEGACY_ALIASES = { workdaddyai: 'WorkDaddy-AI', codedaddycn: 'CodeDaddy-CN' };
+// Linux 安装包按 Debian 命名：<产品名>_<版本>_<架构>.deb。产品名必须与
+// build-linux-deb.sh 的 build_package 调用保持一致。
+const LINUX_DEB_NAMES = {
+  workdaddy: 'WorkDaddy',
+  workdaddyai: 'WorkDaddy-AI',
+  codedaddycn: 'CodeDaddy-CN',
+  codedaddy: 'CodeDaddy',
+};
+const LINUX_DEB_ARCHES = ['amd64', 'arm64'];
 // 这两个模块是 try/catch 可选依赖，缺失时功能降级而不是启动失败。
 const OPTIONAL_RUNTIME_FILES = new Set(['package.json.js', 'plist-reader.js']);
 
@@ -43,6 +52,28 @@ function buildAssetNames(products, version) {
         names.push(`${alias}-${kind}-${version}.${kind === 'Setup' ? 'exe' : 'zip'}`);
       }
     }
+  }
+  return names;
+}
+
+function buildLinuxAssetNames(products, version) {
+  const names = [];
+  for (const id of EXPECTED_PROFILES) {
+    const product = products[id];
+    if (!product) continue;
+    const base = LINUX_DEB_NAMES[product.packageName];
+    if (!base) continue;
+    for (const arch of LINUX_DEB_ARCHES) names.push(`${base}_${version}_${arch}.deb`);
+  }
+  return names;
+}
+
+function buildMacAssetNames(products, version) {
+  const names = [];
+  for (const id of EXPECTED_PROFILES) {
+    const product = products[id];
+    if (!product) continue;
+    names.push(`${product.packageName}-${version}.dmg`);
   }
   return names;
 }
@@ -99,9 +130,16 @@ function checkBuildMatrix(options = {}) {
   const packageNames = ids.map((id) => products[id] && products[id].packageName).filter(Boolean);
   if (new Set(packageNames).size !== packageNames.length) errors.push('包名必须唯一');
 
-  const assets = version && VERSION_PATTERN.test(version) ? buildAssetNames(products, version) : [];
+  const validVersion = version && VERSION_PATTERN.test(version);
+  const assets = validVersion ? buildAssetNames(products, version) : [];
+  const linuxAssets = validVersion ? buildLinuxAssetNames(products, version) : [];
+  const macAssets = validVersion ? buildMacAssetNames(products, version) : [];
+  const allAssets = [...assets, ...linuxAssets, ...macAssets];
   if (assets.length && assets.length !== 12) errors.push(`发布资产必须是 12 个，实际 ${assets.length}`);
-  if (new Set(assets).size !== assets.length) errors.push('发布资产名重复');
+  if (linuxAssets.length && linuxAssets.length !== 8) errors.push(`Linux 发布资产必须是 8 个（4 产品 × 2 架构），实际 ${linuxAssets.length}`);
+  if (macAssets.length && macAssets.length !== 4) errors.push(`macOS 发布资产必须是 4 个，实际 ${macAssets.length}`);
+  if (allAssets.length && allAssets.length !== 24) errors.push(`三平台发布资产必须是 24 个，实际 ${allAssets.length}`);
+  if (new Set(allAssets).size !== allAssets.length) errors.push('发布资产名重复');
 
   const runtimeFiles = new Set(profiles.BUILD_RUNTIME_FILES || []);
   for (const required of ['daemon.js', 'inject.js', 'profiles.js', 'update-service.js', 'renderer-api-bridge.js', 'rotation-plan.js']) {
@@ -127,12 +165,25 @@ function checkBuildMatrix(options = {}) {
   if (!/\*-Setup-\*\.exe/.test(workflow) || !/\*-Portable-\*\.zip/.test(workflow)) {
     errors.push('发布流程必须按通配符上传全部 Setup/Portable');
   }
+  // macOS/Linux 必须真的进发布流水线，不能只在本地脚本里存在。
+  for (const marker of ['build-linux-deb.sh', 'build-mac-dmg.sh', 'ubuntu-latest', 'macos-latest']) {
+    if (!workflow.includes(marker)) errors.push(`发布流程缺少 ${marker}`);
+  }
+  for (const marker of ['*.deb', '*.dmg']) {
+    if (!workflow.includes(marker)) errors.push(`发布流程必须上传/发布 ${marker} 资产`);
+  }
+  for (const required of ['apply-update.sh', 'install.sh', 'relaunch-with-cdp.sh', 'uninstall.sh']) {
+    if (!runtimeFiles.has(required)) errors.push(`BUILD_RUNTIME_FILES 缺少 macOS 运行脚本 ${required}`);
+  }
 
   return {
     ok: errors.length === 0,
     version: version || null,
     profiles: ids,
     assets,
+    linuxAssets,
+    macAssets,
+    allAssets,
     aliases: LEGACY_ALIASES,
     errors,
   };
@@ -159,8 +210,8 @@ function main(argv = process.argv.slice(2)) {
   if (json) {
     console.log(JSON.stringify(result, null, 2));
   } else if (result.ok) {
-    console.log(`构建矩阵 OK: ${result.profiles.length} 个产品，版本 ${result.version}`);
-    result.assets.forEach((name) => console.log(`  ${name}`));
+    console.log(`构建矩阵 OK: ${result.profiles.length} 个产品，版本 ${result.version}（三平台 ${result.allAssets.length} 个包）`);
+    result.allAssets.forEach((name) => console.log(`  ${name}`));
   }
   if (!result.ok) {
     for (const error of result.errors) console.error(`构建矩阵检查失败: ${error}`);
@@ -171,4 +222,7 @@ function main(argv = process.argv.slice(2)) {
 
 if (require.main === module) process.exitCode = main();
 
-module.exports = { checkBuildMatrix, buildAssetNames, EXPECTED_PROFILES, LEGACY_ALIASES, OPTIONAL_RUNTIME_FILES };
+module.exports = {
+  checkBuildMatrix, buildAssetNames, buildLinuxAssetNames, buildMacAssetNames,
+  EXPECTED_PROFILES, LEGACY_ALIASES, LINUX_DEB_NAMES, LINUX_DEB_ARCHES, OPTIONAL_RUNTIME_FILES,
+};

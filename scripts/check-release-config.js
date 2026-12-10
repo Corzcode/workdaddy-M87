@@ -45,7 +45,63 @@ function checkReleaseConfig(options = {}) {
   if (options.tag && options.tag !== `v${version}`) {
     errors.push(`Tag 与 daemon.js 不一致: ${options.tag} != v${version || '(未知)'}`);
   }
+  errors.push(...checkLicensePackaging(root));
   return { ok: errors.length === 0, version, buildId, errors };
+}
+
+/**
+ * 分发合规：NOTICE 里第三方 MIT 归属声明要求随每份分发物携带。
+ * 真实仓库根（本脚本所在目录的上一级）缺失 NOTICE/LICENSE/LICENSE.AGPL-3.0.txt/安装器必须报错；
+ * 临时测试树（只有 daemon.js + README）保持可选通过。
+ */
+function checkLicensePackaging(root) {
+  const errors = [];
+  const required = ['NOTICE', 'LICENSE', 'LICENSE.AGPL-3.0.txt'];
+  const isRepoRoot = path.resolve(root) === path.resolve(__dirname, '..');
+  if (isRepoRoot) {
+    for (const name of required) {
+      if (!fs.existsSync(path.join(root, name))) {
+        errors.push(`真实仓库根缺少 ${name}（分发物必须携带许可文件）`);
+      }
+    }
+    if (!fs.existsSync(path.join(root, 'scripts/win/workdaddy.iss'))) {
+      errors.push('真实仓库根缺少 scripts/win/workdaddy.iss（安装包必须携带许可文件）');
+    }
+  }
+  const optional = (name) => {
+    try { return read(root, name); } catch (_) { return ''; }
+  };
+  const notice = optional('NOTICE');
+  if (!notice.trim()) {
+    // 0 字节或读不出来的 NOTICE 不能当成「仓库没提供合规文件」提前返回：
+    // 否则真实仓库根的 LICENSE/打包/安装器检查会被整段跳过，门禁反而误判通过。
+    if (isRepoRoot) errors.push('真实仓库根 NOTICE 为空或不可读（分发物必须携带归属声明）');
+  } else {
+    for (const name of ['LICENSE', 'LICENSE.AGPL-3.0.txt']) {
+      if (!fs.existsSync(path.join(root, name))) errors.push(`NOTICE 声明引用的 ${name} 不存在`);
+    }
+  }
+  const zip = optional('scripts/build-win-zip.sh');
+  if (zip) {
+    // 变量名与空白可以变（license_file / licensePath），只要名单含三个文件且真的 cp 进 STAGE。
+    const loops = [...zip.matchAll(/for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^\n;]+);\s*do/g)];
+    const entry = loops.find((match) => required.every((name) => match[2].trim().split(/\s+/).includes(name)));
+    const variable = entry ? entry[1] : '';
+    const copies = Boolean(variable) &&
+      new RegExp('cp\\s+[^\\n]*\\$\\{?' + variable + '\\}?[^\\n]*\\$\\{?STAGE\\}?/').test(zip);
+    for (const name of required) {
+      if (!entry || !copies) {
+        errors.push(`build-win-zip.sh 未把 ${name} 打进便携包`);
+      }
+    }
+  }
+  const iss = optional('scripts/win/workdaddy.iss');
+  if (iss) {
+    for (const name of required) {
+      if (!iss.includes(`Source: "{#StageRoot}\\${name}"`)) errors.push(`workdaddy.iss 未安装 ${name}`);
+    }
+  }
+  return errors;
 }
 
 function main(argv = process.argv.slice(2)) {

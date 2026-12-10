@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 'use strict';
 
-// 一次完整 Release 应包含：4 个产品 × Setup/Portable 共 8 个包，
-// 加 AI/CN 的 4 个旧名兼容别名包，再加 SHA256SUMS.txt。
-const EXPECTED_ASSETS = 13;
+// 一次完整 Release 应包含：Windows 4 产品 × Setup/Portable 共 8 个包、
+// AI/CN 的 4 个旧名兼容别名包、Linux 4 产品 × amd64/arm64 共 8 个 deb、
+// macOS 4 个 dmg，再加 SHA256SUMS.txt。
+const EXPECTED_ASSETS = 25;
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:\.\d+)?$/;
 
 // 发布判定：

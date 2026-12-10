@@ -344,7 +344,21 @@ function Rollback-App {
   try {
     Stop-WatchdogAndPort
     Stop-WorkBuddyForUpdate
-    if (Test-Path -LiteralPath $TargetDir) { Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction Stop }
+    if (Test-Path -LiteralPath $TargetDir) {
+      # 新版 launcher 可能刚被拉起，cmd/node 退出与句柄释放有延迟；一次删除
+      # 失败就放弃回滚会把安装目录留在「部分文件已被删」的不可用状态。
+      $removed = $false
+      for ($i = 0; $i -lt 20; $i++) {
+        try {
+          Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction Stop
+          $removed = $true
+          break
+        } catch {
+          Start-Sleep -Milliseconds 500
+        }
+      }
+      if (-not $removed) { throw "无法删除新版本安装目录: $TargetDir" }
+    }
     if (-not (Test-Path -LiteralPath $OldDir)) { throw '旧版本备份不存在，无法回滚' }
     Move-Item -LiteralPath $OldDir -Destination $TargetDir -Force -ErrorAction Stop
     $daemonText = Get-Content -LiteralPath (Join-Path $TargetDir 'scripts\daemon.js') -Raw
@@ -356,9 +370,9 @@ function Rollback-App {
     $oldLauncher = Join-Path $TargetDir 'scripts\launcher.cmd'
     $oldLauncherVbs = Join-Path $TargetDir 'scripts\launcher-hidden.vbs'
     if (Test-Path -LiteralPath $oldLauncherVbs) {
-      Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('//nologo "' + $oldLauncherVbs + '"') -WorkingDirectory (Split-Path $oldLauncher) -ErrorAction Stop | Out-Null
+      Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('//nologo "' + $oldLauncherVbs + '"') -WorkingDirectory $env:TEMP -ErrorAction Stop | Out-Null
     } elseif (Test-Path -LiteralPath $oldLauncher) {
-      Start-Process -FilePath $oldLauncher -WorkingDirectory (Split-Path $oldLauncher) -ErrorAction Stop | Out-Null
+      Start-Process -FilePath $oldLauncher -WorkingDirectory $env:TEMP -ErrorAction Stop | Out-Null
     } else {
       throw '旧版本 launcher 不存在，无法启动回滚服务'
     }
@@ -504,9 +518,9 @@ try {
   $launcherVbs = Join-Path $AppDir 'scripts\launcher-hidden.vbs'
   Set-ApplyStage 'restart'
   if (Test-Path -LiteralPath $launcherVbs) {
-    $started = Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('//nologo "' + $launcherVbs + '"') -WorkingDirectory (Split-Path $launcher) -PassThru -ErrorAction Stop
+    $started = Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('//nologo "' + $launcherVbs + '"') -WorkingDirectory $env:TEMP -PassThru -ErrorAction Stop
   } else {
-    $started = Start-Process -FilePath $launcher -WorkingDirectory (Split-Path $launcher) -PassThru -ErrorAction Stop
+    $started = Start-Process -FilePath $launcher -WorkingDirectory $env:TEMP -PassThru -ErrorAction Stop
   }
   Write-ApplyLog "已启动新版 launcher pid=$($started.Id)，等待 daemon"
   Set-ApplyStage 'verify'
@@ -553,9 +567,9 @@ try {
       $fallbackLauncher = Join-Path $AppDir 'scripts\launcher.cmd'
       $fallbackVbs = Join-Path $AppDir 'scripts\launcher-hidden.vbs'
       if (Test-Path -LiteralPath $fallbackVbs) {
-        Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('//nologo "' + $fallbackVbs + '"') -WorkingDirectory (Split-Path $fallbackLauncher) -ErrorAction Stop | Out-Null
+        Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('//nologo "' + $fallbackVbs + '"') -WorkingDirectory $env:TEMP -ErrorAction Stop | Out-Null
       } elseif (Test-Path -LiteralPath $fallbackLauncher) {
-        Start-Process -FilePath $fallbackLauncher -WorkingDirectory (Split-Path $fallbackLauncher) -ErrorAction Stop | Out-Null
+        Start-Process -FilePath $fallbackLauncher -WorkingDirectory $env:TEMP -ErrorAction Stop | Out-Null
       } else {
         throw '当前安装目录没有可恢复的 launcher'
       }

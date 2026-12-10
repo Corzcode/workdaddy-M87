@@ -10,12 +10,17 @@ const test = require('node:test');
 const { checkBuildMatrix, buildAssetNames, EXPECTED_PROFILES, LEGACY_ALIASES } = require('../check-build-matrix.js');
 const profiles = require('../profiles.js');
 
+const repoRoot = path.join(__dirname, '..', '..');
+
 test('四个产品与 12 个发布资产完全匹配', () => {
   const result = checkBuildMatrix();
   assert.equal(result.ok, true, result.errors.join('; '));
   assert.deepEqual(result.profiles.sort(), [...EXPECTED_PROFILES].sort());
   assert.equal(result.assets.length, 12);
-  assert.equal(new Set(result.assets).size, 12, '资产名不能重复');
+  assert.equal(result.linuxAssets.length, 8);
+  assert.equal(result.macAssets.length, 4);
+  assert.equal(result.allAssets.length, 24);
+  assert.equal(new Set(result.allAssets).size, 24, '资产名不能重复');
 });
 
 test('AI/CN 必须同时产出新旧两套名字', () => {
@@ -58,5 +63,65 @@ test('validateBuildInputs 以仓库根目录为输入，清单相对 scripts/ �
   const repoRoot = path.join(__dirname, '..', '..');
   assert.equal(profiles.validateBuildInputs(repoRoot, 'windows'), true);
   assert.equal(profiles.validateBuildInputs(repoRoot, 'macos'), true);
-  assert.throws(() => profiles.validateBuildInputs(repoRoot, 'linux'), /未知构建平台/);
+  assert.equal(profiles.validateBuildInputs(repoRoot, 'linux'), true);
+  assert.throws(() => profiles.validateBuildInputs(repoRoot, 'plan9'), /未知构建平台/);
+});
+
+test('Linux 包包含运行时 CSS 与自动更新脚本', () => {
+  const source = fs.readFileSync(path.join(repoRoot, 'scripts/build-linux-deb.sh'), 'utf8');
+  assert.match(source, /cp scripts\/\*\.css/, '必须复制 daemon 运行时读取的 daddy-ui.css');
+  assert.match(source, /cp scripts\/\*-linux\.sh/, '必须携带 apply-update-linux.sh 等 Linux 脚本');
+  assert.match(source, /daddy-ui\.css/, 'deb 内容校验必须覆盖 daddy-ui.css');
+  assert.ok(fs.existsSync(path.join(repoRoot, 'scripts/apply-update-linux.sh')));
+});
+
+test('三端分发包都携带 NOTICE 与许可文件', () => {
+  const linux = fs.readFileSync(path.join(repoRoot, 'scripts/build-linux-deb.sh'), 'utf8');
+  assert.match(linux, /for license_file in NOTICE LICENSE LICENSE\.AGPL-3\.0\.txt/, 'deb 必须复制许可文件');
+  assert.match(linux, /usr\/share\/doc\/\$package_name/, 'deb 许可文件应放在 /usr/share/doc/<package>');
+  assert.match(linux, /Missing license file/, '交叉打包校验必须覆盖许可文件');
+  const mac = fs.readFileSync(path.join(repoRoot, 'scripts/build-mac-dmg.sh'), 'utf8');
+  assert.match(mac, /for license_file in NOTICE LICENSE LICENSE\.AGPL-3\.0\.txt/, 'dmg 必须复制许可文件');
+  assert.match(mac, /Contents\/Resources\/\$license_file/, 'dmg 许可文件应放在 Contents/Resources');
+  const win = fs.readFileSync(path.join(repoRoot, 'scripts/build-win-zip.sh'), 'utf8');
+  assert.match(win, /for license_file in NOTICE LICENSE LICENSE\.AGPL-3\.0\.txt/, 'Windows 包必须复制许可文件');
+});
+
+test('四产品三端图标进入构建，面板内嵌图标与源文件同步', () => {
+  const iss = fs.readFileSync(path.join(repoRoot, 'scripts/win/workdaddy.iss'), 'utf8');
+  assert.ok(iss.includes('SetupIconFile={#StageRoot}\\scripts\\{#IconFile}'), '安装器必须使用产品图标');
+  assert.ok(iss.includes('UninstallDisplayIcon={app}\\scripts\\{#PackageName}-{#AppVersion}.ico'), '卸载项必须显示产品图标');
+  const installer = fs.readFileSync(path.join(repoRoot, 'scripts/build-win-installer.ps1'), 'utf8');
+  assert.match(installer, /\$iconBase = \$launcherFileName -replace/, '安装器必须按产品选择同名图标');
+  const ps1 = fs.readFileSync(path.join(repoRoot, 'scripts/install-win.ps1'), 'utf8');
+  for (const name of ['WorkDaddy.ico', 'WorkDaddyAI.ico', 'CodeDaddyCN.ico', 'CodeDaddy.ico']) {
+    assert.ok(ps1.includes(name), `install-win.ps1 缺少产品图标 ${name}`);
+  }
+  const winZip = fs.readFileSync(path.join(repoRoot, 'scripts/build-win-zip.sh'), 'utf8');
+  assert.match(winZip, /rm -f "\$STAGE\/scripts\/WorkDaddy-1\.2\.23\.ico"/, '打包必须移除旧版回退图标');
+  assert.match(winZip, /cp "\$NATIVE_LAUNCHER" "\$DIR\/WorkDaddyLauncher\.exe"/, '构建必须同步根目录启动器');
+  const linux = fs.readFileSync(path.join(repoRoot, 'scripts/build-linux-deb.sh'), 'utf8');
+  assert.match(linux, /gtk-update-icon-cache/, 'deb 安装后必须刷新图标缓存');
+  assert.match(linux, /apps\/' \+ package_name \+ '\.png' not in names/, 'deb 内容校验必须覆盖桌面图标');
+  const mac = fs.readFileSync(path.join(repoRoot, 'scripts/build-mac-dmg.sh'), 'utf8');
+  assert.match(mac, /Set :CFBundleIconFile AppIcon/, 'dmg 必须把 Info.plist 图标名统一为 AppIcon');
+  assert.match(mac, /缺少 AppIcon\.icns/, 'dmg 必须校验图标文件存在');
+  const workflow = fs.readFileSync(path.join(repoRoot, '.github/workflows/release-windows.yml'), 'utf8');
+  assert.match(workflow, /缺少应用图标/, 'CI 必须校验 dmg 内的应用图标');
+  const inject = fs.readFileSync(path.join(repoRoot, 'scripts/inject.js'), 'utf8');
+  const embedded = inject.match(/class="wbs-about-logo" src="data:image\/svg\+xml;base64,([A-Za-z0-9+/=]+)"/);
+  assert.ok(embedded, '面板关于页缺少内嵌图标');
+  const iconSource = fs.readFileSync(path.join(repoRoot, 'scripts/assets/workdaddy-app-icon-source.svg'));
+  assert.equal(Buffer.from(embedded[1], 'base64').toString(), iconSource.toString(), '面板内嵌图标必须与图标源一致');
+});
+
+test('macOS 无预置壳时用模板生成可构建应用', () => {
+  const dir = path.join(repoRoot, 'scripts/macos-app-shell');
+  assert.ok(fs.statSync(path.join(dir, 'Info.plist')).isFile());
+  const launcher = fs.readFileSync(path.join(dir, 'launcher'), 'utf8');
+  assert.match(launcher, /^PROFILE="workbuddy-cn"$/m);
+  assert.match(launcher, /discover_workdaddy_workbuddy_app\(\) \{/);
+  assert.match(launcher, /is_workbuddy_cdp\(\) \{/);
+  assert.match(launcher, /TARGET_APP_BUNDLE=/);
+  assert.match(launcher, /nohup "\$NODE_BIN" "\$SCRIPTS_DIR\/daemon\.js"/);
 });

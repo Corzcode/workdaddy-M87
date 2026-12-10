@@ -58,6 +58,9 @@ SolidCompression=yes
 OutputDir={#OutputDir}
 OutputBaseFilename={#PackageName}-Setup-{#AppVersion}
 SetupLogging=yes
+; 安装器自身与「应用和功能」卸载项必须显示产品图标；缺省时 Inno 用自带默认图标。
+SetupIconFile={#StageRoot}\scripts\{#IconFile}
+UninstallDisplayIcon={app}\scripts\{#PackageName}-{#AppVersion}.ico
 CloseApplications=no
 RestartApplications=no
 RestartIfNeededByRun=no
@@ -70,6 +73,10 @@ Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 [Files]
 Source: "{#StageRoot}\{#LauncherFile}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageRoot}\{#LauncherFile}"; Flags: dontcopy
+; NOTICE 的第三方 MIT 归属要求随每份分发物携带；便携包在 ZIP 根目录，安装包落到 {app}。
+Source: "{#StageRoot}\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageRoot}\LICENSE.AGPL-3.0.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageRoot}\scripts\{#IconFile}"; DestDir: "{app}\scripts"; DestName: "{#PackageName}-{#AppVersion}.ico"; Flags: ignoreversion
 Source: "{#StageRoot}\scripts\*"; DestDir: "{app}\scripts"; Excludes: "runtime\node\*,{#IconFile}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageRoot}\scripts\runtime\node\*"; DestDir: "{app}\scripts\runtime\node"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: ShouldReplaceRuntime

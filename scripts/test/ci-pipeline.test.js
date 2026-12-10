@@ -59,14 +59,44 @@ test('发布前校验 12 个包、别名哈希与 ZIP 运行时文件', () => {
   assert.match(publishZip, /Start-\$base\.cmd/, '必需清单必须按包名前缀推导');
   assert.match(publishZip, /\$profileMapJson[\s\S]*?BUILD_PRODUCTS/, '产品与 fileBase 的映射必须取自 profiles.js');
   assert.match(publishZip, /的 profile-id 是/, 'profile-id 内容必须与包名对应，防止装错产品');
-  assert.match(workflow, /SHA256SUMS\.txt 必须覆盖 12 个安装包/);
+  assert.match(workflow, /SHA256SUMS\.txt 必须覆盖 24 个三平台安装包/);
+});
+
+test('发布流水线同时构建 Linux 与 macOS 安装包', () => {
+  assert.match(workflow, /build-linux:/);
+  assert.match(workflow, /runs-on: ubuntu-latest/);
+  assert.match(workflow, /bash scripts\/build-linux-deb\.sh/);
+  assert.match(workflow, /build-macos:/);
+  assert.match(workflow, /runs-on: macos-latest/);
+  assert.match(workflow, /bash scripts\/build-mac-dmg\.sh/);
+  assert.match(workflow, /WORKDADDY_BUILD_ARCH: \$\{\{ matrix\.arch \}\}/);
+  assert.match(workflow, /release\/linux\/\*\.deb/);
+  assert.match(workflow, /release\/macos\/\*\.dmg/);
+  assert.match(workflow, /pattern: WorkDaddy-Linux-\*/);
+  assert.match(workflow, /pattern: WorkDaddy-macOS/);
+  // Linux 不能只校验包内容：必须真实安装并验证会话/自动任务/更新状态接口能起来。
+  assert.match(workflow, /smoke-linux:/);
+  assert.match(workflow, /for endpoint in sessions automations update-status/);
+  assert.match(workflow, /\/api\/\$\{endpoint\}/);
 });
 
 test('发布后核对 Release 资产数量与名单', () => {
   assert.match(workflow, /Verify published release assets/);
-  assert.match(workflow, /应有 13 个资产（12 包 \+ SHA256SUMS）/);
+  assert.match(workflow, /应有 25 个资产（24 包 \+ SHA256SUMS）/);
   assert.match(workflow, /出现未登记资产/);
   assert.match(workflow, /GITHUB_STEP_SUMMARY/, '发布结果要写进 job summary');
+});
+
+test('冒烟结果写入摘要：跳过记为未验证，且仍然不阻塞发布', () => {
+  const smoke = workflow.slice(workflow.indexOf('smoke-portable:'));
+  assert.ok(smoke.length > 0, '必须保留便携包冒烟任务');
+  assert.match(smoke, /needs: release/);
+  assert.match(smoke, /continue-on-error: true/, '冒烟是提示性的既定取舍，不能改成阻塞发布');
+  assert.match(smoke, /Summarize portable smoke results/);
+  assert.match(smoke, /if: always\(\)/, '冒烟步骤失败时也要写摘要');
+  assert.match(smoke, /smoke-results\.json/);
+  assert.match(smoke, /'skip-no-renderer' = '未验证/, '没跑面板校验必须标注未验证而不是通过');
+  assert.match(smoke, /GITHUB_STEP_SUMMARY/);
 });
 
 test('构建缓存覆盖 Node 运行时与 ws，避免每次重下', () => {
@@ -101,7 +131,7 @@ test('测试清单门禁：只有会被 glob 执行的 *.test.js 才入库', () 
   assert.deepEqual(result.errors, [], '当前仓库不应存在孤岛测试或临时脚本');
   // 基线数量必须写死：只断言 >0 时，删掉一整个测试文件仍然全绿，
   // 覆盖会静默退化。新增/删除测试文件时同步改这个数字。
-  assert.equal(result.count, 28, '测试文件数量偏离基线：删测试会让覆盖悄悄退化，需同步更新基线与本条断言');
+  assert.equal(result.count, 51, '测试文件数量偏离基线：删测试会让覆盖悄悄退化，需同步更新基线与本条断言');
 
   // .gitignore 必须保留白名单与临时脚本前缀，否则规则随一次提交失效。
   const ignore = read('.gitignore');

@@ -38,7 +38,9 @@ If Not fso.FileExists(nodeBin) Then nodeBin = "node.exe"
 ' Run the Node entry directly. Hidden cmd.exe wrappers can remain alive on some
 ' Windows builds even after the launcher has completed. WBSWITCH_NO_PAUSE=1 is
 ' retained for compatibility with older launcher.cmd copies.
-shell.CurrentDirectory = fso.GetParentFolderName(launcher)
+' Keep the launcher process outside the install directory: an update rollback
+' must be able to remove/replace <AppDir>\scripts while this process waits.
+shell.CurrentDirectory = shell.ExpandEnvironmentStrings("%TEMP%")
 command = """" & nodeBin & """ --experimental-sqlite """ & launcherJs & """"
 status = shell.Run(command, 0, True)
 ' The Node launcher records failures in %APPDATA%\\WorkDaddy\\launcher.log and

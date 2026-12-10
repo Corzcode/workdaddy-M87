@@ -189,6 +189,121 @@ test('version checker rejects README, daemon and build ID drift in a temporary t
   assert.equal(checkReleaseConfig({ root }).ok, false);
 });
 
+test('NOTICE 与许可文件必须真的打进便携包和安装包', t => {
+  const root = temporaryRoot(t);
+  fs.mkdirSync(path.join(root, 'scripts', 'win'), { recursive: true });
+  for (const name of ['NOTICE', 'LICENSE', 'LICENSE.AGPL-3.0.txt', 'README.md']) {
+    fs.copyFileSync(path.join(ROOT, name), path.join(root, name));
+  }
+  fs.copyFileSync(path.join(ROOT, 'scripts', 'daemon.js'), path.join(root, 'scripts', 'daemon.js'));
+  for (const name of ['build-win-zip.sh', 'win/workdaddy.iss']) {
+    fs.copyFileSync(path.join(ROOT, 'scripts', name), path.join(root, 'scripts', name));
+  }
+  assert.equal(checkReleaseConfig({ root }).ok, true);
+
+  // 便携包少拷一个许可文件 / 安装包少装一个，都必须在发版前拦下。
+  const zipPath = path.join(root, 'scripts', 'build-win-zip.sh');
+  const zipSource = fs.readFileSync(zipPath, 'utf8');
+  fs.writeFileSync(zipPath, zipSource.replace('NOTICE LICENSE LICENSE.AGPL-3.0.txt', 'NOTICE LICENSE'));
+  const zipResult = checkReleaseConfig({ root });
+  assert.equal(zipResult.ok, false);
+  assert.ok(zipResult.errors.some((error) => error.includes('LICENSE.AGPL-3.0.txt')));
+
+  fs.writeFileSync(zipPath, zipSource);
+  assert.equal(checkReleaseConfig({ root }).ok, true);
+  const issPath = path.join(root, 'scripts', 'win', 'workdaddy.iss');
+  const issSource = fs.readFileSync(issPath, 'utf8');
+  fs.writeFileSync(issPath, issSource.replace('Source: "{#StageRoot}\\NOTICE"; DestDir: "{app}"; Flags: ignoreversion', ''));
+  const issResult = checkReleaseConfig({ root });
+  assert.equal(issResult.ok, false);
+  assert.ok(issResult.errors.some((error) => error.includes('workdaddy.iss')));
+});
+
+test('真实仓库根缺失合规文件必须报错，临时树仍可选通过', t => {
+  const root = temporaryRoot(t);
+  const scripts = path.join(root, 'scripts');
+  fs.mkdirSync(path.join(scripts, 'win'), { recursive: true });
+  // 把检查脚本拷进临时根：它的 __dirname/.. 就是这棵树，等同「真实仓库根」的严格语义。
+  fs.copyFileSync(path.join(ROOT, 'scripts', 'check-release-config.js'), path.join(scripts, 'check-release-config.js'));
+  fs.copyFileSync(path.join(ROOT, 'scripts', 'daemon.js'), path.join(scripts, 'daemon.js'));
+  fs.copyFileSync(path.join(ROOT, 'README.md'), path.join(root, 'README.md'));
+  const checker = require(path.join(scripts, 'check-release-config.js'));
+
+  const missing = checker.checkReleaseConfig({ root });
+  assert.equal(missing.ok, false);
+  for (const name of ['NOTICE', 'LICENSE', 'LICENSE.AGPL-3.0.txt', 'workdaddy.iss']) {
+    assert.ok(missing.errors.some((error) => error.includes(name)), `必须报告缺少 ${name}`);
+  }
+
+  for (const name of ['NOTICE', 'LICENSE', 'LICENSE.AGPL-3.0.txt']) {
+    fs.copyFileSync(path.join(ROOT, name), path.join(root, name));
+  }
+  fs.copyFileSync(path.join(ROOT, 'scripts', 'win', 'workdaddy.iss'), path.join(scripts, 'win', 'workdaddy.iss'));
+  fs.copyFileSync(path.join(ROOT, 'scripts', 'build-win-zip.sh'), path.join(scripts, 'build-win-zip.sh'));
+  assert.deepEqual(checker.checkReleaseConfig({ root }).errors, []);
+
+  // 循环变量改名 + 多空格只是写法差异，必须照样识别为已打包。
+  const zipPath = path.join(scripts, 'build-win-zip.sh');
+  const zipSource = fs.readFileSync(zipPath, 'utf8').replace(
+    /for license_file in NOTICE LICENSE LICENSE\.AGPL-3\.0\.txt; do[\s\S]*?\ndone/,
+    'for licensePath   in   NOTICE  LICENSE  LICENSE.AGPL-3.0.txt ; do\n' +
+      '  cp "$licensePath" "$STAGE/$licensePath"\n' +
+      'done'
+  );
+  fs.writeFileSync(zipPath, zipSource);
+  assert.deepEqual(checker.checkReleaseConfig({ root }).errors, []);
+
+  // 名单漏一个文件仍然要拦下，放宽正则不能放宽语义。
+  fs.writeFileSync(zipPath, zipSource.replace('NOTICE  LICENSE  LICENSE.AGPL-3.0.txt', 'NOTICE  LICENSE'));
+  const broken = checker.checkReleaseConfig({ root });
+  assert.equal(broken.ok, false);
+  assert.ok(broken.errors.some((error) => error.includes('LICENSE.AGPL-3.0.txt')));
+});
+
+test('真实根 NOTICE 为空或不可读必须报错，后续内容检查不能跳过', t => {
+  const root = temporaryRoot(t);
+  const scripts = path.join(root, 'scripts');
+  fs.mkdirSync(path.join(scripts, 'win'), { recursive: true });
+  // 检查脚本拷进临时根后，它的 __dirname/.. 就是这棵树：等同真实仓库根的严格语义。
+  fs.copyFileSync(path.join(ROOT, 'scripts', 'check-release-config.js'), path.join(scripts, 'check-release-config.js'));
+  fs.copyFileSync(path.join(ROOT, 'scripts', 'daemon.js'), path.join(scripts, 'daemon.js'));
+  fs.copyFileSync(path.join(ROOT, 'README.md'), path.join(root, 'README.md'));
+  for (const name of ['LICENSE', 'LICENSE.AGPL-3.0.txt']) {
+    fs.copyFileSync(path.join(ROOT, name), path.join(root, name));
+  }
+  fs.copyFileSync(path.join(ROOT, 'scripts', 'win', 'workdaddy.iss'), path.join(scripts, 'win', 'workdaddy.iss'));
+  const zipPath = path.join(scripts, 'build-win-zip.sh');
+  fs.copyFileSync(path.join(ROOT, 'scripts', 'build-win-zip.sh'), zipPath);
+  const checker = require(path.join(scripts, 'check-release-config.js'));
+
+  // 0 字节 / 只有空白：文件存在但不可用，必须报错。
+  fs.writeFileSync(path.join(root, 'NOTICE'), '   \n');
+  const blank = checker.checkReleaseConfig({ root });
+  assert.equal(blank.ok, false);
+  assert.ok(blank.errors.some((error) => error.includes('NOTICE 为空或不可读')), '空 NOTICE 必须报错');
+
+  // 空 NOTICE 时后续内容检查仍要执行：把打包脚本改坏必须同时报出来。
+  fs.writeFileSync(zipPath, fs.readFileSync(zipPath, 'utf8').replace('NOTICE LICENSE LICENSE.AGPL-3.0.txt', 'NOTICE LICENSE'));
+  const brokenZip = checker.checkReleaseConfig({ root });
+  assert.equal(brokenZip.ok, false);
+  assert.ok(brokenZip.errors.some((error) => error.includes('LICENSE.AGPL-3.0.txt')), '空 NOTICE 不能让打包检查被跳过');
+
+  // 不可读：把 NOTICE 换成同名目录，读取抛错同样要报出来。
+  fs.rmSync(path.join(root, 'NOTICE'));
+  fs.mkdirSync(path.join(root, 'NOTICE'));
+  const unreadable = checker.checkReleaseConfig({ root });
+  assert.equal(unreadable.ok, false);
+  assert.ok(unreadable.errors.some((error) => error.includes('NOTICE 为空或不可读')), '不可读 NOTICE 必须报错');
+
+  // 临时测试树（检查脚本不在树内）空 NOTICE 保持可选通过。
+  const lenient = temporaryRoot(t);
+  fs.mkdirSync(path.join(lenient, 'scripts'));
+  fs.copyFileSync(path.join(ROOT, 'scripts', 'daemon.js'), path.join(lenient, 'scripts', 'daemon.js'));
+  fs.copyFileSync(path.join(ROOT, 'README.md'), path.join(lenient, 'README.md'));
+  fs.writeFileSync(path.join(lenient, 'NOTICE'), '');
+  assert.equal(checkReleaseConfig({ root: lenient }).ok, true);
+});
+
 test('workflow and ignore rules enforce non-empty tests and tracked JS syntax checks', () => {
   const workflow = source('.github/workflows/release-windows.yml');
   assert.match(workflow, /git ls-files -- '\*\.js'/);
@@ -205,24 +320,24 @@ test('workflow and ignore rules enforce non-empty tests and tracked JS syntax ch
 });
 
 test('release plan builds on a version bump and skips an already published version', () => {
-  assert.equal(EXPECTED_ASSETS, 13);
+  assert.equal(EXPECTED_ASSETS, 25);
   assert.deepEqual(planRelease({ version: '5.2.0.5', tagExists: false, assetCount: -1 }), {
     release: true,
     reason: 'version-changed',
   });
-  assert.deepEqual(planRelease({ version: '5.2.0.5', tagExists: true, assetCount: 12 }), {
+  assert.deepEqual(planRelease({ version: '5.2.0.5', tagExists: true, assetCount: 24 }), {
     release: true,
     reason: 'incomplete-assets',
   });
-  assert.deepEqual(planRelease({ version: '5.2.0.5', tagExists: true, assetCount: 13 }), {
+  assert.deepEqual(planRelease({ version: '5.2.0.5', tagExists: true, assetCount: 25 }), {
     release: false,
     reason: 'already-released',
   });
-  assert.deepEqual(planRelease({ version: '5.2.0.5', tagExists: true, assetCount: 13, force: true }), {
+  assert.deepEqual(planRelease({ version: '5.2.0.5', tagExists: true, assetCount: 25, force: true }), {
     release: true,
     reason: 'forced',
   });
-  assert.throws(() => planRelease({ version: '', tagExists: true, assetCount: 13 }), /版本号无效/);
+  assert.throws(() => planRelease({ version: '', tagExists: true, assetCount: 25 }), /版本号无效/);
 });
 
 test('release plan CLI emits a machine-readable decision', () => {

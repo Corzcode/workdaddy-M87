@@ -222,7 +222,24 @@ if [ "${STAGED_WALLPAPER_COUNT:-0}" -le 0 ] || [ ! -s "$STAGE/scripts/builtin/ne
 fi
 cp "$NATIVE_LAUNCHER" "$STAGE/WorkDaddyLauncher.exe"
 printf '%s\n' "$PROFILE" > "$STAGE/scripts/profile-id.txt"
+# 3.2c) 许可与归属：NOTICE 里第三方 MIT 声明要求「must be included in every
+#       distributed copy」，便携包与安装包都必须带，不能只放在源码仓库。
+for license_file in NOTICE LICENSE LICENSE.AGPL-3.0.txt; do
+  if [ ! -s "$license_file" ]; then
+    echo "错误：缺少许可文件 $license_file（分发物必须携带）" >&2
+    exit 2
+  fi
+  cp "$license_file" "$STAGE/$license_file"
+  test -s "$STAGE/$license_file"
+done
+echo "==> 许可文件: NOTICE + LICENSE + LICENSE.AGPL-3.0.txt"
 echo "==> 原生入口: WorkDaddyLauncher.exe (${PROFILE})"
+# 仓库根目录的本地启动器同步为本次构建产物：直接双击根目录 EXE 的用户也应拿到
+# 最新逻辑和图标。根目录 EXE 被 .gitignore 忽略，只作本地入口，不进入发布物。
+if [ "$PROFILE" = "workbuddy-cn" ]; then
+  cp "$NATIVE_LAUNCHER" "$DIR/WorkDaddyLauncher.exe" 2>/dev/null \
+    || echo "==> 根目录启动器正在运行，跳过同步"
+fi
 # Windows cmd.exe expects CRLF in batch files.  Normalise every staged .cmd
 # after copying so a source edit made on macOS cannot leave a mixed-ending
 # launcher that silently stops before invoking Node.
@@ -368,6 +385,8 @@ if [ ! -f "$ICON_SRC" ]; then
 fi
 if [ -f "$ICON_SRC" ]; then
   cp "$ICON_SRC" "$STAGE/scripts/WorkDaddy.ico"
+  # 旧版 1.2.23 图标只作源码树回退；打包后删除，避免安装器按文件名挑到旧图标。
+  rm -f "$STAGE/scripts/WorkDaddy-1.2.23.ico"
   echo "==> 内置 logo 图标: ${ICON_SRC#"$DIR"/} -> scripts/WorkDaddy.ico"
 else
   echo "==> 警告: 未找到 WorkDaddy.ico，桌面图标将回退为 cmd 默认"
