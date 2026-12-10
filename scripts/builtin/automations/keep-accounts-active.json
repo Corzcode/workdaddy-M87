@@ -1,12 +1,12 @@
 {
   "schemaVersion": 2,
   "id": "keep-accounts-active-1-plus-1",
-  "revision": 2,
+  "revision": 3,
   "upgradeFromContentHashes": [
     "5da6eef70860f1d0893ab7490e92d16efcda607eaf34597fbd26f20c8bac7693"
   ],
-  "name": "逐账号例行发送固定提示词消息",
-  "description": "依次切换所有账号，使用 Deepseek-V4.1-Flash 新建会话发送 1+1=，按会话回执等待回复完成，最后恢复开始时的账号。",
+  "name": "逐账号手动保活（模拟活跃，慎用）",
+  "description": "依次切换所有账号，使用 Deepseek-V4.1-Flash 新建会话发送 1+1=，按会话回执等待回复完成，最后恢复开始时的账号。注意：该任务通过新建会话维持平台活跃，属于模拟活跃，可能触发平台风控；仅在你明确需要时手动运行，不会每日自动触发。",
   "enabled": true,
   "trigger": {
     "type": "manual",

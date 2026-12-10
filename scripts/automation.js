@@ -414,17 +414,18 @@ function installBuiltinTask(dataDir, file, profile) {
   const installedHash = builtinContentHash(tasks[index]);
   const knownHistoricalHashes = Array.isArray(task.upgradeFromContentHashes) ? task.upgradeFromContentHashes : [];
   const expectedHash = previous && typeof previous === 'object' ? String(previous.contentHash || '') : '';
-  const unchanged = expectedHash ? installedHash === expectedHash : knownHistoricalHashes.includes(installedHash);
+  // 旧版本 marker 只是 true，没有内容哈希；这类任务同样是程序安装的，允许升级。
+  const unchanged = previous === true || (expectedHash ? installedHash === expectedHash : knownHistoricalHashes.includes(installedHash));
   if (!unchanged) {
     writeMarker({ managed: false });
     return { status: 'skipped', revision };
   }
 
+  // 内置任务在界面里只允许开关，不允许编辑触发与定时；升级必须采用新版
+  // 触发与定时，否则用户永远停留在旧版本的触发频次（例如 10 分钟轮询）。
   const upgraded = {
     ...task,
     enabled: tasks[index].enabled !== false,
-    trigger: tasks[index].trigger || task.trigger,
-    schedule: tasks[index].schedule || task.schedule,
     updatedAt: Date.now(),
   };
   const next = tasks.slice();
@@ -446,6 +447,21 @@ function removeBuiltinTasks(dataDir, ids) {
     return (ids && !ids.includes(task.id)) || !(marker === true || marker && marker.managed === true);
   });
   if (remaining.length !== tasks.length) writeAutomations(dataDir, remaining);
+}
+
+// 用户明确要求恢复某个曾下架的内置任务时使用：仅当任务本体不存在时移除旧标记，
+// 让 installBuiltinTask 能重新安装。任务仍存在（用户自己保留/改过）时完全不动。
+function reAdmitBuiltinTask(dataDir, id) {
+  const markerFile = path.join(dataDir, 'automation-builtins.json');
+  let markers;
+  try { markers = JSON.parse(fs.readFileSync(markerFile, 'utf8')); }
+  catch (_) { return false; }
+  if (!markers || !Object.prototype.hasOwnProperty.call(markers, id)) return false;
+  const tasks = readAutomations(dataDir);
+  if (tasks.some(task => task && task.id === id)) return false;
+  delete markers[id];
+  atomicWriteText(markerFile, JSON.stringify(markers) + '\n');
+  return true;
 }
 
 function validateLocator(locator) {
@@ -514,6 +530,7 @@ function validateSteps(steps, depth = 0, schemaVersion = 1) {
     }
     if (['logic.sequence', 'logic.repeat', 'logic.retry', 'logic.catch', 'logic.forEach', 'logic.waitUntil', 'account.forEach'].includes(op)) validateSteps(step.steps || [], depth + 1, schemaVersion);
     if (op === 'logic.retry' && /\"op\"\s*:\s*\"session\.(create|send|sendCurrent)\"/.test(JSON.stringify(step.steps || []))) throw new Error('会话发送不能放入 retry，避免重复发送');
+    if (op === 'logic.waitUntil' && /\"op\"\s*:\s*\"session\.(create|send|sendCurrent)\"/.test(JSON.stringify(step.steps || []))) throw new Error('会话发送不能放入 waitUntil，避免重复发送');
     if (op === 'logic.catch') validateSteps(step.onError || [], depth + 1, schemaVersion);
     if (op === 'logic.if') { validateSteps(step.then || [], depth + 1, schemaVersion); validateSteps(step.else || [], depth + 1, schemaVersion); }
     if (op === 'logic.switch') {
@@ -1152,6 +1169,7 @@ module.exports = {
   taskIsPassiveCleanup,
   installBuiltinTask,
   removeBuiltinTasks,
+  reAdmitBuiltinTask,
   SCHEMA_VERSION,
   CAPABILITIES,
   SUPPORTED_OPS,

@@ -222,3 +222,39 @@ test('CodeDaddy 开启共享池必须先备份再写开关', () => {
   assert.ok(backupAt > 0, '开启流程必须备份');
   assert.ok(writeAt > backupAt, '备份必须先于开关落盘');
 });
+
+test('签到能力按四产品登记，面板不再按 AI 身份硬编码隐藏', () => {
+  assert.equal(PROFILES['workbuddy-cn'].capabilities.checkin, true, '国内 WorkBuddy 必须保留签到');
+  assert.equal(PROFILES['workbuddy-ai'].capabilities.checkin, false, '国际版 WorkBuddy 官方未提供签到');
+  assert.equal(PROFILES['codebuddy-cn'].capabilities.checkin, true, '国内 CodeBuddy 必须保留签到');
+  assert.equal(PROFILES['codebuddy-intl'].capabilities.checkin, false, '国际版 CodeBuddy 官方未提供签到');
+  assert.match(
+    injectSource,
+    /function checkinHtml\(a\) \{\n    if \(CAPS\.checkin === false\) return '';/,
+    '签到入口必须只由 capabilities.checkin 决定'
+  );
+  assert.match(
+    injectSource,
+    /function activityStreakHtml\(a\) \{\n    if \(CAPS\.growthDaily === false\) return '';/,
+    '连续活跃必须由成长能力决定'
+  );
+  assert.doesNotMatch(injectSource, /WBS_PROFILE_IS_AI \|\| CAPS\.checkin/, '不能再用 AI 身份隐藏签到');
+  assert.doesNotMatch(injectSource, /!WBS_PROFILE_IS_AI && CAPS\.checkin/, '签到同步不能再用 AI 身份门禁');
+});
+
+test('内置自动化只安装到两个国产产品', () => {
+  assert.equal(PROFILES['workbuddy-cn'].capabilities.builtinAutomations, true, 'WorkDaddy 必须安装内置任务');
+  assert.equal(PROFILES['codebuddy-cn'].capabilities.builtinAutomations, true, 'CodeDaddy CN 必须安装内置任务');
+  assert.equal(PROFILES['workbuddy-ai'].capabilities.builtinAutomations, false, 'WorkDaddy AI 不安装内置成长任务');
+  assert.equal(PROFILES['codebuddy-intl'].capabilities.builtinAutomations, false, 'CodeDaddy 国际版不安装内置成长任务');
+});
+
+test('README 单产品构建示例必须写 profile id，不能写包名', () => {
+  const readme = readSource('..', 'README.md');
+  assert.match(
+    readme,
+    /WORKDADDY_BUILD_PROFILE=codebuddy-cn bash scripts\/build-win-zip\.sh/,
+    'build-win-zip.sh 的 PROFILE 直接传给 getBuildProduct，必须用 codebuddy-cn'
+  );
+  assert.doesNotMatch(readme, /WORKDADDY_BUILD_PROFILE=codedaddycn/, 'codedaddycn 是包名，不是 profile id');
+});
