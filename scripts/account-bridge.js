@@ -10,6 +10,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { accountIdentity } = require('./account-identity');
 
 const UID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -25,7 +26,9 @@ function readBridgeAccount(file, uid, sourceProfile, decrypt, text) {
     try { session = decrypt(raw); } catch (_) { return null; }
   }
   const acct = session && session.account;
-  if (!acct || String(acct.uid || '') !== uid) return null;
+  // 备份文件名使用账号身份（企业号为 wdent_*），account.uid 是官方原始 uid；
+  // 必须按身份比较，否则企业账号会被当成“标识不匹配”静默跳过。
+  if (!acct || accountIdentity(acct) !== uid) return null;
   const auth = session.auth && typeof session.auth === 'object' ? session.auth : {};
   const expiresAt = Number(auth.expiresAt) || 0;
   const rawNickname = acct.nickname;
@@ -108,7 +111,7 @@ async function importBridgeAccount(options = {}) {
   let parsed;
   try { parsed = JSON.parse(content.toString('utf8')); } catch (_) { throw new Error('源账号备份不是有效 JSON'); }
   const account = parsed && (parsed.account || parsed);
-  if (!account || String(account.uid || '') !== id) throw new Error('源账号备份标识不匹配');
+  if (!account || accountIdentity(account) !== id) throw new Error('源账号备份标识不匹配');
   const targetDir = accountDir(dataDirOf(currentProfileId));
   const targetFile = path.join(targetDir, id + '.info');
   fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });

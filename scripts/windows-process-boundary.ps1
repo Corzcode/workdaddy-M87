@@ -571,7 +571,7 @@ function Assert-DaemonStatusIdentity {
   if ($null -eq $Status -or
       (($Status.pid -isnot [int]) -and ($Status.pid -isnot [long])) -or
       [int64]$Status.pid -le 0 -or [int64]$Status.pid -gt [int]::MaxValue -or
-      [string]$Status.privilege -cne 'standard' -or
+      (@('standard', 'elevated') -notcontains [string]$Status.privilege) -or
       [string]$Status.profile.id -cne $ExpectedProfile) {
     throw 'daemon 状态身份字段无效'
   }

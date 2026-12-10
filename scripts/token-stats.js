@@ -136,8 +136,9 @@ function timestampValue(value, fallback) {
   return fallback;
 }
 
-const CACHE_VERSION = 9;
-const MAX_CACHE_DAYS = 90;
+const CACHE_VERSION = 10;
+// 活跃热力图按最近一年取数，保留期与缓存 cutoff 都要覆盖 366 天（含闰年）。
+const MAX_CACHE_DAYS = 366;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 function dateBounds(now, options = {}) {
@@ -152,7 +153,7 @@ function dateBounds(now, options = {}) {
   const from = Number.isFinite(parsedFrom) ? parsedFrom : defaultSince;
   const until = Number.isFinite(parsedUntil) ? Math.min(parsedUntil, now) : now;
   if (from > until) throw new Error('开始日期不能晚于结束日期');
-  if (until - from > MAX_CACHE_DAYS * DAY_MS) throw new Error('日期范围不能超过 90 天');
+  if (until - from > MAX_CACHE_DAYS * DAY_MS) throw new Error('日期范围不能超过 366 天');
   return { from, until, days };
 }
 
@@ -495,4 +496,4 @@ function scanTokenStats(root, options = {}) {
   return { ...stats, files: parsed.files, parsedLines: parsed.parsedLines, parseErrors: parsed.parseErrors };
 }
 
-module.exports = { tokenStatsCacheReady, scanTokenStats, scanTokenStatsCached, findUsage, walkJsonl, dateBounds };
+module.exports = { tokenStatsCacheReady, scanTokenStats, scanTokenStatsCached, findUsage, walkJsonl, dateBounds, MAX_CACHE_DAYS };

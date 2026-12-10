@@ -660,6 +660,66 @@
     }
   }
 
+  function modelStateNumber(values) {
+    for (var i = 0; i < values.length; i++) {
+      var number = Number(values[i]);
+      if (isFinite(number) && number > 0) return number;
+    }
+    return 0;
+  }
+
+  function normalizeModelSelectorState(source) {
+    if (!source || typeof source !== 'object') return null;
+    var selected = source.selectedModel || source.model || null;
+    var options = Array.isArray(source.options) ? source.options : [];
+    var full = null;
+    if (selected && options.length) {
+      for (var i = 0; i < options.length; i++) {
+        if (options[i] && String(options[i].id) === String(selected.id)) { full = options[i]; break; }
+      }
+    }
+    var windows = Array.isArray(source.supportedContextWindows) ? source.supportedContextWindows
+      : (full && Array.isArray(full.supportedContextWindows) ? full.supportedContextWindows
+        : (selected && Array.isArray(selected.supportedContextWindows) ? selected.supportedContextWindows : null));
+    var limit = modelStateNumber([
+      full && full.selectedContextWindow,
+      selected && selected.selectedContextWindow,
+      full && full.maxInputTokens,
+      selected && selected.maxInputTokens,
+      source.contextWindow,
+      source.context_window,
+      source.maxInputTokens,
+    ]);
+    var modelId = String((selected && selected.id) || source.modelId || '');
+    var modelName = String((selected && (selected.name || selected.displayName)) || (full && (full.name || full.displayName)) || source.modelName || '');
+    var thoughtLevel = source.thoughtLevel || source.effort || source.reasoningEffort || '';
+    if (!limit && !windows && !modelId) return null;
+    return {
+      contextLimit: limit || 0,
+      supportedContextWindows: windows,
+      modelId: modelId,
+      modelName: modelName,
+      thoughtLevel: typeof thoughtLevel === 'string' ? thoughtLevel : '',
+    };
+  }
+
+  function findModelSelectorState(doc) {
+    if (!doc || typeof doc.querySelector !== 'function') return null;
+    var element = doc.querySelector('.cr-model-selector__trigger') || doc.querySelector('.cr-model-selector');
+    if (!element) return null;
+    var fiber = reactFiber(element);
+    var seen = 0;
+    while (fiber && seen++ < 90) {
+      var props = fiber.memoizedProps;
+      if (props && typeof props === 'object') {
+        var state = normalizeModelSelectorState(props.provider) || normalizeModelSelectorState(props);
+        if (state) return state;
+      }
+      fiber = fiber.return;
+    }
+    return null;
+  }
+
   return {
     draftStorageKey: draftStorageKey,
     collectMessageNavigationTurnsFromMessages: collectMessageNavigationTurnsFromMessages,
@@ -676,6 +736,7 @@
     findMessageNavigationSurface: findMessageNavigationSurface,
     findSessionForkSelection: findSessionForkSelection,
     findConversationControllers: findConversationControllers,
+    findModelSelectorState: findModelSelectorState,
     getSelectedConversationId: getSelectedConversationId,
     hasModernQueueSurface: hasModernQueueSurface,
     isComposerStore: isComposerStore,

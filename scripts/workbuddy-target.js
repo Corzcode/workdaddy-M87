@@ -173,6 +173,17 @@ function findAuthFile(authDir, stem) {
   return matches.length === 1 ? path.join(authDir, matches[0]) : '';
 }
 
+// WorkBuddy 5.13 起凭据迁到数据根 auth/（迁移时留 .migrated 标记）。自动推导出的
+// 旧 CodeBuddyExtension 路径会覆盖 profiles.js 的新位置选择，这里同样优先新位置。
+function preferMigratedAuthFile(dataRoot, legacyFile, pathApi) {
+  if (!dataRoot || !legacyFile) return legacyFile;
+  const candidate = pathApi.join(dataRoot, 'auth', pathApi.basename(legacyFile));
+  try {
+    if (fs.existsSync(candidate) || fs.existsSync(candidate + '.migrated')) return candidate;
+  } catch (_) { /* 目录不可读时沿用旧路径 */ }
+  return legacyFile;
+}
+
 // macOS 企业客户端的 Electron 进程名固定为 Electron，不能像 Windows/Linux
 // 一样从可执行文件名推导凭据文件。优先用 .app 名称生成精确文件名，
 // 再在 auth 目录中选择唯一的带后缀凭据，避免被历史遗留的官方文件遮蔽。
@@ -249,7 +260,8 @@ function buildTargetFromBinary(options = {}) {
     const dataRoot = clean(options.dataRoot) || clean(process.env.WBSWITCH_TARGET_DATA_ROOT) || plat.pickLinuxDataRoot(
       plat.linuxDataRootCandidates(profileId, { home, env: options.env || process.env })
     );
-    const authFile = clean(options.authFile) || plat.linuxAuthFileFor(extensionAuth, profileId);
+    const authFile = clean(options.authFile) ||
+      preferMigratedAuthFile(dataRoot, plat.linuxAuthFileFor(extensionAuth, profileId), posixPath);
     return validateTarget({
       schemaVersion: 1,
       clientType,
@@ -285,7 +297,7 @@ function buildTargetFromBinary(options = {}) {
     const extensionAuth = posixPath.join(appSupport, 'CodeBuddyExtension', 'Data', 'Public', 'auth');
     const ai = profileId === 'workbuddy-ai';
     const workbuddyRoot = posixPath.join(home, ai ? '.workbuddy-ai' : '.workbuddy');
-    const authFile = findMacAuthFile(extensionAuth, appName, profileId);
+    const authFile = preferMigratedAuthFile(workbuddyRoot, findMacAuthFile(extensionAuth, appName, profileId), posixPath);
     let apiHost = ai ? 'https://www.workbuddy.ai' : 'https://www.codebuddy.cn';
     try {
       if (fs.existsSync(authFile)) {
@@ -314,7 +326,7 @@ function buildTargetFromBinary(options = {}) {
   const localAppData = options.localAppData || process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
   const dataRoot = path.join(home, `.${stem}`);
   const authDir = path.join(localAppData, 'CodeBuddyExtension', 'Data', 'Public', 'auth');
-  const authFile = findAuthFile(authDir, stem);
+  const authFile = preferMigratedAuthFile(dataRoot, findAuthFile(authDir, stem), path);
   let apiHost = '';
   if (authFile) {
     try { apiHost = apiHostFromAuth(JSON.parse(fs.readFileSync(authFile, 'utf8'))); } catch (_) {}

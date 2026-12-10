@@ -17,7 +17,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { getProfile, profileDataDir, sharedDataDir } = require('./profiles.js');
+const { getProfile, profileDataDir, sharedDataDir, resolveWorkBuddyAuthFile } = require('./profiles.js');
 
 const plat = require('./platform.js');
 
@@ -41,8 +41,22 @@ const LEGACY_DATA_DIR = IS_MAC
 // 方案：读取端解密——经 WorkBuddy 自带 Electron（ELECTRON_RUN_AS_NODE=1）子进程调用原生
 //   绑定取密钥负载并派生密钥；密钥只经管道回传、内存缓存、绝不落盘、绝不写日志。
 // 失败语义：任何一步失败保留原值、60s 后允许重试——不阻断账号管理，界面以「(已加密)」占位降级。
-const WD_COMPAT = { key: null, keyFailAt: 0, keyFailReason: '', decOk: 0, decFail: 0 };
+const WD_COMPAT = {
+  key: null,
+  keyFingerprint: '',
+  derivedAt: 0,
+  keyFailAt: 0,
+  keyFailReason: '',
+  keyMismatchAt: 0,
+  lastRotationAt: 0,
+  decOk: 0,
+  decFail: 0,
+};
 const WD_COMPAT_KEY_RETRY_MS = 60000;
+// 磁盘上的信封 keyId 变过（客户端升级/换机）时，缓存的密钥会一直解不开；只有重新
+// 取钥才可能恢复。取到的新密钥仍然解不开时按「密钥不匹配」冷却 5 分钟，避免每份
+// 登录文件、每次轮询都去拉一个 Electron 子进程。
+const WD_COMPAT_KEY_MISMATCH_TTL_MS = 5 * 60 * 1000;
 
 // 被 wdCompatStaticKey 以 ELECTRON_RUN_AS_NODE=1 方式再次执行本文件时派生密钥并退出。
 // 密钥只写父子进程管道；该绑定仅存在于 WorkBuddy 的 Electron 运行时内。
@@ -108,11 +122,29 @@ function wdCompatHasAuthCredential(auth) {
   return typeof value === 'string' ? value.trim().length > 0 : isWbEncryptedEnvelope(value);
 }
 
+// wd-compat 的诊断默认写到「数据目录/daemon.log」。daemon 启动后会注入自己的 log
+// 函数（见 setWdCompatLogSink），这样自定义 WBSWITCH_DATA_DIR / 多 profile 时，
+// 取钥与解密失败日志和 daemon 的主日志在同一份文件里，不会再各写一处。
+let WD_COMPAT_LOG_SINK = null;
+
+function setWdCompatLogSink(sink) {
+  WD_COMPAT_LOG_SINK = typeof sink === 'function' ? sink : null;
+}
+
+function wdCompatLogFile() {
+  const configured = String(process.env.WBSWITCH_DATA_DIR || '').trim();
+  const root = configured && !isLegacyDataDir(configured) ? configured : PLATFORM_DATA_DIR;
+  return path.join(root, 'daemon.log');
+}
+
 function wdCompatLog(msg) {
   const text = String(msg == null ? '' : msg)
     .replace(/([?&](?:wbSeedToken|seedToken|access_token|refresh_token|token)=)[^&\s"']+/ig, '$1[redacted]')
     .replace(/(^|[^\d])(1[3-9]\d{9})(?!\d)/g, (match, prefix, phone) => prefix + phone.slice(0, 3) + '****' + phone.slice(-4));
-  try { fs.appendFileSync(path.join(PLATFORM_DATA_DIR, 'daemon.log'), `[wd-compat] ${text}\n`); } catch (_) {}
+  try {
+    if (WD_COMPAT_LOG_SINK) { WD_COMPAT_LOG_SINK(text); return; }
+    fs.appendFileSync(wdCompatLogFile(), `[wd-compat] ${text}\n`);
+  } catch (_) {}
 }
 
 // Windows 安装目录可以由用户选择，不能只依赖默认的 %LOCALAPPDATA% 路径。
@@ -372,6 +404,14 @@ function wdCompatExeCandidates() {
   return ['/opt/WorkBuddy/workbuddy', '/opt/WorkBuddy/workbuddy-ai'];
 }
 
+// 解密失败日志节流：备份每 15 秒扫一次 auth 目录，逐字段/逐次打日志会把主日志冲掉。
+const WD_COMPAT_DECRYPT_LOG_MIN_MS = 5 * 60 * 1000;
+let wdCompatDecryptLog = { key: '', at: 0 };
+
+function wdCompatKeyFingerprint(key) {
+  return key ? crypto.createHash('sha256').update(key).digest('hex').slice(0, 16) : '';
+}
+
 function wdCompatStaticKey() {
   if (WD_COMPAT.key) return WD_COMPAT.key;
   if (WD_COMPAT.keyFailAt && Date.now() - WD_COMPAT.keyFailAt < WD_COMPAT_KEY_RETRY_MS) {
@@ -383,20 +423,72 @@ function wdCompatStaticKey() {
     const r = require('child_process').spawnSync(exe, [__filename, '--wd-compat-print-key'], {
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
       timeout: 15000, encoding: 'utf8',
+      // daemon 常由启动器/计划任务在无控制台会话里拉起，不隐藏窗口的 spawn
+      // 在部分环境会直接失败（拿不到 stdout），表现为「独立跑可以、daemon 里不行」。
+      windowsHide: true,
     });
     const m = r.stdout && r.stdout.match(/WD_COMPAT_KEY ([A-Za-z0-9+/=]+)/);
     if (m) {
       WD_COMPAT.key = Buffer.from(m[1], 'base64');
+      WD_COMPAT.keyFingerprint = wdCompatKeyFingerprint(WD_COMPAT.key);
+      WD_COMPAT.derivedAt = Date.now();
       WD_COMPAT.keyFailAt = 0;
       WD_COMPAT.keyFailReason = '';
+      WD_COMPAT.keyMismatchAt = 0;
       return WD_COMPAT.key;
     }
-    lastErr = (r.stderr && String(r.stderr).trim().slice(0, 120)) || `exit=${r.status}`;
+    lastErr = (r.stderr && String(r.stderr).trim().slice(0, 120)) || r.error && String(r.error.message || r.error).slice(0, 120) || `exit=${r.status}`;
   }
   WD_COMPAT.keyFailAt = Date.now();
   WD_COMPAT.keyFailReason = lastErr;
   wdCompatLog(`取钥失败（60s 后重试）: ${lastErr}`);
   throw new Error(lastErr);
+}
+
+/** 只有「已有缓存密钥 + 不在不匹配冷却期」时，重新取钥才有意义。 */
+function wdCompatShouldRefreshKey(state = WD_COMPAT, now = Date.now()) {
+  if (!state || !state.key) return false;
+  if (state.keyMismatchAt && now - state.keyMismatchAt < WD_COMPAT_KEY_MISMATCH_TTL_MS) return false;
+  return true;
+}
+
+// 解密失败最常见的原因是客户端升级后 at-rest 密钥轮换：缓存密钥仍然「看起来有效」，
+// 于是永远不会重新取钥。这里按需清缓存、重新发现可执行文件并取钥一次；新密钥
+// 仍然解不开就进入 5 分钟冷却，避免反复拉起 Electron 子进程。
+function wdCompatRotateKeyOnDecryptFailure() {
+  if (!wdCompatShouldRefreshKey()) return false;
+  const previous = WD_COMPAT.keyFingerprint;
+  WD_COMPAT.key = null;
+  WD_COMPAT.keyFingerprint = '';
+  WD_COMPAT.keyFailAt = 0;
+  WD_COMPAT.keyFailReason = '';
+  WD_COMPAT_DISCOVERY.key = '';
+  WD_COMPAT_DISCOVERY.at = 0;
+  try {
+    wdCompatStaticKey();
+  } catch (e) {
+    wdCompatLog(`重新取钥失败，按未解密降级: ${String(e.message || e).slice(0, 120)}`);
+    return false;
+  }
+  if (WD_COMPAT.keyFingerprint === previous) {
+    WD_COMPAT.keyMismatchAt = Date.now();
+    wdCompatLog('密钥与登录文件信封不匹配（客户端可能更换了 at-rest 密钥），5 分钟内不再重试取钥');
+    return false;
+  }
+  WD_COMPAT.lastRotationAt = Date.now();
+  wdCompatLog('检测到 at-rest 密钥轮换，已重新取钥并重试解密');
+  return true;
+}
+
+function wdCompatSealField(value, key, env) {
+  const nonce = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, nonce, { authTagLength: 16 });
+  cipher.setAAD(wdCompatEnvelopeAAD(env));
+  const ciphertext = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
+  return { $wbEncrypted: 1, envelope: Buffer.from(JSON.stringify({
+    suite: env.suite, keyId: env.keyId || '', nonce: nonce.toString('base64'),
+    authTag: cipher.getAuthTag().toString('base64'), ciphertext: ciphertext.toString('base64'),
+  })).toString('base64') };
 }
 
 function wdCompatEnvelopeAAD(env) {
@@ -416,28 +508,71 @@ function wdCompatOpenEnvelope(env, key) {
   return Buffer.concat([d.update(Buffer.from(env.ciphertext, 'base64')), d.final()]).toString('utf8');
 }
 
-/** 原地解密 JSON 中的全部 $wbEncrypted 信封字段；失败字段保留原值，不抛错。 */
-function wdCompatDecryptAuthJson(json) {
+/**
+ * 原地解密 JSON 中的全部 $wbEncrypted 信封字段；失败字段保留原值，不抛错。
+ * options.keyProvider 仅供诊断/测试注入密钥来源；正常路径使用客户端取钥。
+ */
+function wdCompatDecryptAuthJson(json, options = {}) {
   if (!json || typeof json !== 'object') return json;
-  const walk = (node) => {
-    if (Array.isArray(node)) { node.forEach(walk); return; }
-    if (!node || typeof node !== 'object') return;
-    for (const k of Object.keys(node)) {
-      const v = node[k];
-      if (isWbEncryptedEnvelope(v)) {
-        try {
-          const env = JSON.parse(Buffer.from(v.envelope, 'base64').toString('utf8'));
-          node[k] = wdCompatOpenEnvelope(env, wdCompatStaticKey());
-          WD_COMPAT.decOk++;
-        } catch (e) {
-          WD_COMPAT.decFail++;
-          wdCompatLog(`解密失败 ${k}: ${String(e.message || e).slice(0, 80)}`);
-        }
-      } else if (v && typeof v === 'object') walk(v);
-    }
+  const keyProvider = typeof options.keyProvider === 'function' ? options.keyProvider : null;
+  let firstFail = '';
+  let failKeyId = '';
+  const walk = () => {
+    let failures = 0;
+    const visit = (node) => {
+      if (Array.isArray(node)) { node.forEach(visit); return; }
+      if (!node || typeof node !== 'object') return;
+      for (const k of Object.keys(node)) {
+        const v = node[k];
+        if (isWbEncryptedEnvelope(v)) {
+          let env = null;
+          try {
+            env = JSON.parse(Buffer.from(v.envelope, 'base64').toString('utf8'));
+            node[k] = wdCompatOpenEnvelope(env, keyProvider ? keyProvider() : wdCompatStaticKey());
+            WD_COMPAT.decOk++;
+          } catch (e) {
+            failures++;
+            WD_COMPAT.decFail++;
+            if (!firstFail) {
+              firstFail = `${k}: ${String(e.message || e).slice(0, 80)}`;
+              failKeyId = env && typeof env.keyId === 'string' ? env.keyId : '';
+            }
+          }
+        } else if (v && typeof v === 'object') visit(v);
+      }
+    };
+    visit(json);
+    return failures;
   };
-  walk(json);
+  let failures = walk();
+  if (failures && !keyProvider && wdCompatRotateKeyOnDecryptFailure()) {
+    failures = walk();
+    if (failures) WD_COMPAT.keyMismatchAt = Date.now();
+  }
+  if (failures) {
+    // 一次调用只记一条，并按「失败字段数 + keyId」节流到 5 分钟一次：
+    // 一份登录文件有 8 个信封字段，备份扫描每 15 秒就会重新解析一次。
+    const logKey = `${failures}|${failKeyId}`;
+    const now = Date.now();
+    if (wdCompatDecryptLog.key !== logKey || now - wdCompatDecryptLog.at > WD_COMPAT_DECRYPT_LOG_MIN_MS) {
+      wdCompatDecryptLog = { key: logKey, at: now };
+      wdCompatLog(`解密失败 ${failures} 个字段${failKeyId ? ` (keyId=${failKeyId})` : ''}: 首次 ${firstFail}`);
+    }
+  }
   return json;
+}
+
+function wdCompatKeyState() {
+  return {
+    ready: !!WD_COMPAT.key,
+    derivedAt: WD_COMPAT.derivedAt || null,
+    failedAt: WD_COMPAT.keyFailAt || null,
+    lastError: WD_COMPAT.keyFailReason || '',
+    mismatchAt: WD_COMPAT.keyMismatchAt || null,
+    lastRotationAt: WD_COMPAT.lastRotationAt || null,
+    decryptedFields: WD_COMPAT.decOk,
+    failedFields: WD_COMPAT.decFail,
+  };
 }
 
 /** 按原备份的字段信封加密刷新结果；密钥或模板不可用时拒绝写入，绝不降级明文。 */
@@ -456,16 +591,7 @@ function wdCompatEncryptAuthJson(json, template) {
     } else if (node && typeof node === 'object') Object.values(node).forEach(inspect);
   };
   inspect(template);
-  const seal = (value, env) => {
-    const nonce = crypto.randomBytes(12);
-    const cipher = crypto.createCipheriv('aes-256-gcm', key, nonce, { authTagLength: 16 });
-    cipher.setAAD(wdCompatEnvelopeAAD(env));
-    const ciphertext = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
-    return { $wbEncrypted: 1, envelope: Buffer.from(JSON.stringify({
-      suite: env.suite, keyId: env.keyId || '', nonce: nonce.toString('base64'),
-      authTag: cipher.getAuthTag().toString('base64'), ciphertext: ciphertext.toString('base64'),
-    })).toString('base64') };
-  };
+  const seal = (value, env) => wdCompatSealField(value, key, env);
   const credentialKeys = new Set(['accessToken', 'access_token', 'refreshToken', 'refresh_token', 'idToken', 'id_token', 'token']);
   const walk = (value, original, inAuth = false, field = '') => {
     if (isWbEncryptedEnvelope(original)) {
@@ -498,18 +624,47 @@ function isLegacyDataDir(dataDir) {
 //   macOS: ~/Library/Application Support/...   Windows: %LOCALAPPDATA%\...   Linux: ~/.local/share/...
 // 正常路径已由 profile 给出；此处的兜底仅在 profile 未提供 authFile 时使用。
 const ACTIVE_PROFILE = getProfile();
-const AUTH_FILE = process.env.WBSWITCH_AUTH_FILE !== undefined
-  ? process.env.WBSWITCH_AUTH_FILE
+// 空字符串/纯空白的 WBSWITCH_AUTH_FILE 视为「未设置」：历史上把它当成显式路径会得到
+// AUTH_FILE=''，daemon 里 currentAccount() 直接返回空、所有账号范围任务被隐藏，
+// 排查时却只看到「登录信息文件: (未唯一确认)」。显式路径首尾空白也一并去掉。
+const EXPLICIT_AUTH_FILE = String(process.env.WBSWITCH_AUTH_FILE == null ? '' : process.env.WBSWITCH_AUTH_FILE).trim();
+const AUTH_FILE = EXPLICIT_AUTH_FILE
+  ? EXPLICIT_AUTH_FILE
   : (ACTIVE_PROFILE.authFile === null ? null : (ACTIVE_PROFILE.authFile || path.join(
       plat.extensionAuth,
       'workbuddy-desktop.info'
     )));
 
 const LOGOUT_MARKER = `${AUTH_FILE}.logged-out`;
-const EXPLICIT_AUTH_FILE = process.env.WBSWITCH_AUTH_FILE !== undefined;
 const DYNAMIC_AUTH_DISCOVERY = ACTIVE_PROFILE.kind !== 'codebuddy' && !EXPLICIT_AUTH_FILE && !!ACTIVE_PROFILE.authFile && !!ACTIVE_PROFILE.capabilities.accounts;
 
-function authDir(file = AUTH_FILE) {
+// WorkBuddy 5.13 在宿主升级时把登录文件从 CodeBuddyExtension 迁到 <数据根>/auth/。
+// AUTH_FILE 是 daemon 启动时解析的常量：如果客户端在 daemon 运行期间完成迁移，
+// 继续读写旧位置会出现「切换显示成功、宿主账号没变」。这里在每次解析/切换前
+// 重新探测迁移标记，把新位置作为当前登录位；旧目录仍保留用于读取历史备份。
+function resolveAuthFileNow() {
+  if (EXPLICIT_AUTH_FILE || ACTIVE_PROFILE.kind !== 'workbuddy' || !ACTIVE_PROFILE.dataRoot || !AUTH_FILE) return AUTH_FILE;
+  try {
+    const next = resolveWorkBuddyAuthFile(ACTIVE_PROFILE.dataRoot, AUTH_FILE);
+    if (next && next !== AUTH_FILE && (fs.existsSync(next) || fs.existsSync(next + '.migrated'))) return next;
+  } catch (_) { /* 路径不可读时保持启动时的解析结果 */ }
+  return AUTH_FILE;
+}
+
+function sameDirectory(a, b) {
+  return !!a && !!b && path.resolve(a) === path.resolve(b);
+}
+
+/** 当前登录位所在目录 + 旧版历史备份目录（迁移后两者都需要扫描）。 */
+function authSearchDirs() {
+  const dirs = [];
+  for (const dir of [authDir(resolveAuthFileNow()), authDir(AUTH_FILE)]) {
+    if (dir && !dirs.some((item) => sameDirectory(item, dir))) dirs.push(dir);
+  }
+  return dirs;
+}
+
+function authDir(file = resolveAuthFileNow()) {
   return file ? path.dirname(path.resolve(file)) : null;
 }
 
@@ -558,22 +713,172 @@ function allowedAuthOrigins(profile = ACTIVE_PROFILE) {
   return origins;
 }
 
-function authRecordFromJson(file, json, { strict = DYNAMIC_AUTH_DISCOVERY } = {}) {
+// 官方不同版本写进 auth.domain 的域名并不统一（www./不带 www/子域/区域域名），
+// 精确 origin 相等会把同一客户端的登录文件判成「外来文件」。这里按区域域名做
+// 后缀匹配：只接受该区域自己的根域及其子域，跨区域（cn 读 .ai）依然拒绝。
+const AUTH_ORIGIN_REGION_DOMAINS = {
+  cn: ['workbuddy.cn', 'codebuddy.cn', 'copilot.tencent.com'],
+  intl: ['workbuddy.ai', 'codebuddy.ai'],
+};
+
+function authOriginHost(origin) {
+  const normalized = normalizeAuthDomain(origin);
+  if (!normalized) return '';
+  try { return new URL(normalized).hostname.toLowerCase().replace(/\.$/, ''); } catch (_) { return ''; }
+}
+
+function authOriginSuffixDomains(profile = ACTIVE_PROFILE) {
+  return AUTH_ORIGIN_REGION_DOMAINS[profile.region === 'intl' ? 'intl' : 'cn'];
+}
+
+function isAllowedAuthOrigin(origin, profile = ACTIVE_PROFILE) {
+  const host = authOriginHost(origin);
+  if (!host) return false;
+  const allowedHosts = new Set([...allowedAuthOrigins(profile)].map(authOriginHost).filter(Boolean));
+  if (allowedHosts.has(host)) return true;
+  // www 前缀在官方域名里可省略/互换，统一按裸域比较。
+  const bare = host.replace(/^www\./, '');
+  if (allowedHosts.has(bare)) return true;
+  for (const base of authOriginSuffixDomains(profile)) {
+    if (bare === base || bare.endsWith(`.${base}`)) return true;
+  }
+  return false;
+}
+
+/** 明确属于「另一个区域」的域名（CN 读到 .ai / 国际版读到 .cn）：跨区文件一律不认。 */
+function isOtherRegionAuthOrigin(origin, profile = ACTIVE_PROFILE) {
+  const host = authOriginHost(origin);
+  if (!host) return false;
+  const bare = host.replace(/^www\./, '');
+  const others = AUTH_ORIGIN_REGION_DOMAINS[profile.region === 'intl' ? 'cn' : 'intl'];
+  return others.some((base) => bare === base || bare.endsWith(`.${base}`));
+}
+
+function isCanonicalAuthFile(file) {
+  return !!(file && samePath(file, resolveAuthFileNow()));
+}
+
+function tokenLooksExpired(token, auth) {
+  const now = Date.now();
+  const rawExpiry = Number(auth && (auth.expiresAt || auth.expires_at || auth.expiresAtMs));
+  if (Number.isFinite(rawExpiry) && rawExpiry > 0) {
+    const ms = rawExpiry < 1e12 ? rawExpiry * 1000 : rawExpiry;
+    if (ms <= now) return true;
+  }
+  const part = String(token || '').split('.')[1];
+  if (!part) return false;
+  try {
+    const padded = part.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (part.length % 4)) % 4);
+    const payload = JSON.parse(Buffer.from(padded, 'base64').toString('utf8'));
+    return Number.isFinite(Number(payload.exp)) && Number(payload.exp) * 1000 <= now;
+  } catch (_) {
+    return false;
+  }
+}
+
+function wdCompatPlaintextToken(candidate, uid) {
+  const json = candidate && typeof candidate === 'object' ? candidate : null;
+  if (!json) return null;
+  const acct = json.account && typeof json.account === 'object' ? json.account : null;
+  if (!acct || accountIdentity(acct) !== uid) return null;
+  const auth = json.auth && typeof json.auth === 'object' ? json.auth : {};
+  const token = auth.accessToken ?? auth.access_token ?? auth.token;
+  if (typeof token !== 'string' || token.length < 20 || isWbEncryptedEnvelope(token)) return null;
+  if (tokenLooksExpired(token, auth)) return null;
+  return { token, authDomain: normalizeAuthDomain(auth.domain || auth.issuer || ''), file: candidate.file };
+}
+
+/**
+ * 取钥失败时的只读降级：从 WBSWITCH_AUTH_FILE、当前/旧 auth 目录、新版
+ * <数据根>/auth、以及本产品 accounts/ 备份里寻找同一 uid 的明文 token。
+ * 只在 token 未过期且 uid 完全一致时使用；不会把明文写回任何文件。
+ */
+function wdCompatPlaintextCredentialFallback(uid, options = {}) {
+  const accountUid = String(uid || '').trim();
+  if (!accountUid) return null;
+  const files = [];
+  const add = (file) => {
+    if (!file) return;
+    const resolved = path.resolve(file);
+    if (!files.includes(resolved)) files.push(resolved);
+  };
+  add(options.file);
+  add(EXPLICIT_AUTH_FILE);
+  add(AUTH_FILE);
+  const explicitFiles = Array.isArray(options.files) ? options.files : null;
+  if (explicitFiles) {
+    explicitFiles.forEach(add);
+  } else {
+    for (const dir of authSearchDirs()) {
+      let names = [];
+      try { names = fs.readdirSync(dir); } catch (_) { continue; }
+      for (const name of names.filter(safeAuthFileName).slice(0, 80)) add(path.join(dir, name));
+    }
+    try {
+      const dataRoot = ACTIVE_PROFILE.dataRoot;
+      if (dataRoot) {
+        const authRoot = path.join(dataRoot, 'auth');
+        for (const name of fs.readdirSync(authRoot).filter(safeAuthFileName).slice(0, 80)) add(path.join(authRoot, name));
+      }
+    } catch (_) {}
+    try {
+      const accounts = path.join(defaultDataDir(), 'accounts');
+      add(path.join(accounts, `${accountUid}.info`));
+      for (const name of fs.readdirSync(accounts).filter(safeAuthFileName).slice(0, 80)) add(path.join(accounts, name));
+    } catch (_) {}
+  }
+  for (const file of files) {
+    try {
+      if (!fs.existsSync(file)) continue;
+      const candidate = wdCompatPlaintextToken({ ...JSON.parse(fs.readFileSync(file, 'utf8')), file }, accountUid);
+      if (candidate) return candidate;
+    } catch (_) { /* 单份文件损坏不影响其他来源 */ }
+  }
+  return null;
+}
+
+function authRecordFromJson(file, json, { strict = DYNAMIC_AUTH_DISCOVERY, canonical = undefined } = {}) {
   if (!json || typeof json !== 'object' || Array.isArray(json)) return null;
   const acct = json.account || (Array.isArray(json.accounts) && json.accounts[0]) || null;
   if (!acct || !acct.uid) return null;
   const auth = json.auth && typeof json.auth === 'object' ? json.auth : {};
   const rawToken = auth.accessToken ?? auth.access_token ?? auth.token;
   // [wd-compat] 信封对象不能 String()——避免 "[object Object]" 污染 issuer 校验
-  const accessToken = wdCompatAuthToken(auth);
+  let accessToken = wdCompatAuthToken(auth);
   const encryptedToken = isWbEncryptedEnvelope(rawToken);
   const authDomain = normalizeAuthDomain(auth.domain || auth.issuer || '');
+  // 取钥失败时 token 仍是信封：只读降级到同 uid 的明文备份（auth/、accounts/、
+  // WBSWITCH_AUTH_FILE），避免 currentAccount 直接变空、authFile 丢失。
+  // 只在确实发生过取钥失败/密钥不匹配时扫描，正常解密路径不额外读目录。
+  const fallback = !accessToken && (WD_COMPAT.keyFailAt > 0 || WD_COMPAT.keyMismatchAt > 0)
+    ? wdCompatPlaintextCredentialFallback(acct.uid, { file })
+    : null;
+  if (fallback) accessToken = fallback.token;
   const authIssuer = tokenIssuerOrigin(accessToken);
+  let credentialVerified = !!accessToken;
+  let degradedReason = '';
   if (strict) {
     if (!wdCompatHasAuthCredential(auth)) return null;
-    const allowed = allowedAuthOrigins();
-    // 无法取钥时无法从信封解析 issuer；此时只接受明确属于当前客户端的 domain。
-    if (![authDomain, authIssuer].some((origin) => origin && allowed.has(origin))) return null;
+    // issuer 只有在 token 可解密时才拿得到；它和明文 domain 一样属于「来源证据」，
+    // 判断跨区域时必须两边都看，否则「domain 进了信封 + token 属另一区」会被误降级。
+    if (isOtherRegionAuthOrigin(authDomain) || isOtherRegionAuthOrigin(authIssuer)) return null;
+    const originOk = [authDomain, authIssuer].some((origin) => isAllowedAuthOrigin(origin));
+    if (!originOk) {
+      // 剩下两种可能：domain 也进了加密信封（取钥失败），或官方换了新域名而本版本
+      // 还不认识。此时不能把官方固定登录文件一起丢掉：那一丢就等于当前账号未知，
+      // 面板里所有带账号范围的任务会集体消失、定时器也不再调度。固定文件本身属于
+      // 当前 profile，允许降级为「账号已确认、凭据不可用」，并让上层显式提示。
+      const canonicalFile = canonical === undefined ? isCanonicalAuthFile(file) : canonical === true;
+      if (!canonicalFile) return null;
+      credentialVerified = false;
+      degradedReason = authDomain ? 'origin-unrecognized' : 'token-undecryptable';
+    } else if (!accessToken) {
+      // domain 是明文、token 仍在信封里（5.6–5.11 常见）：来源可确认，但凭据用不了。
+      // 这种情况必须标成 degraded，否则 /api/status 会给出「degraded:false 且
+      // tokenUsable:false」的自相矛盾诊断，面板也不会提示「登录后恢复」。
+      credentialVerified = false;
+      degradedReason = 'token-undecryptable';
+    }
   }
   return {
     uid: String(acct.uid),
@@ -589,6 +894,11 @@ function authRecordFromJson(file, json, { strict = DYNAMIC_AUTH_DISCOVERY } = {}
     authDomain,
     authIssuer,
     tokenEncrypted: encryptedToken,
+    tokenUsable: !!accessToken,
+    credentialSource: fallback ? 'fallback' : (accessToken ? 'current' : ''),
+    fallbackAuthFile: fallback ? path.basename(fallback.file) : '',
+    credentialVerified,
+    degradedReason,
     lastLogin: acct.lastLogin === true,
     lastRefreshTime: Number(auth.lastRefreshTime) || 0,
   };
@@ -598,7 +908,8 @@ function parseAuthFile(file, options = {}) {
   if (!file || !fs.existsSync(file)) return null;
   try {
     const json = JSON.parse(fs.readFileSync(file, 'utf8'));
-    wdCompatDecryptAuthJson(json); // [wd-compat] 5.6+ 字段信封读取端解密
+    // [wd-compat] 5.6+ 字段信封读取端解密；options.keyProvider 只在诊断/测试里注入。
+    wdCompatDecryptAuthJson(json, options);
     return authRecordFromJson(file, json, options);
   } catch (_) {
     return null;
@@ -606,8 +917,8 @@ function parseAuthFile(file, options = {}) {
 }
 
 function parseAuthJson(json, options = {}) {
-  json = wdCompatDecryptAuthJson(json); // [wd-compat]
-  return authRecordFromJson(null, json, options);
+  json = wdCompatDecryptAuthJson(json, options); // [wd-compat]
+  return authRecordFromJson(null, json, { ...options, canonical: false });
 }
 
 /**
@@ -640,30 +951,110 @@ function normalizeAccountImportJson(candidate) {
 function listAuthRecords() {
   if (!AUTH_FILE) return [];
   if (!DYNAMIC_AUTH_DISCOVERY) {
-    const record = parseAuthFile(AUTH_FILE, { strict: false });
+    const record = parseAuthFile(resolveAuthFileNow(), { strict: false });
     return record ? [record] : [];
   }
-  const dir = authDir();
-  let names;
-  try { names = fs.readdirSync(dir); } catch (_) { return []; }
-  return names
-    .filter(safeAuthFileName)
-    .map((name) => parseAuthFile(path.join(dir, name)))
-    .filter(Boolean);
+  const records = [];
+  const seen = new Set();
+  for (const dir of authSearchDirs()) {
+    let names;
+    try { names = fs.readdirSync(dir); } catch (_) { continue; }
+    for (const name of names.filter(safeAuthFileName)) {
+      const file = path.join(dir, name);
+      const key = path.resolve(file);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const record = parseAuthFile(file);
+      if (record) records.push(record);
+    }
+  }
+  return records;
 }
 
-function resolveCurrentAuth() {
-  if (!DYNAMIC_AUTH_DISCOVERY) return { file: AUTH_FILE, record: parseAuthFile(AUTH_FILE, { strict: false }), ambiguous: false };
-  const records = listAuthRecords();
-  if (records.length === 1) return { file: records[0].file, record: records[0], ambiguous: false };
+/**
+ * 从「已解析的记录列表」里挑出当前登录文件（纯函数，便于用合成记录锁定判定顺序）。
+ * reason 取值：unique / canonical / canonical-degraded / last-login / conflict / no-records。
+ * degraded 表示账号已确认但凭据（token）不可用——上层必须显式提示，不能当成未登录。
+ */
+function resolveAuthRecords(records, canonicalFile = resolveAuthFileNow()) {
+  const list = Array.isArray(records) ? records.filter(Boolean) : [];
+  if (!list.length) return { file: null, record: null, ambiguous: false, reason: 'no-records', degraded: false, recordCount: 0 };
+  const count = list.length;
+  if (count === 1) {
+    return { file: list[0].file, record: list[0], ambiguous: false, reason: 'unique', degraded: !!list[0].degradedReason, recordCount: count };
+  }
   // 官方固定文件（workbuddy-desktop.info / workbuddy-desktop-ai.info）是官方实际读取的
   // 当前登录文件：多份历史备份可能都残留 lastLogin 标记，只有固定文件是可信的「当前」。
   // 固定文件有效时优先采用，避免被历史标记拖入 ambiguous 而拒绝切换/备份。
-  const canonical = records.find((record) => AUTH_FILE && path.resolve(record.file) === path.resolve(AUTH_FILE));
-  if (canonical) return { file: canonical.file, record: canonical, ambiguous: false };
-  const marked = records.filter((record) => record.lastLogin);
-  if (records.length > 1 && marked.length === 1) return { file: marked[0].file, record: marked[0], ambiguous: false };
-  return { file: null, record: null, ambiguous: records.length > 1, records };
+  const canonical = canonicalFile
+    ? list.find((record) => record.file && path.resolve(record.file) === path.resolve(canonicalFile))
+    : null;
+  if (canonical) {
+    return {
+      file: canonical.file,
+      record: canonical,
+      ambiguous: false,
+      reason: canonical.degradedReason ? 'canonical-degraded' : 'canonical',
+      degraded: !!canonical.degradedReason,
+      recordCount: count,
+    };
+  }
+  const marked = list.filter((record) => record.lastLogin);
+  if (marked.length === 1) {
+    return { file: marked[0].file, record: marked[0], ambiguous: false, reason: 'last-login', degraded: !!marked[0].degradedReason, recordCount: count };
+  }
+  return { file: null, record: null, ambiguous: true, reason: 'conflict', degraded: false, recordCount: count, records: list };
+}
+
+function resolveCurrentAuth() {
+  const canonicalFile = resolveAuthFileNow();
+  if (!DYNAMIC_AUTH_DISCOVERY) {
+    const record = parseAuthFile(canonicalFile, { strict: false });
+    // 显式路径 / CodeDaddy 不做 strict 校验，但「账号在、凭据用不了」仍然要如实上报，
+    // 否则诊断里会出现 degraded:false + tokenUsable:false 的组合。
+    const degraded = !!(record && record.tokenUsable === false);
+    return {
+      file: canonicalFile,
+      record,
+      ambiguous: false,
+      reason: canonicalFile ? 'explicit' : 'unconfigured',
+      degraded,
+      degradedReason: degraded ? 'token-undecryptable' : '',
+      recordCount: canonicalFile ? 1 : 0,
+    };
+  }
+  return resolveAuthRecords(listAuthRecords(), canonicalFile);
+}
+
+/** /api/status 与启动日志共用的登录解析摘要；不含任何令牌内容。 */
+function authResolutionSummary() {
+  const resolution = resolveCurrentAuth();
+  const record = resolution.record || null;
+  const records = Array.isArray(resolution.records) ? resolution.records : (record ? [record] : []);
+  const encryptedRecords = records.filter((item) => item.tokenEncrypted && !item.tokenUsable).length;
+  const fallbackRecords = records.filter((item) => item.credentialSource === 'fallback').length;
+  let authFileCount = records.length;
+  if (!authFileCount && (resolution.reason === 'conflict' || resolution.reason === 'no-records')) {
+    for (const dir of authSearchDirs()) {
+      try { authFileCount += fs.readdirSync(dir).filter(safeAuthFileName).length; } catch (_) {}
+    }
+  }
+  return {
+    file: resolution.file || null,
+    fileName: resolution.file ? path.basename(resolution.file) : '',
+    ambiguous: !!resolution.ambiguous,
+    degraded: !!resolution.degraded,
+    degradedReason: (record && record.degradedReason) || resolution.degradedReason || '',
+    reason: resolution.reason || '',
+    uid: record ? String(record.accountId || record.uid || '') : '',
+    rawUid: record ? String(record.uid || '') : '',
+    tokenUsable: !!(record && record.tokenUsable),
+    recordCount: Number(resolution.recordCount) || 0,
+    authFileCount,
+    encryptedRecordCount: encryptedRecords,
+    fallbackRecordCount: fallbackRecords,
+    key: wdCompatKeyState(),
+  };
 }
 
 function currentAuthFile() {
@@ -1158,6 +1549,7 @@ function buildSpaceIndex(spaces, folders) {
 function resolveSessionSpace(row, index) {
   if (!row || !index) return null;
   const direct = String(row.space_id || '').trim();
+  // 官方 space_id 是权威归属：即使目录与账号映射不一致也以它为准。
   if (direct && index.byId[direct]) return index.byId[direct];
   if (!index.byPath) return null;
   const key = spacePathKey(row.cwd);
@@ -1762,13 +2154,25 @@ function recordSessionDeletion(dataDir, rows, options = {}) {
   for (const { row, lineageIds } of families) {
     const uid = String(row.user_id || '').trim();
     const id = String(row.id || '').trim();
-    if (!uid || !id) continue;
-    for (const lineageId of lineageIds) {
-      const lineage = config.sessions[lineageId];
-      if (!lineage) continue;
-      lineage.excludedUids = Array.from(new Set([...(Array.isArray(lineage.excludedUids) ? lineage.excludedUids : []), uid]));
+    if (!id) continue;
+    // excludeLineageMembers：显式清理路径要保证同 lineage 的所有账号都写入排除，
+    // 即使本次只查到其中一个账号的行；其它调用方保持原语义（只排除本行账号）。
+    if (uid || options.excludeLineageMembers) {
+      for (const lineageId of lineageIds) {
+        const lineage = config.sessions[lineageId];
+        if (!lineage) continue;
+        const excluded = new Set(Array.isArray(lineage.excludedUids) ? lineage.excludedUids : []);
+        if (uid) excluded.add(uid);
+        if (options.excludeLineageMembers) {
+          for (const member of (Array.isArray(lineage.members) ? lineage.members : [])) {
+            const memberUid = String(member && member.uid || '').trim();
+            if (memberUid) excluded.add(memberUid);
+          }
+        }
+        lineage.excludedUids = Array.from(excluded);
+      }
     }
-    if (options.preserveMembers) continue;
+    if (!uid || options.preserveMembers) continue;
     for (const lineage of Object.values(config.sessions)) {
       lineage.members = (lineage.members || []).filter(member => !(member.uid === uid && member.id === id));
     }
@@ -2105,7 +2509,9 @@ function retireLogoutMarker(log = () => {}, file = AUTH_FILE) {
         timeout: 15000,
         stdio: 'pipe',
       });
-      if (fs.existsSync(LOGOUT_MARKER)) throw new Error('标记仍然存在');
+      // 校验的必须是刚清理的那个标记：切换可能写的是 profile/profile 固定文件之外的
+      // 目标（retireLogoutMarker(log, target)），核对 LOGOUT_MARKER 会误报仍存在。
+      if (fs.existsSync(marker)) throw new Error('标记仍然存在');
       log('[switch] 已通过系统授权清理 WorkBuddy 登录退出标记');
       return true;
     } catch (e2) {
@@ -2224,6 +2630,20 @@ function updateMeta(dataDir, info, { preserveBinding = false } = {}) {
   return meta;
 }
 
+// 「凭据不可验证时不覆盖可用备份」的日志去重：备份扫描 15 秒一轮，同一目标只记一次。
+let backupGuardLoggedAt = '';
+
+/** 既有备份里还留着可直接发送的 token 吗？（解密不了就不算可用） */
+function authBackupHasUsableCredential(file) {
+  if (!file || !fs.existsSync(file)) return false;
+  try {
+    const existing = parseAuthFile(file, { strict: false, canonical: false });
+    return !!(existing && existing.tokenUsable);
+  } catch (_) {
+    return false;
+  }
+}
+
 function backupAuthFile(dataDir, file, log = () => {}) {
   ensureAccountMigrations(dataDir);
   const info = readAuthFile(file);
@@ -2236,6 +2656,16 @@ function backupAuthFile(dataDir, file, log = () => {}) {
       return info;
     }
   } catch (_) {}
+  // 取钥失败/密钥轮换时，当前登录文件对我们「不可验证」（credentialVerified=false）。
+  // 这时不能拿它覆盖一份**仍可解密**的既有备份：原备份里的 refresh token 还能续期，
+  // 覆盖后连切回该账号都得重新登录。只有两边都不可验证（没什么可保护）才继续写。
+  if (info.credentialVerified === false && authBackupHasUsableCredential(dest)) {
+    if (backupGuardLoggedAt !== dest) {
+      backupGuardLoggedAt = dest;
+      log(`[sync] 跳过覆盖 ${info.uid}：当前登录文件凭据不可解密，既有备份仍可用（保留旧备份）`);
+    }
+    return info;
+  }
   const tmp = dest + '.tmp';
   // [wd-compat] 密文信封原样落盘；需要查询/刷新时才在内存中解密。
   // 这样不会在 WorkDaddy 目录制造明文 token 副本，也能保留旧版明文 auth 文件。
@@ -2274,7 +2704,8 @@ function backupCurrent(dataDir, log = () => {}) {
 }
 
 function resolveAuthTarget(dataDir, uid, authJson) {
-  if (!DYNAMIC_AUTH_DISCOVERY) return AUTH_FILE;
+  const canonicalFile = resolveAuthFileNow();
+  if (!DYNAMIC_AUTH_DISCOVERY) return canonicalFile;
   const meta = readMeta(dataDir);
   const record = meta.accounts[String(uid)] || {};
   const backup = authRecordFromJson(null, authJson);
@@ -2288,11 +2719,13 @@ function resolveAuthTarget(dataDir, uid, authJson) {
   // 读取的当前登录文件。它存在时，所有显式切换一律写这里——个性化历史存档（带时间戳
   // 的 info）只是官方多账号机制的存档，写了官方也不读。切换后 updateMeta 会同步修正
   // 「账号 -> 登录文件」绑定，历史上被备份扫描漂移到旧文件的记录在此自愈。
-  if (AUTH_FILE && parseAuthFile(AUTH_FILE)) return AUTH_FILE;
+  if (canonicalFile && parseAuthFile(canonicalFile)) return canonicalFile;
   const targetName = safeAuthFileName(record.authFileName) ? record.authFileName : '';
   if (targetName) {
-    const target = path.join(authDir(), targetName);
-    if (path.dirname(path.resolve(target)) !== path.resolve(authDir())) throw new Error('登录文件目标路径无效');
+    // 5.13 迁移后固定文件名不变，新位置就是 <数据根>/auth/；历史存档仍在旧目录。
+    const target = path.join(path.dirname(canonicalFile), targetName);
+    const allowed = authSearchDirs();
+    if (!allowed.some((dir) => sameDirectory(path.dirname(path.resolve(target)), dir))) throw new Error('登录文件目标路径无效');
     const existing = fs.existsSync(target) ? parseAuthFile(target) : null;
     if (fs.existsSync(target) && !existing) throw new Error('登录文件目标不是当前客户端的有效认证文件，拒绝覆盖');
     if (existing && !sameChannel(existing)) throw new Error('登录文件目标属于其他认证通道，拒绝覆盖');
@@ -2302,14 +2735,14 @@ function resolveAuthTarget(dataDir, uid, authJson) {
   const matching = records.filter((item) => item.accountId === String(uid));
   if (matching.length === 1) return matching[0].file;
   const channelMatches = records.filter(sameChannel);
-  const canonical = channelMatches.find((item) => AUTH_FILE && samePath(item.file, AUTH_FILE));
+  const canonical = channelMatches.find((item) => canonicalFile && samePath(item.file, canonicalFile));
   if (canonical) return canonical.file;
   if (channelMatches.length === 1) return channelMatches[0].file;
   const legacyRecord = String(record.accountId || record.uid || '') === String(uid) &&
     !record.authFileName && !record.authDomain && !record.authIssuer;
   // legacy 账号（动态发现上线前备份）没有属于自己的文件记录，其唯一正确的落点就是
   // 官方固定登录文件（AUTH_FILE）；无论该文件当前是否被占用，用户显式切换即意图覆盖。
-  if (legacyRecord && AUTH_FILE) return AUTH_FILE;
+  if (legacyRecord && canonicalFile) return canonicalFile;
   throw new Error('账号缺少已确认的登录文件名，拒绝猜测写入目标');
 }
 
@@ -2413,10 +2846,16 @@ function listAccounts(dataDir) {
       lastRefreshTime: null,
       lastSeen: null,
       authValid: false,
+      // 凭据是「本地能读」还是「本地读不出」：后者不代表账号过期，宿主仍可能在线。
+      credentialVerified: false,
+      tokenUsable: false,
     };
     try {
       const j = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8'))); // [wd-compat]
-      item.authValid = !!parseAuthJson(j);
+      const parsed = parseAuthJson(j);
+      item.authValid = !!parsed;
+      item.credentialVerified = !!(parsed && parsed.credentialVerified);
+      item.tokenUsable = !!(parsed && parsed.tokenUsable);
       const acct = j.account || (Array.isArray(j.accounts) && j.accounts[0]);
       if (acct) {
         item.nickname = wdCompatText(acct.nickname);
@@ -2453,32 +2892,107 @@ function listAccounts(dataDir) {
 function deleteAuthFilesForUid(uid, log = () => {}) {
   if (!AUTH_FILE) return { removed: 0 };
   if (!DYNAMIC_AUTH_DISCOVERY) {
-    const record = parseAuthFile(AUTH_FILE, { strict: false });
-    if (record && record.accountId === uid && fs.existsSync(AUTH_FILE)) {
-      fs.unlinkSync(AUTH_FILE);
-      log(`[delete] 已删除固定登录文件 ${path.basename(AUTH_FILE)}`);
+    const file = resolveAuthFileNow();
+    const record = parseAuthFile(file, { strict: false });
+    if (record && record.accountId === uid && fs.existsSync(file)) {
+      fs.unlinkSync(file);
+      log(`[delete] 已删除固定登录文件 ${path.basename(file)}`);
       return { removed: 1 };
     }
     return { removed: 0 };
   }
-  const dir = authDir();
-  let names;
-  try { names = fs.readdirSync(dir); } catch (_) { return { removed: 0 }; }
   let removed = 0;
-  for (const name of names) {
-    if (!safeAuthFileName(name)) continue;
-    const file = path.join(dir, name);
-    const record = parseAuthFile(file);
-    if (record && record.accountId === uid && fs.existsSync(file)) {
-      try {
-        fs.unlinkSync(file);
-        removed += 1;
-      } catch (e) {
-        log(`[delete] 删除认证存档 ${name} 失败: ${e.message}`);
+  for (const dir of authSearchDirs()) {
+    let names;
+    try { names = fs.readdirSync(dir); } catch (_) { continue; }
+    for (const name of names) {
+      if (!safeAuthFileName(name)) continue;
+      const file = path.join(dir, name);
+      const record = parseAuthFile(file);
+      if (record && record.accountId === uid && fs.existsSync(file)) {
+        try {
+          fs.unlinkSync(file);
+          removed += 1;
+        } catch (e) {
+          log(`[delete] 删除认证存档 ${name} 失败: ${e.message}`);
+        }
       }
     }
   }
   return { removed };
+}
+
+/** 记录当前登录文件及同目录历史登录文件的原字节，供临时切号后完整恢复登录态。 */
+function snapshotAuthFile() {
+  const files = [];
+  const seen = new Set();
+  const capture = (file) => {
+    if (!file || seen.has(file)) return;
+    seen.add(file);
+    try {
+      files.push({ file, bytes: fs.readFileSync(file) });
+    } catch (_) {
+      files.push({ file, bytes: null });
+    }
+  };
+  for (const dir of authSearchDirs()) {
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch (_) { continue; }
+    for (const name of names) {
+      if (safeAuthFileName(name)) capture(path.join(dir, name));
+    }
+  }
+  const active = resolveAuthFileNow();
+  if (active) capture(active);
+  return { file: active || '', bytes: files.find((item) => item.file === active)?.bytes || null, files };
+}
+
+/** 恢复 snapshotAuthFile 记录的原字节；临时切号新建的登录文件按 uid 清理。 */
+function restoreAuthSnapshot(snapshot, options = {}) {
+  if (!snapshot) return { restored: false, file: '' };
+  const entries = Array.isArray(snapshot.files) && snapshot.files.length
+    ? snapshot.files
+    : (snapshot.file ? [{ file: snapshot.file, bytes: snapshot.bytes }] : []);
+  if (!entries.length) return { restored: false, file: snapshot.file || '' };
+  const originals = new Map();
+  let failed = 0;
+  for (const item of entries) {
+    if (!item || !item.file) continue;
+    originals.set(path.resolve(item.file), item);
+    try {
+      if (item.bytes) {
+        const tmp = item.file + '.wbswitch.restore.tmp';
+        fs.writeFileSync(tmp, item.bytes, { mode: 0o600 });
+        fs.renameSync(tmp, item.file);
+        try { fs.chmodSync(item.file, 0o600); } catch (_) {}
+      } else {
+        try { fs.unlinkSync(item.file); } catch (error) {
+          if (!error || error.code !== 'ENOENT') throw error;
+        }
+      }
+    } catch (_) {
+      failed += 1;
+    }
+  }
+  // 切换目标账号时官方可能新建了登录文件。它们不在快照里，恢复后必须清掉，
+  // 否则会比原登录文件更新，导致「已经恢复」但 currentAccount 仍指向临时账号。
+  const removeUids = new Set((options.removeUids || []).map((uid) => String(uid)));
+  if (removeUids.size) {
+    for (const dir of authSearchDirs()) {
+      let names = [];
+      try { names = fs.readdirSync(dir); } catch (_) { continue; }
+      for (const name of names) {
+        if (!safeAuthFileName(name)) continue;
+        const file = path.join(dir, name);
+        if (originals.has(path.resolve(file))) continue;
+        const record = parseAuthFile(file, { strict: false });
+        if (record && removeUids.has(String(record.accountId))) {
+          try { fs.unlinkSync(file); } catch (_) {}
+        }
+      }
+    }
+  }
+  return { restored: failed === 0, file: snapshot.file, failed };
 }
 
 /** 永久删除某个账号的备份文件（不影响当前登录） */
@@ -2541,6 +3055,9 @@ function switchTo(dataDir, uid, log = () => {}) {
   if (!acct || accountIdentity(acct) !== uid) {
     throw new Error('备份文件校验失败：uid 不匹配，已中止切换');
   }
+  // 有意不在这里校验 token 能否解密：本地取不到 at-rest 密钥 ≠ 宿主读不懂这份备份。
+  // 加上「token 必须可解」前置检查，会让取钥失败期间连账号切换都做不了。
+  // 真正需要明文 token 的操作（发起会话、签到、刷新、导出）各自在取用处报错。
   const target = resolveAuthTarget(dataDir, uid, json);
   if (!target) throw new Error('未找到该账号已记录的登录文件名，拒绝猜测写入目标');
   const tmp = target + '.wbswitch.tmp';
@@ -2606,6 +3123,12 @@ module.exports = {
   normalizeAccountImportJson, // [wd-compat]
   wdCompatDecryptAuthJson, // [wd-compat]
   wdCompatEncryptAuthJson, // [wd-compat]
+  wdCompatSealField, // [wd-compat] 按信封格式加密单个字段（诊断/测试用）
+  wdCompatPlaintextCredentialFallback, // [wd-compat] 取钥失败时的明文凭据只读降级
+  resolveAuthFileNow, // [wd-compat] 5.13 auth/ 迁移后的当前登录位
+  wdCompatKeyState, // [wd-compat] 取钥与解密诊断（不含密钥内容）
+  wdCompatShouldRefreshKey, // [wd-compat] 密钥轮换策略（纯函数）
+  setWdCompatLogSink, // [wd-compat] daemon 注入主日志
   getAccountOrder,
   setAccountOrder,
   setAccountNote,
@@ -2617,10 +3140,16 @@ module.exports = {
   safeAuthFileName,
   normalizeAuthDomain,
   tokenIssuerOrigin,
+  isAllowedAuthOrigin,
+  isOtherRegionAuthOrigin,
+  authRecordFromJson,
   parseAuthJson,
   parseAuthFile,
+  authBackupHasUsableCredential,
   listAuthRecords,
   resolveCurrentAuth,
+  resolveAuthRecords,
+  authResolutionSummary,
   resolveLogoutAuth,
   currentAuthFile,
   resolveAuthTarget,
@@ -2695,5 +3224,7 @@ module.exports = {
   backupCurrent,
   listAccounts,
   switchTo,
+  snapshotAuthFile,
+  restoreAuthSnapshot,
   deleteAccount,
 };

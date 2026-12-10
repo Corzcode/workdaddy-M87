@@ -57,6 +57,18 @@ function sharedDataDir() {
   return path.join(appSupport, 'WorkDaddy');
 }
 
+// WorkBuddy 5.13 起把登录凭据从 CodeBuddyExtension 目录迁移到数据根的 auth/ 下
+// （迁移时留下 <文件名>.migrated 标记），之后官方只读写新位置。继续写旧文件会出现
+// 「面板显示切换成功、客户端账号没变」，而会话归属已迁到目标账号，用户看到会话全部消失。
+// 新位置有文件或迁移标记时优先新位置；未迁移的旧版客户端继续使用旧路径。
+function resolveWorkBuddyAuthFile(dataRoot, legacyFile) {
+  const candidate = path.join(dataRoot, 'auth', path.basename(legacyFile));
+  try {
+    if (fs.existsSync(candidate) || fs.existsSync(candidate + '.migrated')) return candidate;
+  } catch (_) { /* 目录不可读时按旧路径处理 */ }
+  return legacyFile;
+}
+
 const PROFILES = {
   'workbuddy-cn': {
     id: 'workbuddy-cn', name: 'WorkBuddy', appName: 'WorkDaddy', fileBase: 'WorkDaddy', packageName: 'workdaddy', macBundleId: 'com.workdaddy.launcher', region: 'cn', kind: 'workbuddy', mode: 'agents',
@@ -65,7 +77,7 @@ const PROFILES = {
     // 只探测 workbuddy.exe 会把「客户端正在运行」误判成 false。
     binaryNames: ['WorkBuddy.exe', 'WorkBuddy-app.exe'],
     dataRoot: path.join(home, '.workbuddy'),
-    authFile: path.join(extensionAuth, 'workbuddy-desktop.info'),
+    authFile: resolveWorkBuddyAuthFile(path.join(home, '.workbuddy'), path.join(extensionAuth, 'workbuddy-desktop.info')),
     sessionDb: path.join(home, '.workbuddy', 'workbuddy.db'),
     modelsFile: path.join(home, '.workbuddy', 'models.json'),
     // billing/积分/签到/无感登录 API host（与 auth.domain 一致；国际版为 www.workbuddy.ai）
@@ -80,7 +92,7 @@ const PROFILES = {
     // 部分预览版会复用 WorkBuddy-app.exe，一并探测，避免运行状态误判。
     binaryNames: ['WorkBuddyAI.exe', 'WorkBuddyAI-app.exe', 'WorkBuddy-app.exe'],
     dataRoot: path.join(home, '.workbuddy-ai'),
-    authFile: path.join(extensionAuth, 'workbuddy-desktop-ai.info'),
+    authFile: resolveWorkBuddyAuthFile(path.join(home, '.workbuddy-ai'), path.join(extensionAuth, 'workbuddy-desktop-ai.info')),
     sessionDb: path.join(home, '.workbuddy-ai', 'workbuddy.db'),
     // 模型配置文件：国际版用 ~/.workbuddy-ai/models.json，国内版用 ~/.workbuddy/models.json，
     // 两者独立（勿改共用）。“从 XX 导入”即把另一端文件中的模型合并进本端文件。
@@ -167,14 +179,14 @@ const CAPABILITY_MATRIX = {
       reason: 'WorkBuddy 用 6px 原生滚动条并在悬停时显色；CodeBuddy 是 VS Code 宿主，侧边栏与右侧面板走 .monaco-scrollable-element 自绘滚动条，必须单独收窄、圆角化并改为悬停显示，否则和 WorkDaddy 视觉不一致。',
     },
     robotStyle: {
-      defaultValue: 'theme',
-      overrides: { 'codebuddy-cn': 'black', 'codebuddy-intl': 'black' },
-      reason: 'CodeBuddy 宿主使用黑色机器人标识；WorkBuddy 机器人跟随当前主题色。',
+      defaultValue: 'black',
+      overrides: {},
+      reason: '悬浮机器人只提供白色、黑色、毛玻璃三种外观；CodeDaddy 宿主使用原生黑色标识。',
     },
     checkin: {
       defaultValue: true,
-      overrides: { 'codebuddy-intl': false },
-      reason: 'CodeBuddy 国际版官方未提供签到活动，不能伪造签到入口或成功状态。',
+      overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },
+      reason: '两个国际版官方未提供签到活动，不能伪造签到入口或成功状态。',
     },
     modelRateLimitSource: {
       defaultValue: 'renderer',
@@ -189,7 +201,7 @@ const CAPABILITY_MATRIX = {
     builtinAutomations: {
       defaultValue: true,
       overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },
-      reason: '内置自动化模板仅在国产生效，国际版没有对应官方服务。',
+      reason: '内置自动化模板只在国产版安装；国际版没有对应官方签到与成长服务，安装后只会反复失败。',
     },
     poolDbName: {
       defaultValue: 'workbuddy.db',
@@ -256,7 +268,7 @@ function productFileBaseFor(profileId) {
 // 新增运行时模块必须进入此清单，避免某个平台继续携带旧壳代码。
 const BUILD_RUNTIME_FILES = [
   'daemon.js', 'daemon-exit.js', 'api-host.js', 'auto-copy-audit.js',
-  'shared-session-pool.js', 'shared-pool-journal.js', 'search-request.js',
+  'shared-session-pool.js', 'shared-pool-journal.js', 'ownership-migration.js', 'search-request.js',
   'session-search.js', 'account-identity.js', 'session-copy-error.js',
   'persona.js', 'markdown-preview.js', 'renderer-api-bridge.js', 'account-bridge.js',
   'codebuddy-native.js', 'codebuddy-native-recovery.js', 'codebuddy-session-store.js',
@@ -270,7 +282,7 @@ const BUILD_RUNTIME_FILES = [
   'session-pin-sync.js', 'session-dirty.js', 'session-quarantine.js',
   'third-party-models.js', 'secure-transfer.js', 'session-transfer.js',
   'windows-process-boundary.js', 'windows-installer-launch.js',
-  'windows-startup-recovery.js', 'workbuddy-compat.js', 'inject.js',
+  'windows-startup-recovery.js', 'workbuddy-compat.js', 'inject.js', 'daddy-ui.css',
   'theme-patches.js', 'theme-text-shadow.js', 'wallpaper-rotation.js',
   'wallpaper-video.js', 'rotation-plan.js', 'theme-vars.js', 'credit-segments.js',
   'credit-resource-queries.js', 'credit-request-usage.js', 'credit-history-sync.js',
@@ -292,6 +304,13 @@ const BUILD_RESOURCE_FILES = {
     'assets/workdaddy-logo.svg', 'assets/workdaddy-app-icon.svg',
     'assets/workdaddy-app-icon-source.svg', 'assets/workbuddy-buddy-mark.svg',
     'builtin/nebula/theme.json',
+    // 没有预置 WorkDaddy.app 壳时，构建脚本用这两个文件现场生成最小可运行壳。
+    'macos-app-shell/Info.plist', 'macos-app-shell/launcher',
+  ],
+  linux: [
+    'apply-update-linux.sh', 'install-linux.sh', 'install-desktop-linux.sh',
+    'launch-gui-linux.sh', 'relaunch-with-cdp-linux.sh', 'systemd-install-linux.sh',
+    'uninstall-linux.sh', 'workbuddy-ai-linux.sh', 'linux-daemon-process.js',
   ],
 };
 
@@ -349,7 +368,9 @@ function validateStagedBuild(root, options = {}) {
   if (windows) {
     // 包内文件名跟随产品：CodeDaddy 包必须是 CodeDaddyLauncher.exe / CodeDaddy.portable。
     const fileBase = product.fileBase || String(product.productName || '').replace(/\s+/g, '');
-    for (const name of [`${fileBase}.portable`, `Start-${fileBase}.cmd`, `Stop-${fileBase}.cmd`, `${fileBase}Launcher.exe`, 'scripts/profile-id.txt', `scripts/${fileBase}.ico`]) {      if (!fs.existsSync(path.join(root, name)) || fs.statSync(path.join(root, name)).size <= 0) missing.push(name);
+    // NOTICE 的第三方 MIT 归属要求随每份分发物携带（便携包在 ZIP 根，安装包落到 {app}）。
+    for (const name of [`${fileBase}.portable`, `Start-${fileBase}.cmd`, `Stop-${fileBase}.cmd`, `${fileBase}Launcher.exe`, 'scripts/profile-id.txt', `scripts/${fileBase}.ico`, 'NOTICE', 'LICENSE', 'LICENSE.AGPL-3.0.txt']) {
+      if (!fs.existsSync(path.join(root, name)) || fs.statSync(path.join(root, name)).size <= 0) missing.push(name);
     }
     for (const name of ['runtime/node/node.exe', 'runtime/node/LICENSE', 'builtin/nebula/theme.json']) {
       if (!fs.existsSync(path.join(scripts, name)) || fs.statSync(path.join(scripts, name)).size <= 0) missing.push(`scripts/${name}`);
@@ -478,4 +499,5 @@ module.exports = {
   PACKAGE_NAMES, packageNameFor, productFileBaseFor,
   getBuildProduct, capabilityValue, applyBuildVersion, validateBuildInputs, validateStagedBuild,
   applyWorkBuddyTarget, getProfile, listProfiles, listInstalledModelSources, profileDataDir, sharedDataDir,
+  resolveWorkBuddyAuthFile,
 };

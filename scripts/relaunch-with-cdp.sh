@@ -21,11 +21,17 @@ case "$PROFILE" in
   codebuddy-cn) NATIVE_ARGS=(--inspect=127.0.0.1:9244) ;;
   codebuddy-intl) NATIVE_ARGS=(--inspect=127.0.0.1:9245) ;;
 esac
+# WorkBuddy 5.13 起凭据迁到数据根 auth/（迁移时留 .migrated 标记）。存在新位置时
+# 恢复账号必须写新文件，否则面板显示切换成功但客户端账号不变。
+workbuddy_default_auth() {
+  local data_root="$1" name="$2" legacy="$3" candidate="$1/auth/$2"
+  if [ -e "$candidate" ] || [ -e "$candidate.migrated" ]; then printf '%s' "$candidate"; else printf '%s' "$legacy"; fi
+}
 case "$PROFILE" in
-  workbuddy-ai) APP_NAME="WorkBuddy AI"; APP_BIN="/Applications/WorkBuddy AI.app/Contents/MacOS/Electron"; DEFAULT_DATA_DIR="$HOME/Library/Application Support/WorkDaddy/profiles/workbuddy-ai"; DEFAULT_UI_PORT=47833; DEFAULT_CDP_PORT=9223; AUTH_DEFAULT="$HOME/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop-ai.info" ;;
+  workbuddy-ai) APP_NAME="WorkBuddy AI"; APP_BIN="/Applications/WorkBuddy AI.app/Contents/MacOS/Electron"; DEFAULT_DATA_DIR="$HOME/Library/Application Support/WorkDaddy/profiles/workbuddy-ai"; DEFAULT_UI_PORT=47833; DEFAULT_CDP_PORT=9223; AUTH_DEFAULT="$(workbuddy_default_auth "$HOME/.workbuddy-ai" workbuddy-desktop-ai.info "$HOME/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop-ai.info")" ;;
   codebuddy-cn) APP_NAME="CodeBuddy CN"; APP_BIN="/Applications/CodeBuddy CN.app/Contents/MacOS/Electron"; DEFAULT_DATA_DIR="$HOME/Library/Application Support/WorkDaddy/profiles/codebuddy-cn"; DEFAULT_UI_PORT=47834; DEFAULT_CDP_PORT=9224; AUTH_DEFAULT="" ;;
   codebuddy-intl) APP_NAME="CodeBuddy"; APP_BIN="/Applications/CodeBuddy.app/Contents/MacOS/Electron"; DEFAULT_DATA_DIR="$HOME/Library/Application Support/WorkDaddy/profiles/codebuddy-intl"; DEFAULT_UI_PORT=47835; DEFAULT_CDP_PORT=9225; AUTH_DEFAULT="" ;;
-  *) PROFILE="workbuddy-cn"; APP_NAME="WorkBuddy"; APP_BIN="/Applications/WorkBuddy.app/Contents/MacOS/Electron"; DEFAULT_DATA_DIR="$HOME/Library/Application Support/WorkDaddy"; DEFAULT_UI_PORT=47832; DEFAULT_CDP_PORT=9222; AUTH_DEFAULT="$HOME/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info" ;;
+  *) PROFILE="workbuddy-cn"; APP_NAME="WorkBuddy"; APP_BIN="/Applications/WorkBuddy.app/Contents/MacOS/Electron"; DEFAULT_DATA_DIR="$HOME/Library/Application Support/WorkDaddy"; DEFAULT_UI_PORT=47832; DEFAULT_CDP_PORT=9222; AUTH_DEFAULT="$(workbuddy_default_auth "$HOME/.workbuddy" workbuddy-desktop.info "$HOME/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info")" ;;
 esac
 
 # 企业版可能在 /Applications 下使用不同的 .app 名称。官方路径优先，
@@ -284,6 +290,7 @@ restore_login() {
     exit 1
   fi
 
+  mkdir -p "$(dirname "$AUTH_FILE")"
   cp "$src" "$AUTH_FILE"
   chmod 600 "$AUTH_FILE"
   echo "   已恢复账号 $uid 到登录文件"

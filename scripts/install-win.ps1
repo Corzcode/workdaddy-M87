@@ -142,10 +142,15 @@ if ([StringComparer]::OrdinalIgnoreCase.Equals($sourceFull, $targetFull)) {
 # 2) profile 数据目录（与 profiles.js / watchdog.js 一致）
 New-Item -ItemType Directory -Force -Path (Join-Path $dataDir 'accounts') | Out-Null
 
-# 2.5) Logo 图标：随安装复制到安装目录根（桌面快捷方式用），源在 scripts 同级的 WorkDaddy.ico
-$logoIcoSrc = Join-Path $SrcDir 'WorkDaddy.ico'
-$logoIco = Join-Path $AppDir 'WorkDaddy.ico'
-if (Test-Path $logoIcoSrc) {
+# 2.5) Logo 图标：随安装复制到安装目录根（桌面快捷方式用）；文件名跟随产品，
+#      不能写死 WorkDaddy.ico，否则其余三个产品找不到图标。
+$iconName = (@{'workbuddy-cn'='WorkDaddy.ico'; 'workbuddy-ai'='WorkDaddyAI.ico'; 'codebuddy-cn'='CodeDaddyCN.ico'; 'codebuddy-intl'='CodeDaddy.ico'})[$Profile]
+$logoIcoSrc = Join-Path $SrcDir $iconName
+if (-not (Test-Path $logoIcoSrc)) {
+  $logoIcoSrc = @(Get-ChildItem -LiteralPath $SrcDir -Filter '*.ico' -File -ErrorAction SilentlyContinue | Select-Object -First 1)[0]
+}
+$logoIco = if ($logoIcoSrc) { Join-Path $AppDir (Split-Path -Leaf $logoIcoSrc) } else { Join-Path $AppDir 'WorkDaddy.ico' }
+if ($logoIcoSrc) {
   try { Copy-Item $logoIcoSrc $logoIco -Force; Write-InstallLine ('  图标复制 : ' + $logoIco) } catch {}
 }
 
@@ -182,8 +187,7 @@ if (Test-Path $launcher) {
 $desktopDir = [Environment]::GetFolderPath('Desktop')
 if (-not $desktopDir) { $desktopDir = Join-Path $env:USERPROFILE 'Desktop' }
 $lnkPath = Join-Path $desktopDir ($productName + '.lnk')
-# Logo 图标（macOS 版同款黑白的 WorkBuddy 机器人，打包时置于安装目录根）
-$logoIco = Join-Path $AppDir 'WorkDaddy.ico'
+# Logo 图标沿用 2.5 复制到安装目录根的产品图标（名称跟随 profile），此处不再重算。
 try {
   $ws = New-Object -ComObject WScript.Shell
   $sc = $ws.CreateShortcut($lnkPath)

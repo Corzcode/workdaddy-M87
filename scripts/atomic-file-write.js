@@ -52,4 +52,33 @@ function replaceFileWithRetry(file, content, mode, options = {}) {
   throw lastError;
 }
 
-module.exports = { replaceFileWithRetry, WINDOWS_TRANSIENT_CODES };
+// Windows 上杀软、索引器、资源管理器预览会短暂占用临时文件或目标文件，裸
+// rename 偶发 EPERM/EBUSY。这里只重试 rename 本身，保持调用方既有的
+// 「写临时文件 → fsync → rename」语义不变。
+const RENAME_MAX_ATTEMPTS = 50;
+const RENAME_RETRY_DELAY_MS = 10;
+
+function renameWithRetry(from, to, options = {}) {
+  const fileSystem = options.fs || fs;
+  const platform = options.platform || process.platform;
+  const sleep = options.sleep || defaultSleep;
+  const maxAttempts = options.maxAttempts ||
+    (platform === 'win32' ? RENAME_MAX_ATTEMPTS : 1);
+  const delay = Number.isFinite(options.delayMs) ? options.delayMs : RENAME_RETRY_DELAY_MS;
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      fileSystem.renameSync(from, to);
+      return;
+    } catch (error) {
+      lastError = error;
+      const retryable = platform === 'win32' && WINDOWS_TRANSIENT_CODES.has(error && error.code);
+      if (!retryable || attempt === maxAttempts) break;
+      sleep(delay);
+    }
+  }
+  throw lastError;
+}
+
+module.exports = { replaceFileWithRetry, renameWithRetry, WINDOWS_TRANSIENT_CODES };
