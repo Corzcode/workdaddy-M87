@@ -8,6 +8,7 @@ const crypto = require('node:crypto');
 const { StringDecoder } = require('node:string_decoder');
 const { Readable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
+const { WINDOWS_TRANSIENT_CODES } = require('./atomic-file-write.js');
 const identityKeys = new Set(['sessionId', 'conversationId', 'ownerConversationId', 'session_id', 'conversation_id']);
 const SKIP_LOCAL_DIR = /^workspace\/sessions\/[^/]+\/(?:modify_backup|\.modify_backup_meta)$/;
 const SYNC_BACKUP_DIR = /^sync-[A-Za-z0-9_-]+$/;
@@ -40,6 +41,21 @@ function hashWorkerTimeoutMs(size) {
   const timeout = HASH_WORKER_BASE_TIMEOUT_MS +
     Math.ceil(bytes / (1024 * 1024)) * HASH_WORKER_PER_MB_TIMEOUT_MS;
   return Math.min(HASH_WORKER_MAX_TIMEOUT_MS, timeout);
+}
+
+// Windows 上杀软、索引器会短暂占用已暂存的文件，裸 rename 会偶发 EPERM/EBUSY。
+// 这里是 async 上下文，用 setTimeout 退避重试，避免阻塞 daemon 事件循环。
+async function renameWithRetryAsync(from, to, attempts = 50, delayMs = 10) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      const retryable = process.platform === 'win32' && WINDOWS_TRANSIENT_CODES.has(error && error.code);
+      if (!retryable || attempt >= attempts) throw error;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
 }
 
 // Marks a worker unusable exactly once, rejects only its own pending tasks and
@@ -1035,7 +1051,7 @@ async function applySnapshot(source, target, options) {
           fs.writeFileSync(staged, change.bytes, { mode: change.mode || 0o600, flag: 'wx' });
           if (digest(fs.readFileSync(staged)) !== digest(change.bytes)) throw Error('会话文件校验失败');
           fs.utimesSync(staged, new Date(change.mtimeMs), new Date(change.mtimeMs));
-          fs.renameSync(staged, file);
+          await renameWithRetryAsync(staged, file);
           if (change.bytes !== null) onProgress({ bytes: change.bytes.length, relative: change.relative });
         } finally { if (fs.existsSync(staged)) fs.unlinkSync(staged); }
       }

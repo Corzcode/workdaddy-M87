@@ -254,12 +254,17 @@ function findSessionFile(dataDir, sessionId) {
   } catch (_) {
     return null;
   }
+  let found = null;
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
     const file = path.join(projects, entry.name, `${sessionId}.jsonl`);
-    if (fs.existsSync(file)) return file;
+    if (!fs.existsSync(file)) continue;
+    // 多个项目目录同时存在同名会话文件时无法判断哪一份是正文；宁可报找不到，
+    // 也不能随手取第一个把错误的历史复制成分支。
+    if (found) return null;
+    found = file;
   }
-  return null;
+  return found;
 }
 
 function readRecordsFile(file) {

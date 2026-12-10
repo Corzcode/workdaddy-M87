@@ -14,15 +14,51 @@ const MAX_SESSION_ID_LENGTH = 200;
 // 会误以为会话被删光。这里把「宿主还没生成库」单独标出来，交给上层
 // 翻译成空态提示。
 const DB_OPEN_FAILURE = /unable to open database file|SQLITE_CANTOPEN|unable to open the database file/i;
+// 客户端 checkpoint / 迁移 / 杀软扫描期间，读查询可能拿到 SQLITE_BUSY（busy_timeout
+// 用尽）或 SQLITE_IOERR。它们和“打不开”一样属于瞬时读故障，必须走同一套重试与
+// 503 语义；否则会退化成 500，前端把已渲染的会话列表换成“加载失败”。
+const DB_TRANSIENT_FAILURE = /database is locked|database table is locked|SQLITE_BUSY|disk i\/o error|SQLITE_IOERR/i;
+// 损坏不是瞬时错误，重试没有意义；但也不能伪装成“没有会话”或普通 500，
+// 仍按“库不可读”提示用户保留列表并走恢复流程。
+const DB_CORRUPT_FAILURE = /file is not a database|database disk image is malformed|SQLITE_CORRUPT|SQLITE_NOTADB/i;
 const SESSION_DB_MISSING = 'SESSION_DB_MISSING';
 const SESSION_DB_UNREADABLE = 'SESSION_DB_UNREADABLE';
+// 客户端 checkpoint / 迁移 / 杀软扫描会让库在几百毫秒内读不到。只读查询先
+// 重试几次，别把一次瞬时故障直接暴露成“缺少数据库”。
+const READ_RETRY_DELAYS_MS = [50, 150, 400];
+// 只读连接默认 busy_timeout=0，客户端正在写库时读会立刻 SQLITE_BUSY。
+// node:sqlite 是同步驱动，等待期间会阻塞 daemon 事件循环，因此只给较短窗口。
+const READ_BUSY_TIMEOUT_MS = 2000;
+
+function wait(ms) {
+  return new Promise((resolve) => { setTimeout(resolve, ms); });
+}
+
+/**
+ * stat 失败的 errno 只有 ENOENT/ENOTDIR 才等于“宿主还没生成库”。
+ * EACCES/EPERM/EBUSY/EMFILE 等都是“读不到”：当成 missing 会让面板把一次
+ * 故障渲染成“没有会话”的空态，真实原因被彻底掩盖。
+ */
+function classifyStatError(code) {
+  return code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'unreadable';
+}
+
+/**
+ * 库文件此刻的真实状态，并带回 stat 的 errno。
+ * file=普通文件、blocked=路径被目录/其它文件占用、missing=确实不存在、
+ * unreadable=stat 本身失败但不是“不存在”。
+ */
+function probeDbPath(dbPath) {
+  try {
+    return { state: fs.statSync(dbPath).isFile() ? 'file' : 'blocked', errno: '' };
+  } catch (error) {
+    const code = String(error && error.code || '');
+    return { state: classifyStatError(code), errno: code };
+  }
+}
 
 function dbPathState(dbPath) {
-  try {
-    return fs.statSync(dbPath).isFile() ? 'file' : 'blocked';
-  } catch (_) {
-    return 'missing';
-  }
+  return probeDbPath(dbPath).state;
 }
 
 /** 写操作（run/transaction）允许自建目录：新建用户的库目录可能还没被创建。 */
@@ -36,21 +72,32 @@ function ensureDbDirectory(dbPath) {
  * - 库存在但打不开 → SESSION_DB_UNREADABLE（提示占用/权限）
  * - 其余（SQL 语法、缺表等）保持原文案，不掩盖真实缺陷
  */
-function translateDbError(error, dbPath, action) {
+function translateDbError(error, dbPath, action, options = {}) {
   const message = String(error && error.message || error || '');
-  if (DB_OPEN_FAILURE.test(message)) {
-    const state = dbPathState(dbPath);
-    if (state === 'missing') {
+  const corrupt = DB_CORRUPT_FAILURE.test(message);
+  if (DB_OPEN_FAILURE.test(message) || corrupt ||
+      (options.transientUnreadable === true && DB_TRANSIENT_FAILURE.test(message))) {
+    const probe = probeDbPath(dbPath);
+    if (probe.state === 'missing') {
       const missing = new Error(`会话数据库尚未生成：${dbPath}`);
       missing.code = SESSION_DB_MISSING;
       missing.dbPath = dbPath;
       return missing;
     }
-    const blocked = new Error(state === 'blocked'
-      ? `会话数据库路径被其他文件或目录占用：${dbPath}`
-      : `会话数据库无法打开：${dbPath}（文件被其他程序占用或没有读取权限）`);
+    const detail = probe.state === 'blocked'
+      ? '路径被其他文件或目录占用'
+      : probe.state === 'unreadable'
+        ? `无法读取（${probe.errno || '未知系统错误'}）`
+        : '文件被其他程序占用或没有读取权限';
+    const blocked = new Error(`会话数据库无法打开：${dbPath}（${detail}）`);
     blocked.code = SESSION_DB_UNREADABLE;
     blocked.dbPath = dbPath;
+    // 路径被目录/其它文件占用、库文件损坏都是确定性状态，重试只会白等。
+    blocked.retryable = !corrupt && probe.state !== 'blocked';
+    // 保留 stat 的 errno（EACCES/EPERM/EBUSY 等）与原始错误码，排障时不能丢。
+    blocked.errno = probe.errno;
+    blocked.causeCode = String(error && error.code || '');
+    blocked.causeMessage = message;
     return blocked;
   }
   return new Error(`sqlite ${action}失败: ${message}`);
@@ -440,8 +487,13 @@ function runCli(command, args, input) {
 }
 
 function createSessionDb(options = {}) {
-  const dbPath = String(options.dbPath || '');
-  if (!dbPath) throw new Error('缺少 sqlite 数据库路径');
+  // dbPath 既支持固定字符串，也支持函数：宿主数据目录可能在运行期间被迁移，
+  // daemon 需要在每次查询时取最新路径，而不是永远绑定启动时的值。
+  const dbPathOption = options.dbPath;
+  const resolveDbPath = typeof dbPathOption === 'function'
+    ? () => String(dbPathOption() || '')
+    : () => String(dbPathOption || '');
+  if (!resolveDbPath()) throw new Error('缺少 sqlite 数据库路径');
   const sqliteModule = options.disableNodeSqlite
     ? null
     : (Object.prototype.hasOwnProperty.call(options, 'nodeSqlite') ? options.nodeSqlite : loadNodeSqlite());
@@ -452,17 +504,29 @@ function createSessionDb(options = {}) {
       backend: 'node:sqlite',
       async all(sql, params = []) {
         const values = normalizeParameters(sql, params);
-        let db;
-        try {
-          db = new sqliteModule.DatabaseSync(dbPath, { readOnly: true });
-          return db.prepare(sql).all(...values).map((row) => Object.fromEntries(Object.entries(row)));
-        } catch (error) {
-          throw translateDbError(error, dbPath, '查询');
-        } finally {
-          if (db) { try { db.close(); } catch (_) {} }
+        const retryDelays = Array.isArray(options.readRetryDelaysMs) ? options.readRetryDelaysMs : READ_RETRY_DELAYS_MS;
+        for (let attempt = 0; ; attempt += 1) {
+          // 每次重试都重新解析路径：宿主数据目录可能在查询之间被迁移。
+          const dbPath = resolveDbPath();
+          let db;
+          try {
+            db = new sqliteModule.DatabaseSync(dbPath, { readOnly: true });
+            try { db.exec(`PRAGMA busy_timeout = ${READ_BUSY_TIMEOUT_MS}`); } catch (_) {}
+            return db.prepare(sql).all(...values).map((row) => Object.fromEntries(Object.entries(row)));
+          } catch (error) {
+            const translated = translateDbError(error, dbPath, '查询', { transientUnreadable: true });
+            // 库存在、只是这一瞬间打不开（客户端 checkpoint / 迁移）才重试；
+            // 真·缺库/路径被占用/库损坏要立刻返回，不能让面板每次轮询都白等。
+            if (translated.code !== SESSION_DB_UNREADABLE || translated.retryable === false ||
+                attempt >= retryDelays.length) throw translated;
+            await wait(retryDelays[attempt]);
+          } finally {
+            if (db) { try { db.close(); } catch (_) {} }
+          }
         }
       },
       async run(sql, params = []) {
+        const dbPath = resolveDbPath();
         const values = normalizeParameters(sql, params);
         ensureDbDirectory(dbPath);
         let db;
@@ -477,6 +541,7 @@ function createSessionDb(options = {}) {
         }
       },
       async transaction(statements) {
+        const dbPath = resolveDbPath();
         const preparedStatements = normalizeTransactionStatements(statements);
         ensureDbDirectory(dbPath);
         let db;
@@ -505,10 +570,12 @@ function createSessionDb(options = {}) {
   return {
     backend: 'sqlite3-cli',
     async all(sql, params = []) {
+      const dbPath = resolveDbPath();
       const compiled = bindCliSql(sql, params);
       let stdout;
       try {
-        stdout = await runCli(sqliteCommand, ['-readonly', '-json', dbPath], `${compiled}\n`);
+        // CLI 回退同样要给锁等待窗口；否则客户端写库时读查询会立刻 SQLITE_BUSY。
+        stdout = await runCli(sqliteCommand, ['-readonly', '-json', dbPath], `.timeout ${READ_BUSY_TIMEOUT_MS}\n${compiled}\n`);
       } catch (error) {
         throw translateDbError(error, dbPath, '查询');
       }
@@ -522,12 +589,14 @@ function createSessionDb(options = {}) {
       }
     },
     async run(sql, params = []) {
+      const dbPath = resolveDbPath();
       const compiled = bindCliSql(sql, params);
       ensureDbDirectory(dbPath);
       await runCli(sqliteCommand, [dbPath], `${compiled}\n`);
       return { changes: null, lastInsertRowid: null };
     },
     async transaction(statements) {
+      const dbPath = resolveDbPath();
       const preparedStatements = normalizeTransactionStatements(statements);
       ensureDbDirectory(dbPath);
       const sql = preparedStatements.map((statement) => {
@@ -542,9 +611,13 @@ function createSessionDb(options = {}) {
 
 module.exports = {
   bindCliSql,
+  classifyStatError,
   createSessionDb,
   normalizeSessionIdBatch,
   parameterCount,
+  dbPathState,
+  probeDbPath,
+  translateDbError,
   SESSION_DB_MISSING,
   SESSION_DB_UNREADABLE,
 };

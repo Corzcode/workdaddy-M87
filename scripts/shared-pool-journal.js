@@ -12,6 +12,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { renameWithRetry } = require('./atomic-file-write.js');
 
 const JOURNAL_FILE_NAME = 'shared-pool-journal.json';
 const CORRUPT_PREFIX = 'shared-pool-journal.corrupt-';
@@ -92,13 +93,35 @@ function writeJournal(appDataDir, journal) {
   const target = journalPath(appDataDir);
   fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
   const temp = target + '.tmp-' + process.pid + '-' + crypto.randomBytes(6).toString('hex');
-  fs.writeFileSync(temp, JSON.stringify(journal, null, 2), { mode: 0o600, flag: 'wx' });
-  try { fs.chmodSync(temp, 0o600); } catch (_) {}
+  const payload = JSON.stringify(journal, null, 2);
   try {
-    fs.renameSync(temp, target);
+    let fd = null;
+    try {
+      fd = fs.openSync(temp, 'wx', 0o600);
+      fs.writeFileSync(fd, payload, 'utf8');
+      try { fs.fchmodSync(fd, 0o600); } catch (_) {}
+      // rename 前必须把内容刷到磁盘：否则断电后可能留下「文件已就位、内容为空」
+      // 的 journal，下一次启动会把「状态未知」误判成「没有未完成的操作」。
+      fs.fsyncSync(fd);
+    } finally {
+      if (fd !== null) { try { fs.closeSync(fd); } catch (_) {} }
+    }
+    renameWithRetry(temp, target);
   } catch (error) {
+    // open/write/fsync/rename 任一阶段失败都要清掉半成品临时文件。
     try { fs.rmSync(temp, { force: true }); } catch (_) {}
     throw error;
+  }
+  // 目录项本身也要落盘，rename 才真正持久。Windows 不允许以目录为文件打开，
+  // 失败一律忽略；journal 格式保持不变。
+  let dirFd = null;
+  try {
+    dirFd = fs.openSync(path.dirname(target), 'r');
+    fs.fsyncSync(dirFd);
+  } catch (_) {
+    // 尽力而为：目录 fsync 失败不影响已经写入的 journal。
+  } finally {
+    if (dirFd !== null) { try { fs.closeSync(dirFd); } catch (_) {} }
   }
   return journal;
 }
@@ -233,7 +256,7 @@ function quarantineCorruptJournal(appDataDir, target) {
     path.dirname(target),
     CORRUPT_PREFIX + Date.now() + '-' + crypto.randomBytes(4).toString('hex') + '.json'
   );
-  try { fs.renameSync(target, corrupt); }
+  try { renameWithRetry(target, corrupt); }
   catch (_) { return ''; }
   return corrupt;
 }

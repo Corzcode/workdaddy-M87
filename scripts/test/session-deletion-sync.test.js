@@ -124,6 +124,177 @@ test('删除是唯一的同步语义：面板删除只接受 lineage 范围，�
   assert.ok(restore, '恢复接口必须按 lineage 解除同步排除');
 });
 
+// 把 /api/sessions/purge-deleted 的处理器原样放进沙箱，配合真实 lib 的 lineage
+// 展开与删除登记，验证账号校验、跨账号级联与 allAccounts 显式放行。
+function purgeSandbox(dataDir, overrides = {}) {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'daemon.js'), 'utf8').replace(/\r\n/g, '\n');
+  const start = source.indexOf("if (req.method === 'POST' && p === '/api/sessions/purge-deleted') {");
+  const end = source.indexOf("\n  }\n  // 恢复会话", start);
+  assert.ok(start > 0 && end > start, 'purge-deleted 处理器必须可定位');
+  const block = source.slice(start, end + 4);
+  const db = { softDeleted: [], live: [] };
+  const runs = [];
+  const responses = [];
+  const logs = [];
+  const sandbox = {
+    DATA_DIR: dataDir,
+    db,
+    runs,
+    responses,
+    logs,
+    log: (line) => logs.push(line),
+    sqlPlaceholders: (values) => values.map(() => '?').join(','),
+    isValidSessionId: (id) => /^[A-Za-z0-9_-]{1,128}$/.test(String(id || '')),
+    assertSessionAccountIdentity: (uid) => {
+      if (String(uid || '') === 'uid-amb') {
+        const error = new Error('无法可靠区分会话归属');
+        error.code = 'WBS_AMBIGUOUS_SESSION_ACCOUNT';
+        throw error;
+      }
+      return uid;
+    },
+    assertAccountSwitchIdle: async () => () => {},
+    sqliteQuery: async (sql, params) => {
+      if (sql.includes('deleted_at IS NOT NULL')) {
+        const list = db.softDeleted.slice();
+        if (sql.includes('user_id = ?')) return list.filter((row) => row.user_id === params[0]);
+        return list;
+      }
+      if (sql.includes('id IN (')) {
+        const wanted = new Set(params || []);
+        return db.softDeleted.concat(db.live).filter((row) => wanted.has(row.id));
+      }
+      return [];
+    },
+    sqliteRun: async (sql, params) => {
+      runs.push({ sql, params });
+      if (sql.includes('DELETE FROM sessions')) {
+        const wanted = new Set(params || []);
+        db.softDeleted = db.softDeleted.filter((row) => !wanted.has(row.id));
+        db.live = db.live.filter((row) => !wanted.has(row.id));
+      }
+    },
+    codeBuddyFiles: null,
+    deleteSessionFiles: () => 0,
+    invalidateSessionSize: () => {},
+    refreshWorkBuddySessionList: async () => {},
+    SESSION_SEARCH: { initialize: async () => {}, removeSession: () => {} },
+    currentAccount: () => ({ uid: 'uid-a' }),
+    collectLineageMembersForDelete: lib.collectLineageMembersForDelete,
+    recordSessionDeletion: lib.recordSessionDeletion,
+    json: (res, code, obj) => { responses.push({ code, obj }); res.code = code; res.body = obj; },
+  };
+  Object.assign(sandbox, overrides);
+  vm.createContext(sandbox);
+  vm.runInContext(
+    'this.handlePurge = function (req, res, p, readBody) {' + block + '\n};',
+    sandbox
+  );
+  return sandbox;
+}
+
+function runPurge(sandbox, body) {
+  const res = {};
+  return sandbox.handlePurge(
+    { method: 'POST' },
+    res,
+    '/api/sessions/purge-deleted',
+    async () => body
+  ).then(() => sandbox.responses[sandbox.responses.length - 1]);
+}
+
+test('清理已删除：账号未知时默认拒绝，必须显式 allAccounts', async (t) => {
+  const dataDir = temporaryDataDir(t);
+  const sandbox = purgeSandbox(dataDir);
+  sandbox.db.softDeleted = [{ id: 'sess-a', user_id: 'uid-a' }];
+
+  const refused = await runPurge(sandbox, {});
+  assert.equal(refused.code, 409);
+  assert.match(refused.obj.error, /账号未识别，请先登录或显式选择全部账号/);
+  assert.equal(sandbox.runs.length, 0, '拒绝时不能删除任何行');
+
+  const allowed = await runPurge(sandbox, { allAccounts: true });
+  assert.equal(allowed.code, 200);
+  assert.equal(allowed.obj.purged, 1);
+});
+
+test('清理已删除：跨账号 lineage 副本一起清除，并给所有成员写排除', async (t) => {
+  const dataDir = temporaryDataDir(t);
+  const sandbox = purgeSandbox(dataDir);
+  sandbox.db.softDeleted = [{ id: 'sess-a', user_id: 'uid-a' }];
+  // 账号 B 的副本是活行，但清理即同步，必须一起删除。
+  sandbox.db.live = [{ id: 'sess-b', user_id: 'uid-b' }];
+
+  const result = await runPurge(sandbox, { uid: 'uid-a' });
+  assert.equal(result.code, 200);
+  assert.equal(result.obj.purged, 2);
+  assert.equal(result.obj.cascaded, 1);
+  assert.deepEqual(sandbox.db.live, [], '其它账号的活副本必须被清掉');
+  assert.equal(sandbox.db.softDeleted.length, 0);
+
+  // 清理后切号不复活：两个账号都在排除名单里。
+  assert.equal(lib.isAutoCopyTargetExcluded(dataDir, 'lineage-shared', 'uid-a'), true);
+  assert.equal(lib.isAutoCopyTargetExcluded(dataDir, 'lineage-shared', 'uid-b'), true);
+  // 恢复入口仍然可用：同源成员关系没有被删除。
+  assert.equal(readLineage(dataDir).members.length, 2);
+});
+
+test('清理已删除：账号归属有歧义时返回 409 且不删除', async (t) => {
+  const dataDir = temporaryDataDir(t);
+  const sandbox = purgeSandbox(dataDir);
+  sandbox.db.softDeleted = [{ id: 'sess-a', user_id: 'uid-amb' }];
+
+  const result = await runPurge(sandbox, { allAccounts: true });
+  assert.equal(result.code, 409);
+  assert.match(result.obj.error, /无法可靠区分会话归属/);
+  assert.equal(sandbox.runs.length, 0);
+});
+
+test('清理已删除：空 user_id 行计入 skipped，截断时给出 hasMore', async (t) => {
+  const dataDir = temporaryDataDir(t);
+  const sandbox = purgeSandbox(dataDir, {
+    collectLineageMembersForDelete: (dir, ids) => ids.map((id) => ({ uid: '', id })),
+    recordSessionDeletion: () => 0,
+  });
+  sandbox.db.softDeleted = [
+    { id: 'sess-empty', user_id: '' },
+    { id: 'sess-blank', user_id: '   ' },
+    { id: 'sess-ok', user_id: 'uid-a' },
+  ];
+  const result = await runPurge(sandbox, { allAccounts: true });
+  assert.equal(result.code, 200);
+  assert.equal(result.obj.skipped, 2, '空 user_id 不能静默丢弃，必须计入 skipped');
+  assert.equal(result.obj.hasMore, false);
+  assert.equal(result.obj.purged, 1);
+  assert.match(sandbox.logs.join('\n'), /skipped=2 hasMore=false/);
+
+  // 超过 5000 行时只处理 5000 行，并明确告知还有剩余。
+  const many = purgeSandbox(temporaryDataDir(t), {
+    collectLineageMembersForDelete: (dir, ids) => ids.map((id) => ({ uid: '', id })),
+    recordSessionDeletion: () => 0,
+  });
+  many.db.softDeleted = Array.from({ length: 5001 }, (_, index) => ({ id: 'sess-' + index, user_id: 'uid-a' }));
+  const truncated = await runPurge(many, { uid: 'uid-a' });
+  assert.equal(truncated.code, 200);
+  assert.equal(truncated.obj.hasMore, true, 'LIMIT 截断必须让调用方知道还有剩余');
+  assert.equal(truncated.obj.skipped, 0);
+  assert.equal(truncated.obj.purged, 5000);
+  assert.match(many.logs.join('\n'), /hasMore=true/);
+});
+
+test('显式清理选项会把 lineage 全部成员写进排除，其它调用方语义不变', (t) => {
+  const dataDir = temporaryDataDir(t);
+  lib.recordSessionDeletion(dataDir, [{ id: 'sess-a', user_id: 'uid-a' }], {
+    preserveMembers: true,
+    excludeLineageMembers: true,
+  });
+  assert.deepEqual(readLineage(dataDir).excludedUids.sort(), ['uid-a', 'uid-b']);
+
+  const otherDir = temporaryDataDir(t);
+  lib.recordSessionDeletion(otherDir, [{ id: 'sess-a', user_id: 'uid-a' }], { preserveMembers: true });
+  assert.deepEqual(readLineage(otherDir).excludedUids, ['uid-a'], '普通删除仍只排除本行账号');
+});
+
 test('恢复可以按 lineage 一次解除全部账号的排除', (t) => {
   const dataDir = temporaryDataDir(t);
   lib.recordSessionDeletion(dataDir, [
@@ -151,6 +322,7 @@ function reconcileSandbox() {
     deletedIds: [],
     recorded: [],
     cleared: [],
+    ran: [],
   };
   vm.createContext(sandbox);
   vm.runInContext(source.slice(start, end) + '\nthis.reconcile = reconcileOfficialSessionDeletions;', sandbox);
@@ -243,7 +415,7 @@ test('某个账号恢复了会话，按 lineage 解除全部排除', async () =>
   assert.equal(sandbox.cleared[0].options.lineageWide, true);
 });
 
-test('已登记过的删除不重复写盘，但仍会收掉残留的活副本', async () => {
+test('已登记排除的副本重新出现视为手动恢复：不再次级联删除，并解除删除标记', async () => {
   const sandbox = reconcileSandbox();
   const config = {
     allSessions: true,
@@ -259,25 +431,27 @@ test('已登记过的删除不重复写盘，但仍会收掉残留的活副本',
     copies: {},
   };
   sandbox.readAutoCopyConfig = () => config;
-  // 上一次级联在删文件阶段失败：uid-b 的活副本还在。
-  let removed = false;
   sandbox.sqliteQuery = async (sql) => {
     if (sql.includes('deleted_at IS NOT NULL')) return [{ id: 'sess-a', user_id: 'uid-a' }];
-    return removed ? [] : [{ id: 'sess-b', user_id: 'uid-b' }];
+    // uid-b 的副本被用户手动恢复：仍是活行，且账号在排除名单里。
+    return [{ id: 'sess-b', user_id: 'uid-b' }];
   };
-  sandbox.deleteSessionCopies = async (ids) => {
-    sandbox.deletedIds.push(...ids);
-    removed = true;
-    return { deleted: ids.length, filesRemoved: 0, rulesRemoved: 0 };
-  };
+  sandbox.sqliteRun = async (sql, params) => { sandbox.ran.push({ sql, params }); };
+  sandbox.deleteSessionCopies = async () => { throw new Error('已恢复的副本不能再被硬删'); };
   sandbox.recordSessionDeletion = () => { throw new Error('已登记过，不应重复写盘'); };
-  sandbox.clearAutoCopyDeletionExclusions = () => { throw new Error('不应解除'); };
+  sandbox.clearAutoCopyDeletionExclusions = (dataDir, rows, options) => {
+    sandbox.cleared.push({ rows, options });
+    return rows.length;
+  };
 
   const result = await sandbox.reconcile();
-  // 沙箱返回的是另一个 realm 的对象，逐字段断言即可。
-  assert.deepEqual(sandbox.deletedIds, ['sess-b']);
-  assert.equal(result.deleted, 1);
-  assert.equal(result.cleared, 0);
+  assert.equal(result.deleted, 0, '手动恢复的副本不能被下一次核对再次删除');
+  assert.equal(result.cleared, 1);
+  assert.deepEqual(Array.from(sandbox.cleared[0].rows, (row) => row.id), ['sess-b']);
+  assert.equal(sandbox.cleared[0].options.lineageWide, true);
+  // 触发账号的软删行也要同步恢复，否则下一次核对仍会按官方删除级联。
+  assert.match(sandbox.ran[0].sql, /UPDATE sessions SET deleted_at = NULL/);
+  assert.deepEqual(Array.from(sandbox.ran[0].params.slice(1)).sort(), ['sess-a', 'sess-b']);
 });
 
 // 面板侧：删除与新增同为「同步」语义，因此不再有「只删本账号 / 删除所有账号同步
@@ -301,7 +475,7 @@ test('面板删除只剩一种语义：同步删除所有账号的副本，且�
   assert.match(source, /if \(!confirmed\) \{ showFinalWarning\(\); return; \}/, '第一次点击只能进第二级');
   assert.match(source, /删除后无法恢复。/);
   assert.match(source, /其它账号里的同源会话、消息文件和本地缓存会一起删除，之后的同步也不会重新生成。/);
-  assert.match(source, /如果还要保留其中任一会话，请点「取消」。/);
+  assert.match(source, /如果还要保留其中任一会话，请点取消。/);
   assert.match(source, /okBtn\.classList\.add\('wbs-modal-danger'\)/, '第二级必须换成红色危险按钮');
   assert.match(source, /armTimer = setTimeout\(function \(\) \{[\s\S]*?\}, 700\);/, '第二级按钮要有冷却，避免连点跳过');
   // 删除按钮的说明要写明会同步删除其他账号的副本。
@@ -317,7 +491,7 @@ test('删除确认的每条文案都有英文翻译，两级提示都走 t()', (
     '再次确认永久删除',
     '删除后无法恢复。',
     '其它账号里的同源会话、消息文件和本地缓存会一起删除，之后的同步也不会重新生成。',
-    '如果还要保留其中任一会话，请点「取消」。',
+    '如果还要保留其中任一会话，请点取消。',
     '继续确认',
     '永久删除',
     '删除中…',
@@ -330,7 +504,7 @@ test('删除确认的每条文案都有英文翻译，两级提示都走 t()', (
   assert.match(modal, /tr\('将删除 ' \+ previewTotal \+ ' 个会话，涉及 ' \+ previewAccounts \+ ' 个账号。'\)/);
   assert.match(modal, /tr\('删除后无法恢复。'\)/);
   assert.match(modal, /tr\('其它账号里的同源会话、消息文件和本地缓存会一起删除，之后的同步也不会重新生成。'\)/);
-  assert.match(modal, /tr\('如果还要保留其中任一会话，请点「取消」。'\)/);
+  assert.match(modal, /tr\('如果还要保留其中任一会话，请点取消。'\)/);
 });
 // 静态断言抓不到作用域错误：openDeleteModal 曾误用 IDE 模式里的 t()，实际点击时
 // 直接 ReferenceError，表现就是「点删除毫无反应」。这里把函数原样放进沙箱，用
@@ -397,7 +571,7 @@ test('删除弹窗在真实作用域里可以打开、进入第二级并提交',
   assert.equal(els.title.textContent, '再次确认永久删除');
   assert.match(els.body.innerHTML, /删除后无法恢复。/);
   assert.match(els.body.innerHTML, /其它账号里的同源会话、消息文件和本地缓存会一起删除/);
-  assert.match(els.body.innerHTML, /请点「取消」/);
+  assert.match(els.body.innerHTML, /请点取消/);
   assert.equal(els.ok.classList.contains('wbs-modal-danger'), true, '第二级必须是红色危险按钮');
   assert.equal(els.ok.disabled, true, '进入第二级后要先禁用，防连点');
   assert.equal(calls.filter((call) => call.apiPath === '/api/sessions/delete').length, 1, '第一级只做预览');

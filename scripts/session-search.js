@@ -456,12 +456,24 @@ function createSessionSearch(options = {}) {
     if (!validSessionId(sessionId)) return { indexed: false, reason: 'invalid-id' };
     // force 表示显式重建，可覆盖删除墓碑；普通增量索引仍必须尊重删除。
     if (indexOptions.force) removedIds.delete(sessionId);
-    if (!indexOptions.force && removedIds.has(sessionId)) return { indexed: false, reason: 'removed' };
 
     let session = sessionCache.get(sessionId) || null;
+    let sessionsLoaded = false;
+    // 遇到墓碑先确认会话是否真实存在：会话恢复后必须清除墓碑并正常索引，
+    // 不能因为旧墓碑一直跳过它。
+    if (!indexOptions.force && removedIds.has(sessionId)) {
+      const sessions = await loadSessions();
+      if (!sessions) return { indexed: false, reason: 'list-unavailable' };
+      cacheSessions(sessions);
+      totalSessions = sessions.length;
+      sessionsLoaded = true;
+      session = sessionCache.get(sessionId) || null;
+      if (!session) return { indexed: false, reason: 'removed' };
+      removedIds.delete(sessionId);
+    }
     // 标题、账号归属、工作区都可能在没有改动消息文件的情况下变化。
     // 增量索引必须重新读取会话元数据，否则会一直使用首次缓存里的旧标题/旧账号。
-    if (!session || indexOptions.refreshMetadata !== false) {
+    if (!session || (indexOptions.refreshMetadata !== false && !sessionsLoaded)) {
       const sessions = await loadSessions();
       if (!sessions) return { indexed: false, reason: 'list-unavailable' };
       cacheSessions(sessions);
@@ -522,19 +534,20 @@ function createSessionSearch(options = {}) {
     return ok ? { indexed: true, reason: 'indexed' } : { indexed: false, reason: 'write-failed' };
   }
 
-  async function start() {
-    if (closed) return status();
+  function start() {
+    if (closed) return Promise.resolve(status());
     // One full scan per process. A scheduled incremental index may have opened
     // the database already, so "initialized" alone cannot prove a full scan ran.
-    if (started) return startPromise || status();
-    started = true;
-    // Publish "building" synchronously so an immediate search request reports
-    // index construction instead of an empty, seemingly complete index.
-    if (state !== 'degraded') state = 'building';
-    await initialize();
-    if (!db) return status();
+    if (started) return startPromise || Promise.resolve(status());
+    // 先同步创建并保存初始化 Promise，再标记 started：并发 start()/reindex()
+    // 必须复用同一次全量扫描，不能各自再扫一遍。
+    const build = (async () => {
+      // Publish "building" synchronously so an immediate search request reports
+      // index construction instead of an empty, seemingly complete index.
+      if (state !== 'degraded') state = 'building';
+      await initialize();
+      if (!db) return status();
 
-    startPromise = (async () => {
       const startedAt = Date.now();
       let failures = 0;
       const sessions = await loadSessions();
@@ -543,6 +556,8 @@ function createSessionSearch(options = {}) {
         safeLog('全量索引中止：读取会话列表失败，保留现有索引');
         // 允许后续搜索/手动重建再次触发全量扫描。
         started = false;
+        // 不能在 building 状态直接返回：没有新的触发点时前端会一直显示“构建中”。
+        if (!closed && db && state !== 'degraded') state = 'ready';
         return status();
       }
       cacheSessions(sessions);
@@ -575,7 +590,9 @@ function createSessionSearch(options = {}) {
       }
       return status();
     })();
-    return startPromise;
+    startPromise = build;
+    started = true;
+    return build;
   }
 
   // 定时校正/手动重建：以当前会话列表为准全量对齐索引。
@@ -722,6 +739,12 @@ function createSessionSearch(options = {}) {
     if (typeof timer.unref === 'function') timer.unref();
     pendingTimers.set(sessionId, timer);
     return true;
+  }
+
+  // 会话恢复后清除删除墓碑，允许后续增量索引立即重建文档。
+  function clearRemoved(sessionId) {
+    if (!validSessionId(sessionId)) return false;
+    return removedIds.delete(sessionId);
   }
 
   function removeSession(sessionId) {
@@ -915,6 +938,7 @@ function createSessionSearch(options = {}) {
     reindex,
     scheduleSession,
     removeSession,
+    clearRemoved,
     adoptOwner,
     indexSessionNow,
     search,

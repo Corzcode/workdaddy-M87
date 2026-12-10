@@ -13,6 +13,28 @@ const MAGIC = Buffer.from('WDS4\r\n\x1a\n');
 const HEADER_SIZE = 52;
 const MAX_METADATA = 1024 * 1024;
 const MAX_FILES = 20000;
+// 二进制上传没有 content-length 时只能按累计字节限流；与 daemon 的会话导入
+// 256MB 上限一致，chunked 请求也必须在此中止。
+const MAX_SESSION_UPLOAD_BYTES = 256 * 1024 * 1024;
+// 上传体积是压缩后的 256MB；gzip 解压比可以很高，恶意归档能在解压阶段
+// 写满磁盘。按实际写出的附件字节设一个宽松上限，正常归档不受影响。
+const MAX_DECOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024;
+
+function sessionUploadTooLargeError(maxBytes) {
+  const error = new Error('会话归档超过 ' + Math.round(maxBytes / 1048576) + 'MB 上限');
+  error.code = 'SESSION_ARCHIVE_TOO_LARGE';
+  error.statusCode = 413;
+  return error;
+}
+
+async function* boundedUploadChunks(stream, maxBytes) {
+  let total = 0;
+  for await (const chunk of stream) {
+    total += chunk.length;
+    if (total > maxBytes) throw sessionUploadTooLargeError(maxBytes);
+    yield chunk;
+  }
+}
 
 function frame(value) {
   const data = Buffer.from(JSON.stringify(value));
@@ -140,6 +162,7 @@ async function readSessionTransfer(file, password, staging) {
     // Attach rejection immediately; the reader also surfaces the stream failure.
     pumping.catch(() => {});
     const reader = new ChunkReader(gunzip), sessions = [];
+    let extractedBytes = 0;
     try {
       const root = await reader.metadata();
       if (root.type !== 'archive' || root.version !== 4 || !Number.isInteger(root.count) || root.count < 1 || root.count > 100) throw new Error('会话归档元数据无效');
@@ -154,6 +177,13 @@ async function readSessionTransfer(file, password, staging) {
         for (let j = 0; j < meta.count; j++) {
           const entry = await reader.metadata();
           if (entry.type !== 'file' || !Number.isSafeInteger(entry.size) || entry.size < 0) throw new Error('会话归档包含无效附件');
+          extractedBytes += entry.size;
+          if (extractedBytes > MAX_DECOMPRESSED_BYTES) {
+            const error = new Error('会话归档解压后超过 2GB 上限，已中止导入');
+            error.code = 'SESSION_ARCHIVE_TOO_LARGE';
+            error.statusCode = 413;
+            throw error;
+          }
           const relative = remapSessionArchivePath(entry.path, id, id);
           if (paths.has(relative)) throw new Error('会话归档包含重复附件路径');
           paths.add(relative);
@@ -177,9 +207,18 @@ async function readSessionTransfer(file, password, staging) {
   }
 }
 
-async function receiveSessionUpload(input, directory) {
-  const reader = new ChunkReader(input);
-  const meta = await reader.metadata();
+async function receiveSessionUpload(input, directory, options = {}) {
+  const maxBytes = Number(options.maxBytes) > 0 ? Number(options.maxBytes) : MAX_SESSION_UPLOAD_BYTES;
+  const reader = new ChunkReader(Readable.from(boundedUploadChunks(input, maxBytes)));
+  let meta;
+  try {
+    meta = await reader.metadata();
+  } catch (error) {
+    if (error && error.code === 'SESSION_ARCHIVE_TOO_LARGE') {
+      try { input.destroy(); } catch (_) {}
+    }
+    throw error;
+  }
   requiredPassword(meta.password);
   if (meta.targetUid !== undefined && typeof meta.targetUid !== 'string') throw new Error('无效的账号归属');
   const file = path.join(directory, crypto.randomUUID() + '.wds');
@@ -188,6 +227,9 @@ async function receiveSessionUpload(input, directory) {
     return { file, password: meta.password, targetUid: meta.targetUid };
   } catch (error) {
     await fs.promises.rm(file, { force: true });
+    if (error && error.code === 'SESSION_ARCHIVE_TOO_LARGE') {
+      try { input.destroy(); } catch (_) {}
+    }
     throw error;
   }
 }
