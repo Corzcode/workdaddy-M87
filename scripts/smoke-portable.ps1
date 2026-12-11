@@ -235,9 +235,16 @@ foreach ($product in $products) {
         $node = Join-Path $appDir 'scripts\runtime\node\node.exe'
         $wsModule = Join-Path $appDir 'scripts/node_modules/ws'
         $result.panel = 'not-found'
+        # /api/inject 现在要求 token（无 Origin 也不例外），必须带当前实例的凭证。
+        $injectHeaders = @{}
+        $tokenFile = Join-Path $dataDir '.api-token'
+        if (Test-Path -LiteralPath $tokenFile) {
+          $token = Get-Content -LiteralPath $tokenFile -Raw -ErrorAction SilentlyContinue
+          if ($token) { $injectHeaders['X-WorkDaddy-Token'] = $token.Trim() }
+        }
         for ($attempt = 0; $attempt -lt 3; $attempt++) {
           try {
-            Invoke-WebRequest -Uri ("http://127.0.0.1:{0}/api/inject" -f $uiPort) -Method POST -UseBasicParsing -TimeoutSec 30 | Out-Null
+            Invoke-WebRequest -Uri ("http://127.0.0.1:{0}/api/inject" -f $uiPort) -Method POST -Headers $injectHeaders -UseBasicParsing -TimeoutSec 30 | Out-Null
           } catch {}
           if ((Test-Path -LiteralPath $node) -and (Test-Path -LiteralPath $wsModule)) {
             $output = & $node $cdpScript $cdpPort $wsModule 2>$null | Select-Object -Last 1

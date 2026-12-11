@@ -29,6 +29,8 @@ CN_UI_PORT=47832
 AI_UI_PORT=47833
 
 ZENITY="$(command -v zenity 2>/dev/null || true)"
+# 弹窗标题按渠道品牌显示：CodeDaddy 包直接带 profile 参数启动，不能继续沿用 WorkDaddy。
+LAUNCHER_BRAND="WorkDaddy"
 # 没有图形会话（SSH / 无 DISPLAY）时不能硬用 zenity，否则只会看到
 # "This option is not available" 这种莫名其妙的报错。退化为文本菜单。
 if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
@@ -101,14 +103,14 @@ run_action() {  # $1=标题  $2...=命令
       sleep 1
     done
   ) | "$ZENITY" --progress --pulse --no-cancel --auto-close \
-        --title="WorkDaddy" --text="$title…" --width=420 >/dev/null 2>&1
+        --title="$LAUNCHER_BRAND" --text="$title…" --width=420 >/dev/null 2>&1
   wait "$pid"
   return $?
 }
 
 show_result() {  # $1=成功标题  $2=正文
   if [ -n "$ZENITY" ]; then
-    "$ZENITY" --info --title="WorkDaddy" --width=460 --text="$1\n\n$2" >/dev/null 2>&1
+    "$ZENITY" --info --title="$LAUNCHER_BRAND" --width=460 --text="$1\n\n$2" >/dev/null 2>&1
   else
     printf '%s\n\n%s\n' "$1" "$2"
   fi
@@ -118,7 +120,7 @@ fail_result() {  # $1=标题
   local tail_log=""
   [ -n "$LAST_LOG" ] && [ -f "$LAST_LOG" ] && tail_log="$(tail -6 "$LAST_LOG" | tr '\n' '\v' | sed 's/\v/\n/g')"
   if [ -n "$ZENITY" ]; then
-    "$ZENITY" --error --title="WorkDaddy" --width=520 \
+    "$ZENITY" --error --title="$LAUNCHER_BRAND" --width=520 \
       --text="$1\n\n$tail_log" >/dev/null 2>&1
   else
     printf '%s\n%s\n' "$1" "$tail_log"
@@ -220,6 +222,11 @@ main_menu() {
 # 用法: bash scripts/launch-gui-linux.sh [cn|ai|both|services|info]
 #   不带参数 = 弹出选择框；带参数 = 直接执行对应动作（供独立桌面快捷方式使用）
 REQUEST="${1:-}"
+case "$REQUEST" in
+  codebuddy-cn) LAUNCHER_BRAND="CodeDaddy CN" ;;
+  codebuddy-intl) LAUNCHER_BRAND="CodeDaddy" ;;
+  workbuddy-ai) LAUNCHER_BRAND="WorkDaddy AI" ;;
+esac
 case "$REQUEST" in
   codebuddy-cn|codebuddy-intl)
     CODE_NAME="CodeBuddy"; [ "$REQUEST" = codebuddy-cn ] && CODE_NAME="CodeBuddy CN"

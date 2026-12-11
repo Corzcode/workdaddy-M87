@@ -18,7 +18,7 @@ Option Explicit
 ' 用法（由 daemon.js applyUpdate() 调用）：
 '   wscript.exe //nologo apply-update.vbs <apply-update.ps1> -SrcPackage <package> -AppDir <dir> -Port <port> -LogPath <log> -AttemptId <id> [-DeadlineAt <iso>]
 
-Dim shell, i, cmd
+Dim shell, i, cmd, argText, hasBadArgument
 Set shell = CreateObject("WScript.Shell")
 
 Function FindArgument(name)
@@ -41,6 +41,22 @@ Function JsonEscape(value)
   text = Replace(text, Chr(10), "\n")
   text = Replace(text, Chr(13), "\r")
   JsonEscape = text
+End Function
+
+' 【参数转义】daemon 传进来的包路径、安装目录、日志路径都可能含空格，理论上也可能含双引号。
+' CommandLineToArgvW 的规则是「引号内双写引号表示一个引号字符」，所以一律先双写引号再整体
+' 加引号，路径含空格/引号时不会破坏命令结构。CR/LF/TAB 无法在单行命令行里安全表达，会被
+' powershell.exe 拆成多个参数（即参数注入），遇到就直接拒绝执行并写失败回执。
+Function HasControlChar(value)
+  Dim text
+  text = CStr(value)
+  HasControlChar = (InStr(text, vbCr) > 0 Or InStr(text, vbLf) > 0 Or InStr(text, vbTab) > 0)
+End Function
+
+Function QuoteArgument(value)
+  Dim text
+  text = CStr(value)
+  QuoteArgument = """" & Replace(text, """", """""") & """"
 End Function
 
 Function IsoLocal(value)
@@ -148,10 +164,20 @@ Function WaitForScriptStart(attemptId, timeoutMs)
 End Function
 
 cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File "
+hasBadArgument = False
 For i = 0 To WScript.Arguments.Count - 1
-  cmd = cmd & " """ & WScript.Arguments(i) & """"
+  argText = WScript.Arguments(i)
+  If HasControlChar(argText) Then
+    hasBadArgument = True
+    Exit For
+  End If
+  cmd = cmd & " " & QuoteArgument(argText)
 Next
 If WScript.Arguments.Count = 0 Then WScript.Quit 1
+If hasBadArgument Then
+  WriteSpawnFailureReceipt 0, "更新启动参数包含换行或制表符等控制字符，已拒绝执行"
+  WScript.Quit 1
+End If
 
 ' 切走工作目录：daemon 以 <AppDir>\scripts 为 cwd 启动 wscript，子进程继承这个 cwd
 ' 会让安装目录一直「正在使用中」，便携版 Move-Item 直接失败（报目录被占用）。

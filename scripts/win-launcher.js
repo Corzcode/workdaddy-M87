@@ -58,11 +58,12 @@ if (process.platform === 'win32' && !process.argv.includes('--discover')) {
   }
 }
 const { captureMessage, captureException } = require('./sentry-report.js');
-const { getProfile, profileDataDir, isCodeBuddyBinary } = require('./profiles.js');
+const { getProfile, profileDataDir, isCodeBuddyBinary, PROFILES } = require('./profiles.js');
 const { isTargetForProfile } = require('./cdp-targets.js');
 const { replaceFileWithRetry } = require('./atomic-file-write.js');
 const { parseUiPortState, profileUiPortCandidates } = require('./ui-port.js');
 const { getClientLaunchArgs } = require('./client-launch-settings.js');
+const { getCodeBuddyLaunchWorkspaceArgs } = require('./codebuddy-launch-workspace.js');
 const { getWorkBuddyLaunchEnv } = require('./workbuddy-launch-env.js');
 const { runPendingClientTempCleanup } = require('./client-temp.js');
 
@@ -73,10 +74,18 @@ const HOST = '127.0.0.1';
 const PROFILE_ID = process.env.WBSWITCH_PROFILE || 'workbuddy-cn';
 if (!process.env.WBSWITCH_PROFILE) process.env.WBSWITCH_PROFILE = PROFILE_ID;
 const PROFILE = getProfile(PROFILE_ID);
-const WBS_BRAND = PROFILE.appName || 'WorkDaddy'; // 品牌显示名跟随 profile（WorkDaddy AI / WorkDaddy）
+// 产品显示名的唯一来源是 PROFILES[id].appName（WorkDaddy / WorkDaddy AI / CodeDaddy CN /
+// CodeDaddy）。启动器里所有面向用户的提示都走这里，不写死品牌名。优先级：显式
+// profileId → WBSWITCH_PROFILE → workbuddy-cn。
+function currentAppName(profileId) {
+  const id = String(profileId || process.env.WBSWITCH_PROFILE || '').trim();
+  const profile = PROFILES[id] || PROFILES['workbuddy-cn'];
+  return profile.appName;
+}
+const WBS_BRAND = PROFILE.appName || currentAppName(PROFILE.id); // 品牌显示名跟随 profile（WorkDaddy AI / WorkDaddy）
 // 包内文件基名同样跟随产品：CodeDaddy 包必须是 CodeDaddyLauncher.exe / Start-CodeDaddy.cmd，
 // 四个产品共用 WorkDaddy* 命名会让用户解压后分不清包与快捷方式属于哪个产品。
-const FILE_BASE = PROFILE.fileBase || String(WBS_BRAND).replace(/\s+/g, '') || 'WorkDaddy';
+const FILE_BASE = PROFILE.fileBase || String(WBS_BRAND).replace(/\s+/g, '');
 const LAUNCHER_FILE_NAME = FILE_BASE + 'Launcher.exe';
 const DATA_DIR =
   process.env.WBSWITCH_DATA_DIR ||
@@ -417,7 +426,7 @@ async function configureCdpPort() {
     log('固定 CDP 端口均不可用，选择系统动态端口: ' + ephemeralPort);
     return ephemeralPort;
   }
-  throw new Error('当前 profile 的固定 CDP 端口均不可用，且无法分配备用端口，无法启动 WorkBuddy');
+  throw new Error('当前 profile 的固定 CDP 端口均不可用，且无法分配备用端口，无法启动 ' + PROFILE.name);
 }
 
 function strictPowerShellLines(cmd) {
@@ -672,12 +681,12 @@ function requireWorkBuddyClosedBeforeLaunch() {
   if (state.state === 'unknown') {
     log('无法确认 WorkBuddy 当前进程状态（枚举不完整）: ' +
       (state.errors.map((item) => item.message).join('; ') || 'unknown'));
-    showWindowsMessageBox(WBS_BRAND, '无法确认 WorkBuddy 当前状态，请先完全退出 WorkBuddy 后再重试。');
+    showWindowsMessageBox(WBS_BRAND, '无法确认 ' + PROFILE.name + ' 当前状态，请先完全退出 ' + PROFILE.name + ' 后再重试。');
     return true;
   }
   if (state.state === 'not-running') return false;
   log('检测到 WorkBuddy 已在运行，停止本次冷启动请求');
-  showWindowsMessageBox(WBS_BRAND, '请先完全退出 WorkBuddy，再重新点击桌面快捷方式。');
+  showWindowsMessageBox(WBS_BRAND, '请先完全退出 ' + PROFILE.name + '，再重新点击桌面快捷方式。');
   return true;
 }
 
@@ -1296,7 +1305,7 @@ async function quitWorkBuddy(binary) {
   log(`[exit] 无法确认退出 profile=${PROFILE.id} final=${JSON.stringify(final)}`);
   const names = final.processes.map((p) => p.name).filter(Boolean).join(',') || 'unknown';
   const pidsLeft = final.processes.map((p) => p.pid).filter(Boolean).join(',') || 'unknown';
-  throw new Error(`${PROFILE.name} 无法在当前权限模式下安全退出（剩余镜像=${names}; PID=${pidsLeft}）。请手动关闭该程序，并用相同权限重新启动 WorkDaddy`);
+  throw new Error(`${PROFILE.name} 无法在当前权限模式下安全退出（剩余镜像=${names}; PID=${pidsLeft}）。请手动关闭该程序，并用相同权限重新启动 ${WBS_BRAND}`);
 }
 
 function launchWorkBuddy(wb) {
@@ -1304,6 +1313,11 @@ function launchWorkBuddy(wb) {
   const args = environmentMode ? [] : ['--remote-debugging-port=' + CDP_PORT];
   if (PROFILE.nativeDebugPort) args.push('--inspect=127.0.0.1:' + PROFILE.nativeDebugPort);
   args.push(...getClientLaunchArgs(DATA_DIR, PROFILE.id, process.platform));
+  // CodeBuddy 空窗口启动会自动新建 ~/CodeBuddy/<时间戳>-<随机码> 工作区；
+  // 带上上次真正打开过的项目文件夹即可避免每次打开都多一个空工作区。
+  if (PROFILE.kind === 'codebuddy') {
+    args.push(...getCodeBuddyLaunchWorkspaceArgs(PROFILE.userDataRoot, process.platform));
+  }
   const env = getWorkBuddyLaunchEnv(PROFILE, DATA_DIR, process.platform, process.env);
   if (environmentMode) env.WORKBUDDY_REMOTE_DEBUGGING_PORT = String(CDP_PORT);
   const child = spawn(wb, args, {
@@ -1420,7 +1434,7 @@ async function injectNow() {
       }
       if (response.status === 401 || response.status === 404) {
         const detail = payload && payload.error ? ': ' + payload.error : ` (HTTP ${response.status})`;
-        throw new Error('WorkDaddy 组件注入失败' + detail);
+        throw new Error(WBS_BRAND + ' 组件注入失败' + detail);
       }
       lastError = payload && payload.error
         ? payload.error
@@ -1439,7 +1453,7 @@ async function injectNowOrPending() {
   if (!result || result.pending) {
     const detail = result && result.error ? `（${result.error}）` : '';
     log(`[inject] launcher 放弃等待，后台继续注入${detail}`);
-    console.log(WBS_BRAND + '：后台正在注入组件，WorkBuddy 页面就绪后会自动生效。');
+    console.log(WBS_BRAND + '：后台正在注入组件，' + PROFILE.name + ' 页面就绪后会自动生效。');
     return false;
   }
   return true;
@@ -1510,25 +1524,48 @@ function nativeWorkBuddyDiscoverySummary() {
 function nativeWorkBuddyRunning() {
   const result = runNativeHelper(['--check-workbuddy', '--profile', PROFILE.id]);
   if (result.status === 10) return true;
-  if (result.status !== 0) throw new Error('原生 WorkBuddy 进程检测失败（错误码 ' + result.status + '）');
+  // 11 = 权限不足：客户端可能正在退出（窗口已关、进程收尾）或以管理员权限启动。
+  // 先按运行中处理，交给 stopNativeWorkBuddy 的等待重试，避免把正常重启直接判死。
+  if (result.status === 11) return true;
+  if (result.status !== 0) throw new Error('原生 ' + PROFILE.name + ' 进程检测失败（错误码 ' + result.status + '）');
   return false;
 }
 
-function stopNativeWorkBuddy() {
-  const result = runNativeHelper(['--terminate-workbuddy', '--profile', PROFILE.id], { timeout: 60000 });
-  if (result.status !== 0) {
-    const detail = String(result.stderr || '').trim();
-    const error = new Error('无法精确重启当前 WorkBuddy（错误码 ' + result.status + '）' + (detail ? ': ' + detail : ''));
-    error.exitCode = result.status;
-    throw error;
+// 用户关闭客户端后，进程往往还要收尾几秒；重启时先等它自己消失，
+// 免得 TerminateProcess 撞上正在退出的进程报「无法以当前权限检查或关闭旧实例」。
+async function waitForNativeWorkBuddyGone(timeoutMs) {
+  const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+  for (;;) {
+    let running = true;
+    try {
+      running = nativeWorkBuddyRunning();
+    } catch (_) {
+      running = true;
+    }
+    if (!running) return true;
+    if (Date.now() >= deadline) return false;
+    await sleep(500);
   }
+}
+
+async function stopNativeWorkBuddy() {
+  const result = runNativeHelper(['--terminate-workbuddy', '--profile', PROFILE.id], { timeout: 60000 });
+  if (result.status === 0) return;
+  if (result.status === 11 && await waitForNativeWorkBuddyGone(15000)) {
+    log('旧 WorkBuddy 在权限错误后已自行退出，继续启动');
+    return;
+  }
+  const detail = String(result.stderr || '').trim();
+  const error = new Error('无法精确重启当前 ' + PROFILE.name + '（错误码 ' + result.status + '）' + (detail ? ': ' + detail : ''));
+  error.exitCode = result.status;
+  throw error;
 }
 
 function notifyFirstWorkBuddyDiscovery() {
   if (firstLaunchHintShown) return;
   firstLaunchHintShown = true;
   // 气泡提示以 detached PowerShell 派发，立即返回，不阻塞后续定位/启动。
-  showWindowsNotification(WBS_BRAND, '首次加载较慢，正在启动并定位 WorkBuddy，请稍候…');
+  showWindowsNotification(WBS_BRAND, '首次加载较慢，正在启动并定位 ' + PROFILE.name + '，请稍候…');
 }
 
 function findWorkBuddyNative() {
@@ -1757,7 +1794,7 @@ function stopNativeLifecycle() {
   ], { timeout: 30000 });
   if (result.status !== 0) {
     const detail = String(result.stderr || '').trim();
-    throw new Error('无法停止旧版 WorkDaddy 后台进程（错误码 ' + result.status + '）' + (detail ? ': ' + detail : ''));
+    throw new Error('无法停止旧版 ' + WBS_BRAND + ' 后台进程（错误码 ' + result.status + '）' + (detail ? ': ' + detail : ''));
   }
 }
 
@@ -1769,7 +1806,7 @@ async function ensureDaemonNative(nodeBin) {
     return true;
   }
   if (status && status.appDir && !sameWindowsPath(status.appDir, WORKDADDY_APP_DIR)) {
-    throw new Error('当前客户端 profile 已由另一目录的 WorkDaddy 运行；请先从原目录停止后台服务');
+    throw new Error('当前客户端 profile 已由另一目录的 ' + WBS_BRAND + ' 运行；请先从原目录停止后台服务');
   }
   if (status) {
     log('daemon 身份或版本不匹配，先检查旧托管 Node 生命周期');
@@ -1795,7 +1832,7 @@ async function ensureDaemonNative(nodeBin) {
     const seconds = Math.max(1, Math.round(elapsedMs / 1000));
     showWindowsNotification(WBS_BRAND, `后台服务仍在启动（已等待约 ${seconds} 秒），请勿重复点击。`);
   });
-  showWindowsNotification(WBS_BRAND, '正在启动 WorkDaddy 后台服务，请稍候……');
+  showWindowsNotification(WBS_BRAND, '正在启动 ' + WBS_BRAND + ' 后台服务，请稍候……');
   startWatchdog();
   status = await waitWithProgress();
   if (status) return true;
@@ -1806,11 +1843,11 @@ async function ensureDaemonNative(nodeBin) {
   await stopVerifiedLegacyManagedLifecycle(nodeBin);
   stopNativeLifecycle();
   await sleep(800);
-  showWindowsNotification(WBS_BRAND, '正在重新启动 WorkDaddy 后台服务，请稍候……');
+  showWindowsNotification(WBS_BRAND, '正在重新启动 ' + WBS_BRAND + ' 后台服务，请稍候……');
   startWatchdog();
   status = await waitWithProgress();
   if (status) return true;
-  const error = new Error('等待 WorkDaddy 后台服务启动超时');
+  const error = new Error('等待 ' + WBS_BRAND + ' 后台服务启动超时');
   error.sentryStage = 'windows-native-launcher-daemon-timeout';
   error.sentryExtra = { daemon: await nativeDaemonDiagnostics() };
   throw error;
@@ -1870,7 +1907,7 @@ async function waitForWorkBuddyCdpNative(binary) {
           return true;
         }
       }
-      if (nativeWorkBuddyRunning()) stopNativeWorkBuddy();
+      if (nativeWorkBuddyRunning()) await stopNativeWorkBuddy();
       start();
       continue;
     }
@@ -1878,12 +1915,12 @@ async function waitForWorkBuddyCdpNative(binary) {
       if (!restartedAfterHandoff && !retriedAfterUpdate && nativeWorkBuddyRunning()) {
         restartedAfterHandoff = true;
         log('WorkBuddy 启动进程异常退出但同 profile 进程仍在运行，精确停止后重试一次');
-        stopNativeWorkBuddy();
+        await stopNativeWorkBuddy();
         await sleep(1000);
         start();
         continue;
       }
-      const error = new Error('WorkBuddy 启动进程异常退出' +
+      const error = new Error(PROFILE.name + ' 启动进程异常退出' +
         (nativeLaunchState.errorCode ? '（' + nativeLaunchState.errorCode + '）' : '（退出码 ' + nativeLaunchState.exitCode + ' / 0x' + (nativeLaunchState.exitCode >>> 0).toString(16).toUpperCase().padStart(8, '0') + '）'));
       error.exitCode = 14;
       error.sentryStage = 'windows-native-launcher-workbuddy-exit';
@@ -1898,7 +1935,7 @@ async function waitForWorkBuddyCdpNative(binary) {
     if (!restartedAfterHandoff && !retriedAfterUpdate && handoffExited && nativeWorkBuddyRunning()) {
       restartedAfterHandoff = true;
       log('WorkBuddy 启动请求已被无 CDP 的单实例接管，精确停止后重试一次');
-      stopNativeWorkBuddy();
+      await stopNativeWorkBuddy();
       await sleep(1000);
       start();
     }
@@ -1967,8 +2004,11 @@ async function nativeStartupMain() {
   }
   if (nativeWorkBuddyRunning()) {
     log('WorkBuddy 已运行但没有 CDP，按当前 profile 的唯一真实路径精确重启');
-    stopNativeWorkBuddy();
-    await sleep(1000);
+    // 刚关闭客户端时进程还在收尾，先等它自己退出；继续强杀只会得到权限错误。
+    if (!(await waitForNativeWorkBuddyGone(2000))) {
+      await stopNativeWorkBuddy();
+      await sleep(1000);
+    }
   }
 
   const ok = await waitForWorkBuddyCdpNative(wb);
@@ -2032,7 +2072,7 @@ if (require.main === module && process.argv.includes('--discover')) {
   const nodeBin = findNode();
   if (!nodeBin) {
     log('未找到 Node.js（需 .workbuddy\\binaries 托管 node 或 PATH 中的 node）');
-    console.error('错误：未找到 Node.js。请先安装 Node.js 或安装 WorkBuddy（自带托管 node）。');
+    console.error('错误：未找到 Node.js。请先安装 Node.js 或安装 ' + PROFILE.name + '（自带托管 node）。');
     await reportAndExit(1, '未找到 Node.js（WorkBuddy 托管运行时或 PATH）', 'windows-launcher-node');
     return;
   }
@@ -2047,8 +2087,8 @@ if (require.main === module && process.argv.includes('--discover')) {
       log('管理员入口已通过桌面 Shell 重新派发；当前 elevated launcher 退出');
       process.exit(0);
     }
-    log('桌面 Shell 仍返回 elevated token（可能已关闭 UAC），拒绝继续启动管理员权限 WorkDaddy');
-    showWindowsMessageBox(WBS_BRAND, '无法自动降回普通用户权限，已拒绝启动管理员权限 WorkDaddy。请重新运行新版安装程序确认兼容安装；普通电脑请开启 UAC 后双击快捷方式重试。');
+    log('桌面 Shell 仍返回 elevated token（可能已关闭 UAC），拒绝继续启动管理员权限 ' + WBS_BRAND);
+    showWindowsMessageBox(WBS_BRAND, '无法自动降回普通用户权限，已拒绝启动管理员权限 ' + WBS_BRAND + '。请重新运行新版安装程序确认兼容安装；普通电脑请开启 UAC 后双击快捷方式重试。');
     process.exit(5);
   }
   await configureCdpPort();
@@ -2060,7 +2100,7 @@ if (require.main === module && process.argv.includes('--discover')) {
   if (await isWorkBuddyCdp()) {
     if (!(await injectNowOrPending())) process.exit(0);
     log('WorkBuddy 已在调试模式（端口 ' + CDP_PORT + '），组件已注入');
-    console.log(WBS_BRAND + '：WorkBuddy 已在调试模式，组件已注入 ✓');
+    console.log(WBS_BRAND + '：' + PROFILE.name + ' 已在调试模式，组件已注入 ✓');
     process.exit(0);
   }
 
@@ -2074,8 +2114,8 @@ if (require.main === module && process.argv.includes('--discover')) {
   }
 
   log('重启 WorkBuddy（带 --remote-debugging-port=' + CDP_PORT + '，GUI 继承当前启动权限）: ' + wb);
-  console.log('正在以调试模式重启 WorkBuddy（约几秒）...');
-  showWindowsNotification('WorkBuddy', '正在打开 WorkBuddy，请稍等…');
+  console.log('正在以调试模式重启 ' + PROFILE.name + '（约几秒）...');
+  showWindowsNotification(WBS_BRAND, '正在打开 ' + WBS_BRAND + '，请稍等…');
 
   // 只在当前普通权限上下文中结束经过绝对路径验证的 PID。若目标以更高完整性
   // 运行或 CIM 无法证明路径，quitWorkBuddy 会 fail closed，不再执行用户可写的 UAC 脚本。
@@ -2086,7 +2126,7 @@ if (require.main === module && process.argv.includes('--discover')) {
     await sleep(1500);
     if (!(await injectNowOrPending())) process.exit(0);
     log('WorkBuddy 已启动（调试模式），组件已注入');
-    console.log(WBS_BRAND + '：WorkBuddy 已启动（调试模式），组件已注入 ✓');
+    console.log(WBS_BRAND + '：' + PROFILE.name + ' 已启动（调试模式），组件已注入 ✓');
   } else {
     log('等待 ' + (CDP_STARTUP_TIMEOUT_MS / 1000) + ' 秒未检测到调试端口 ' + CDP_PORT);
     console.log('等待超时：未检测到调试端口 ' + CDP_PORT + '。可手动执行：cd /d ' + path.dirname(wb) + ' && "' + wb + '" --remote-debugging-port=' + CDP_PORT);

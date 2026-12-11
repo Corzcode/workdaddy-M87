@@ -141,6 +141,9 @@ const CAPABILITY_MATRIX = {
     enhance: true,
     sharedPool: true,
     theme: true,
+    // 悬浮机器人外观曾登记为差异项，但四个产品取值完全相同（黑色），
+    // 差异表里放一个 overrides 为空、reason 却描述宿主差异的项只会误导读者。
+    robotStyle: 'black',
   },
   differences: {
     apiTransport: {
@@ -178,11 +181,6 @@ const CAPABILITY_MATRIX = {
       overrides: { 'codebuddy-cn': 'vscode', 'codebuddy-intl': 'vscode' },
       reason: 'WorkBuddy 用 6px 原生滚动条并在悬停时显色；CodeBuddy 是 VS Code 宿主，侧边栏与右侧面板走 .monaco-scrollable-element 自绘滚动条，必须单独收窄、圆角化并改为悬停显示，否则和 WorkDaddy 视觉不一致。',
     },
-    robotStyle: {
-      defaultValue: 'black',
-      overrides: {},
-      reason: '悬浮机器人只提供白色、黑色、毛玻璃三种外观；CodeDaddy 宿主使用原生黑色标识。',
-    },
     checkin: {
       defaultValue: true,
       overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },
@@ -213,17 +211,40 @@ const CAPABILITY_MATRIX = {
       overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
       reason: 'WorkBuddy 共享池支持去重；CodeBuddy 当前仅支持归属迁移，不执行去重。',
     },
-    clientName: {
-      defaultValue: 'WorkBuddy',
-      overrides: { 'workbuddy-ai': 'WorkBuddy AI', 'codebuddy-cn': 'CodeBuddy CN', 'codebuddy-intl': 'CodeBuddy' },
-      reason: '面板与共享池弹窗必须显示当前客户端官方名称。',
+    sessionFork: {
+      defaultValue: true,
+      overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
+      reason: 'CodeDaddy 宿主（CodeBuddy 5.13 起）自带原生 Fork（分支对话），自建分支入口与宿主重复；且自建实现只操作 WorkBuddy 会话库，CodeDaddy 无法落地。WorkDaddy 保留自建分支。',
+    },
+    sidebarGroups: {
+      defaultValue: true,
+      overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
+      reason: '侧边栏分组写入 WorkBuddy 会话库的 spaces 表；CodeBuddy 的会话目录不含该表结构，接口与面板入口一并隐藏。',
+    },
+    softwareRendering: {
+      defaultValue: false,
+      overrides: { 'workbuddy-ai': true },
+      reason: '软件渲染（闪屏兼容）开关只对 WorkDaddy AI 在 Windows 生效；国内 WorkBuddy 与 CodeDaddy 宿主不提供该启动参数。',
+    },
+    clientTempCleanup: {
+      defaultValue: true,
+      overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
+      reason: '客户端临时文件清理只针对 WorkBuddy 的数据目录布局；CodeDaddy 是 IDE，临时文件由宿主自身管理，面板不提供清理卡。',
+    },
+    avatarLibrary: {
+      defaultValue: true,
+      overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
+      reason: '头像库与毛玻璃机器人选项依赖 WorkDaddy 自绘面板；CodeDaddy 走 IDE 原生输入框与原生外观，没有对应落点。',
     },
   },
 };
 
+// clientName 只有一份事实源：PROFILES.name（宿主官方名称，见上方每个 profile）。
+// 以前差异表里抄了一份同样的字符串，改名时两处必然漂移。
 for (const [profileId, profile] of Object.entries(PROFILES)) {
   const keys = [...Object.keys(CAPABILITY_MATRIX.shared), ...Object.keys(CAPABILITY_MATRIX.differences)];
   profile.capabilities = Object.fromEntries(keys.map((key) => [key, capabilityValue(profileId, key)]));
+  profile.capabilities.clientName = profile.name;
 }
 
 const DMG_LAYOUTS = {
@@ -288,6 +309,7 @@ const BUILD_RUNTIME_FILES = [
   'credit-resource-queries.js', 'credit-request-usage.js', 'credit-history-sync.js',
   'credit-usage-store.js', 'credit-rotation.js', 'token-stats.js', 'growth-active.js',
   'growth-daily.js', 'atomic-file-write.js', 'client-launch-settings.js',
+  'codebuddy-launch-workspace.js',
   'client-temp.js', 'workbuddy-launch-env.js', 'ui-port.js', 'checkin-result.js',
   'lib.js', 'platform.js', 'profiles.js', 'workbuddy-target.js', 'cdp-targets.js',
   'sentry-report.js', 'usage-report.js', 'update-service.js', 'watchdog.js',

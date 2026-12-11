@@ -26,8 +26,15 @@ const LINUX_DEB_NAMES = {
   codedaddy: 'CodeDaddy',
 };
 const LINUX_DEB_ARCHES = ['amd64', 'arm64'];
-// 这两个模块是 try/catch 可选依赖，缺失时功能降级而不是启动失败。
-const OPTIONAL_RUNTIME_FILES = new Set(['package.json.js', 'plist-reader.js']);
+// 可选相对依赖必须逐条登记在这里，才能豁免「不在构建清单」的检查。
+// 历史上登记过 `package.json.js`（拼写错误的 package.json）与 plist-reader.js，
+// 两者都不存在且结果从未使用，已在整改中从 daemon 删除；不要再把不存在的文件
+// 写进来——拼错的名字会让检查永久空转。
+const OPTIONAL_RUNTIME_FILES = new Set();
+// release/windows/scripts 是 Windows 打包前的暂存树，必须与 scripts/ 源码逐字节一致。
+// 曾经出现暂存副本落后于源码（relaunch 脚本缺少工作区复用修复），用暂存树打出的包
+// 会退回旧行为，而源码测试全绿，很难发现。这里显式比对，漂移直接失败。
+const STAGED_MIRROR_FILES = ['relaunch-with-cdp.sh', 'relaunch-with-cdp-linux.sh'];
 
 function read(file) {
   return fs.readFileSync(path.join(ROOT, file), 'utf8');
@@ -174,6 +181,17 @@ function checkBuildMatrix(options = {}) {
   }
   for (const required of ['apply-update.sh', 'install.sh', 'relaunch-with-cdp.sh', 'uninstall.sh']) {
     if (!runtimeFiles.has(required)) errors.push(`BUILD_RUNTIME_FILES 缺少 macOS 运行脚本 ${required}`);
+  }
+  for (const name of STAGED_MIRROR_FILES) {
+    const sourcePath = path.join(ROOT, 'scripts', name);
+    const stagedPath = path.join(ROOT, 'release', 'windows', 'scripts', name);
+    if (!fs.existsSync(stagedPath)) {
+      errors.push(`暂存树缺少 ${name}（release/windows/scripts）`);
+      continue;
+    }
+    if (!fs.readFileSync(sourcePath).equals(fs.readFileSync(stagedPath))) {
+      errors.push(`暂存树落后于源码: release/windows/scripts/${name} 与 scripts/${name} 不一致`);
+    }
   }
 
   return {

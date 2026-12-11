@@ -413,6 +413,20 @@ launch_plugin() {
     codebuddy-cn) LAUNCH_ARGS+=(--inspect=127.0.0.1:9244) ;;
     codebuddy-intl) LAUNCH_ARGS+=(--inspect=127.0.0.1:9245) ;;
   esac
+  # CodeBuddy 空窗口会自动新建 ~/CodeBuddy/<时间戳>-<随机码> 工作区；
+  # 带上上次真正打开过的项目文件夹，避免每次启动都多一个空工作区。
+  local launch_workspace=""
+  case "$PROFILE" in
+    codebuddy-cn|codebuddy-intl)
+      local user_data_name="CodeBuddy"
+      [ "$PROFILE" = "codebuddy-cn" ] && user_data_name="CodeBuddy CN"
+      if [ -f "$DIR/scripts/codebuddy-launch-workspace.js" ]; then
+        launch_workspace="$("$NODE" "$DIR/scripts/codebuddy-launch-workspace.js" \
+          --resolve --platform=linux --user-data-root="$XDG_CONFIG_HOME/$user_data_name" 2>/dev/null || true)"
+      fi
+      ;;
+  esac
+  [ -n "$launch_workspace" ] && LAUNCH_ARGS+=("$launch_workspace")
   setsid nohup env HOME="$launch_home" "$LAUNCH_TARGET" "${LAUNCH_ARGS[@]}" >/dev/null 2>&1 < /dev/null &
   disown 2>/dev/null || true
 
@@ -427,7 +441,8 @@ launch_plugin() {
     echo ""
     echo "✅ CDP 已开启: http://127.0.0.1:${PORT}  （已确认属于 ${PROFILE}）"
     echo "   WorkBuddy 启动后右下角会自动出现账号切换组件（约几秒内）。"
-    echo "   若未出现，可手动重新注入: curl --noproxy '*' -X POST http://127.0.0.1:${UI_PORT}/api/inject"
+    echo "   若未出现，可手动重新注入（/api/inject 需要 token，凭证在数据目录 .api-token）："
+    echo "   curl --noproxy '*' -X POST -H \"X-WorkDaddy-Token: \$(cat \"$DATA_DIR/.api-token\")\" http://127.0.0.1:${UI_PORT}/api/inject"
   else
     echo ""
     echo "⚠️  等待 60 秒仍未检测到「本 profile」的 CDP 端口 ${PORT}。"

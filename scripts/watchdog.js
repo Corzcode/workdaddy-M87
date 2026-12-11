@@ -34,7 +34,36 @@ if (!LOCK_PORT) {
 
 let child = null;
 let stopping = false;
-let restartDelay = 3000;
+// 重启退避：只有「稳定运行 60 秒」才回到基准值。以前每次 startDaemon 都排一个 60 秒
+// 定时器且从不清理，崩溃循环里旧定时器每分钟都会把退避重置回 3 秒，指数退避名存实亡。
+const RESTART_DELAY_BASE = 3000;
+const RESTART_DELAY_MAX = 60000;
+const RESTART_STABLE_MS = 60 * 1000;
+let restartDelay = RESTART_DELAY_BASE;
+// 定时器句柄必须保存并显式清理：不清理会让多次重启的定时器叠加，退避与收尾都不受控。
+let restartTimer = null;
+let stableRunTimer = null;
+
+function clearRestartTimer() {
+  if (restartTimer) {
+    clearTimeout(restartTimer);
+    restartTimer = null;
+  }
+}
+
+function clearStableRunTimer() {
+  if (stableRunTimer) {
+    clearTimeout(stableRunTimer);
+    stableRunTimer = null;
+  }
+}
+
+// 稳定运行计时从 daemon 真正启动那一刻开始；daemon 在 60 秒内退出时由 exit 回调撤销，
+// 这样连续崩溃不会被任何遗留定时器重置回 3 秒。
+function armStableRunReset() {
+  clearStableRunTimer();
+  stableRunTimer = setTimeout(() => { restartDelay = RESTART_DELAY_BASE; }, RESTART_STABLE_MS);
+}
 
 function log(...args) {
   const line = `[${new Date().toISOString()}] ${args.join(' ')}\n`;
@@ -151,6 +180,8 @@ function startDaemon() {
   child.on('exit', (code, signal) => {
     const exitedPid = child && child.pid;
     child = null;
+    // 没跑满 60 秒就退出：撤掉「稳定运行」计时，退避继续向上翻倍。
+    clearStableRunTimer();
     if (stopping) {
       log('daemon 已退出（watchdog 停止中）');
       return;
@@ -175,15 +206,20 @@ function startDaemon() {
     }
     const delay = restartDelay;
     log('daemon 退出 code=' + code + ' signal=' + signal + '，' + delay + 'ms 后重启');
-    setTimeout(startDaemon, delay);
-    restartDelay = Math.min(restartDelay * 2, 60000);
+    // 先清掉上一次的重启定时器再排新的，避免多次重启的定时器叠加。
+    clearRestartTimer();
+    restartTimer = setTimeout(startDaemon, delay);
+    restartDelay = Math.min(restartDelay * 2, RESTART_DELAY_MAX);
   });
-  setTimeout(() => { restartDelay = 3000; }, 60000);
+  armStableRunReset();
 }
 
 function shutdown() {
   if (stopping) return;
   stopping = true;
+  // 收尾统一清理：残留的重启/稳定运行定时器不能在退出过程中再拉起 daemon。
+  clearRestartTimer();
+  clearStableRunTimer();
   log('watchdog 收到停止信号，结束 daemon');
   if (child) {
     try { child.kill(); } catch (_) {}

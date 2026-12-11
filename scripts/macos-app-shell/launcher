@@ -11,6 +11,7 @@ INFO_PLIST="$APP_PATH/Contents/Info.plist"
 APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INFO_PLIST" 2>/dev/null || true)"
 
 PROFILE="workbuddy-cn"
+USER_DATA_ROOT=""
 case "$PROFILE" in
   workbuddy-ai)
     APP_NAME="WorkBuddy AI"
@@ -25,6 +26,7 @@ case "$PROFILE" in
     DEFAULT_DATA_DIR="$HOME/Library/Application Support/WorkDaddy/profiles/codebuddy-cn"
     DEFAULT_UI_PORT=47834
     DEFAULT_CDP_PORT=9224
+    USER_DATA_ROOT="$HOME/Library/Application Support/CodeBuddy CN"
     ;;
   codebuddy-intl)
     APP_NAME="CodeBuddy"
@@ -32,6 +34,7 @@ case "$PROFILE" in
     DEFAULT_DATA_DIR="$HOME/Library/Application Support/WorkDaddy/profiles/codebuddy-intl"
     DEFAULT_UI_PORT=47835
     DEFAULT_CDP_PORT=9225
+    USER_DATA_ROOT="$HOME/Library/Application Support/CodeBuddy"
     ;;
   *)
     PROFILE="workbuddy-cn"
@@ -312,7 +315,16 @@ start_daemon() {
 }
 
 inject_panel() {
-  INJECT_RESULT="$(curl -s --max-time 5 -X POST "http://127.0.0.1:${UI_PORT}/api/inject" 2>/dev/null || true)"
+  # /api/inject 要求 token（无 Origin 也不例外）：从数据目录读当前实例的凭证。
+  local token=""
+  if [ -f "$DATA_DIR/.api-token" ]; then
+    token="$(tr -d '\r\n' < "$DATA_DIR/.api-token" 2>/dev/null || true)"
+  fi
+  if [ -n "$token" ]; then
+    INJECT_RESULT="$(curl -s --max-time 5 -X POST -H "X-WorkDaddy-Token: $token" "http://127.0.0.1:${UI_PORT}/api/inject" 2>/dev/null || true)"
+  else
+    INJECT_RESULT="$(curl -s --max-time 5 -X POST "http://127.0.0.1:${UI_PORT}/api/inject" 2>/dev/null || true)"
+  fi
   [ -n "$INJECT_RESULT" ] || INJECT_RESULT="{}"
   echo "[$(date -u +%FT%TZ)] manual inject result: ${INJECT_RESULT:0:500}"
 }
@@ -371,6 +383,13 @@ case "$PROFILE" in
   codebuddy-cn) OPEN_ARGS+=(--inspect=127.0.0.1:9244) ;;
   codebuddy-intl) OPEN_ARGS+=(--inspect=127.0.0.1:9245) ;;
 esac
+# CodeBuddy 空窗口会自动新建 ~/CodeBuddy/<时间戳>-<随机码> 工作区；
+# 带上上次真正打开过的项目文件夹，避免每次启动都多一个空工作区。
+if [ -n "$USER_DATA_ROOT" ] && [ -f "$SCRIPTS_DIR/codebuddy-launch-workspace.js" ]; then
+  LAUNCH_WORKSPACE="$("$NODE_BIN" "$SCRIPTS_DIR/codebuddy-launch-workspace.js" \
+    --resolve --platform=darwin --user-data-root="$USER_DATA_ROOT" 2>/dev/null || true)"
+  [ -n "$LAUNCH_WORKSPACE" ] && OPEN_ARGS+=("$LAUNCH_WORKSPACE")
+fi
 if ! /usr/bin/open -a "$TARGET_APP_BUNDLE" "${OPEN_ARGS[@]}"; then
   notify "WorkDaddy" "无法启动 WorkBuddy，请重试"
   exit 1

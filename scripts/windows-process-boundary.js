@@ -4,6 +4,16 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
+// 产品显示名的唯一来源是 profiles.js 的 PROFILES[id].appName。这里只解析名字，
+// 不抄任何品牌字符串：显式 profileId → WBSWITCH_PROFILE → workbuddy-cn。
+// 延迟 require 以保持本模块加载期无额外依赖（daemon 与安装器脚本共用）。
+function currentAppName(profileId) {
+  const id = String(profileId || process.env.WBSWITCH_PROFILE || '').trim();
+  const profiles = require('./profiles.js').PROFILES;
+  const profile = profiles[id] || profiles['workbuddy-cn'];
+  return profile.appName;
+}
+
 const ALLOWED_WORKBUDDY_PROCESS_NAMES = new Set([
   'workbuddy.exe',
   'workbuddyai.exe',
@@ -96,9 +106,9 @@ function detectNativeWindowsPrivilege(appDir, profile, run = spawnSync) {
   return context.privilege;
 }
 
-function assertStandardWindowsPrivilege(run = spawnSync) {
+function assertStandardWindowsPrivilege(run = spawnSync, profileId) {
   const privilege = detectWindowsPrivilege(run);
-  if (privilege !== 'standard') throw new Error('拒绝以管理员或 elevated 权限运行 WorkDaddy');
+  if (privilege !== 'standard') throw new Error('拒绝以管理员或 elevated 权限运行 ' + currentAppName(profileId));
   return privilege;
 }
 
@@ -598,6 +608,7 @@ module.exports = {
   nativeLauncherFileName,
   resolveNativeLauncher,
   assertStandardWindowsPrivilege,
+  currentAppName,
   assertVerifiedNodeProcess,
   buildNativeProcessQuery,
   enumerationProcessList,
