@@ -29,16 +29,26 @@ function buildThemePaneSource() {
   return injectSource.slice(start, end);
 }
 
-function renderThemePane(nativeComposer) {
+// 能力取自 profiles.js 矩阵：WorkDaddy（workbuddy-cn）与 CodeDaddy（codebuddy-cn）。
+// 断言必须由能力项驱动，不能再用 nativeComposer 三元把「CodeDaddy 没有头像卡」
+// 这种未登记差异固化下来；头像库是否出现只由 avatarLibrary 决定。
+const WORKBUDDY_CAPS = {
+  nativeComposer: false,
+  videoWallpaper: true,
+  hostScrollbar: 'webkit',
+  avatarLibrary: true,
+};
+const CODEDADDY_CAPS = {
+  nativeComposer: true,
+  videoWallpaper: false,
+  hostScrollbar: 'vscode',
+  avatarLibrary: false,
+};
+
+function renderThemePane(caps) {
   const sandbox = {
-    // nativeComposer / videoWallpaper / hostScrollbar 都是 profiles.js differences 里
-    // 登记的能力项。低负载文案已统一，不再按 videoWallpaper 分叉。
-    CAPS: {
-      nativeComposer,
-      videoWallpaper: !nativeComposer,
-      hostScrollbar: nativeComposer ? 'vscode' : 'webkit',
-    },
-    WBS_BRAND: nativeComposer ? 'CodeDaddy' : 'WorkDaddy',
+    CAPS: caps,
+    WBS_BRAND: caps.nativeComposer ? 'CodeDaddy' : 'WorkDaddy',
     themePane: {
       dataset: {},
       innerHTML: '',
@@ -60,8 +70,8 @@ function renderThemePane(nativeComposer) {
 }
 
 test('低负载模式在 WorkDaddy 与 CodeDaddy 都必须渲染出来', () => {
-  for (const [label, nativeComposer] of [['WorkDaddy', false], ['CodeDaddy', true]]) {
-    const html = renderThemePane(nativeComposer);
+  for (const [label, caps] of [['WorkDaddy', WORKBUDDY_CAPS], ['CodeDaddy', CODEDADDY_CAPS]]) {
+    const html = renderThemePane(caps);
     assert.match(html, /class="wbs-pcard wbs-lite-card"/, `${label} 缺少低负载卡片`);
     assert.match(html, /id="wbs-lite-mode"/, `${label} 缺少低负载开关`);
     assert.match(html, /id="wbs-lite-help"/, `${label} 缺少低负载说明`);
@@ -71,13 +81,13 @@ test('低负载模式在 WorkDaddy 与 CodeDaddy 都必须渲染出来', () => {
   }
 });
 
-test('头像与壁纸只属于 WorkDaddy，CodeDaddy 不渲染接管主题', () => {
-  const workbuddy = renderThemePane(false);
+test('头像与壁纸由 avatarLibrary / videoWallpaper 能力决定，CodeDaddy 不渲染接管主题', () => {
+  const workbuddy = renderThemePane(WORKBUDDY_CAPS);
   assert.match(workbuddy, /wbs-avatar-card/);
   assert.match(workbuddy, /id="wbs-theme-takeover"/);
   assert.match(workbuddy, /id="wbs-wallpaper-card"/);
 
-  const codebuddy = renderThemePane(true);
+  const codebuddy = renderThemePane(CODEDADDY_CAPS);
   assert.doesNotMatch(codebuddy, /wbs-avatar-card/, 'CodeDaddy 使用宿主头像，不能出现 WorkDaddy 头像卡');
   assert.doesNotMatch(codebuddy, /id="wbs-theme-takeover"/, 'CodeDaddy 必须跟随宿主主题，不能出现接管开关');
   assert.doesNotMatch(codebuddy, /id="wbs-wallpaper-card"/, 'CodeDaddy 不提供 WorkDaddy 壁纸');
@@ -86,6 +96,15 @@ test('头像与壁纸只属于 WorkDaddy，CodeDaddy 不渲染接管主题', () 
   // 悬浮机器人两个产品都要有
   assert.match(codebuddy, /wbs-fab-settings/);
   assert.match(workbuddy, /wbs-fab-settings/);
+});
+
+test('头像卡只由 avatarLibrary 决定，不跟随 nativeComposer', () => {
+  // 曾经头像卡被塞进 `codeBuddyTheme ? '' : ...` 的三元分支，CodeDaddy 静默丢卡，
+  // 而矩阵里没有对应能力项。现在必须只看 avatarLibrary。
+  const withLibrary = renderThemePane({ ...CODEDADDY_CAPS, avatarLibrary: true });
+  assert.match(withLibrary, /wbs-avatar-card/, 'avatarLibrary=true 必须渲染头像卡，与是否有原生输入框无关');
+  const withoutLibrary = renderThemePane({ ...WORKBUDDY_CAPS, avatarLibrary: false });
+  assert.doesNotMatch(withoutLibrary, /wbs-avatar-card/, 'avatarLibrary=false 不能渲染头像卡');
 });
 
 test('主题页拼接必须保留分块变量，避免共用卡片再次被三元分支吞掉', () => {

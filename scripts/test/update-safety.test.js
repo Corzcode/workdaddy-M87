@@ -787,3 +787,91 @@ test('复审加固：失败退避、检查单飞、404 清缓存、watchdog 对�
   const inject = readSource('inject.js');
   assert.match(inject, /applyRequestedAt > 30 \* 60 \* 1000/, '前端必须有 30 分钟安装兜底，不能永久转圈');
 });
+
+// ── Task 5.4：VBS 参数注入（S5）─────────────────────────────────────────────
+// wscript 用 ShellExecute 把参数拼成 powershell.exe 命令行：引号必须按
+// CommandLineToArgvW 规则双写，CR/LF/TAB 无法在单行命令行里安全承载，必须拒绝。
+function parseWindowsCommandLine(commandLine) {
+  const argv = [];
+  let current = '';
+  let quoted = false;
+  for (let index = 0; index < commandLine.length; index += 1) {
+    const char = commandLine[index];
+    if (char === '"') {
+      if (quoted && commandLine[index + 1] === '"') {
+        current += '"';
+        index += 1;
+      } else {
+        quoted = !quoted;
+      }
+      continue;
+    }
+    if (!quoted && (char === ' ' || char === '\t')) {
+      if (current) argv.push(current);
+      current = '';
+      continue;
+    }
+    current += char;
+  }
+  if (current) argv.push(current);
+  return argv;
+}
+
+test('VBS 启动参数双写引号转义，并拒绝含 CR/LF 的参数', () => {
+  const vbs = readSource('apply-update.vbs');
+  const quote = vbs.match(/Function QuoteArgument\(value\)([\s\S]*?)End Function/);
+  assert.ok(quote, 'QuoteArgument 必须可独立提取');
+  assert.match(quote[1], /Replace\(text, """", """"""\)/, '引号必须双写转义');
+  assert.match(quote[1], /QuoteArgument = """" & Replace/, '转义后必须整体再加引号');
+  const control = vbs.match(/Function HasControlChar\(value\)([\s\S]*?)End Function/);
+  assert.ok(control, 'HasControlChar 必须可独立提取');
+  assert.match(control[1], /InStr\(text, vbCr\) > 0 Or InStr\(text, vbLf\) > 0 Or InStr\(text, vbTab\) > 0/,
+    '必须识别 CR/LF/TAB');
+  assert.match(vbs, /cmd = cmd & " " & QuoteArgument\(argText\)/, '拼命令行只能走 QuoteArgument');
+  assert.doesNotMatch(vbs, /cmd = cmd & " """ & WScript\.Arguments/, '不能再把原始参数直接拼进命令行');
+  assert.match(
+    vbs,
+    /If hasBadArgument Then[\s\S]{0,160}WriteSpawnFailureReceipt[\s\S]{0,80}WScript\.Quit 1/,
+    '含控制字符时写失败回执后退出，不能继续拼命令行'
+  );
+
+  // 纯函数等价规则（与 VBS 的 QuoteArgument 一致）+ 命令行往返样例。
+  const quoteArgument = (value) => '"' + String(value).replace(/"/g, '""') + '"';
+  for (const sample of [
+    'C:\\Program Files\\WorkDaddy\\WorkDaddy-Setup-5.2.0.8.exe',
+    'C:\\Users\\张三\\AppData\\Local\\Programs\\WorkDaddy',
+    'D:\\up"date\\pkg 1.zip',
+    '-DeadlineAt',
+  ]) {
+    const argv = parseWindowsCommandLine('powershell.exe -File ' + quoteArgument(sample));
+    assert.deepEqual(argv, ['powershell.exe', '-File', sample], '转义后必须还原成同一个参数: ' + sample);
+  }
+});
+
+// ── Task 6.3：更新阶段枚举（F15）───────────────────────────────────────────
+test('apply-update.ps1 的早退阶段落在 UPDATE_STAGES 枚举内，不再产生空白阶段', () => {
+  const apply = readSource('apply-update.ps1');
+  const stages = Object.values(UPDATE_STAGES);
+  // identity / boundary / profile 这类早退统一归入 precheck，原因由 errorCode 区分。
+  assert.doesNotMatch(apply, /-Stage '(identity|boundary|profile)'/);
+  for (const match of apply.matchAll(/-Stage '([a-z][a-z-]*)'/g)) {
+    assert.ok(stages.includes(match[1]), '阶段不在统一枚举内: ' + match[1]);
+  }
+  assert.match(apply, /-Stage 'precheck' -ErrorCode 'identity-unavailable'/);
+  assert.match(apply, /-Stage 'precheck' -ErrorCode 'boundary-unavailable'/);
+  assert.match(apply, /-Stage 'precheck' -ErrorCode 'unknown-profile'/);
+  // Write-ApplyFailure 兜底：任何未知阶段都落成 precheck，回执里不会出现空白阶段。
+  assert.match(
+    apply,
+    /if \(-not \$script:StageTimeoutMs\.ContainsKey\(\$Stage\)\) \{ \$Stage = 'precheck' \}/
+  );
+  assert.match(
+    apply,
+    /if \(-not \$script:StageTimeoutMs\.ContainsKey\(\$Stage\)\) \{ throw "未知更新阶段: \$Stage" \}/
+  );
+  const prefix = apply.match(/\$script:StageLogPrefix = @\{([\s\S]*?)\n\}/);
+  assert.ok(prefix, '阶段日志前缀必须可定位');
+  for (const match of prefix[1].matchAll(/^\s*([a-z][a-z-]*)\s*=\s*'STAGE/gm)) {
+    assert.ok(stages.includes(match[1]), '阶段日志前缀不在统一枚举内: ' + match[1]);
+  }
+});

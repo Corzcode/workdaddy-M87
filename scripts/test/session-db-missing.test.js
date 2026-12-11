@@ -15,6 +15,7 @@ const {
   classifyStatError,
   createSessionDb,
   dbPathState,
+  invalidateReadCache,
   probeDbPath,
   translateDbError,
   SESSION_DB_MISSING,
@@ -27,7 +28,11 @@ const hasNodeSqlite = !!(nodeSqlite && typeof nodeSqlite.DatabaseSync === 'funct
 
 function tempRoot(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codedaddy-session-db-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => {
+    // 只读连接按路径复用，测试结束必须先关掉，否则 Windows 上临时目录删不掉。
+    invalidateReadCache();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
   return root;
 }
 
@@ -215,8 +220,11 @@ test('database is locked / 库损坏按不可读处理，前者重试、后者�
       close() {}
     },
   };
+  // 换一个路径：只读连接按真实 dbPath 复用，同一路径会命中上面那条健康的缓存连接。
+  const alwaysLockedPath = path.join(root, 'still-locked.db');
+  fs.writeFileSync(alwaysLockedPath, '');
   await assert.rejects(
-    () => createSessionDb({ dbPath, nodeSqlite: alwaysLocked, readRetryDelaysMs: [0] }).all('SELECT 1;'),
+    () => createSessionDb({ dbPath: alwaysLockedPath, nodeSqlite: alwaysLocked, readRetryDelaysMs: [0] }).all('SELECT 1;'),
     (error) => {
       assert.equal(error.code, SESSION_DB_UNREADABLE, '用尽重试后必须走 503 语义而不是 500');
       assert.equal(error.retryable, true);
@@ -315,4 +323,278 @@ test('会话库缺失时探测迁移后的数据目录，并保留自动同步�
     .replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
   assert.match(inject, /sessionsState\.autoCopyAll = !!\(d && d\.autoCopyAll\);/,
     '前端缺库空态必须沿用 daemon 回传的偏好，而不是写死 false');
+});
+
+// ---- 写路径锁等待 / 只读连接复用 ----
+
+const BUSY_TIMEOUT_RE = /^PRAGMA busy_timeout = (\d+)$/;
+
+test('写路径 run() 与事务用同一个锁等待预算，写入失败保留原始错误码', { skip: !hasNodeSqlite }, async (t) => {
+  const root = tempRoot(t);
+  const dbPath = path.join(root, 'write.db');
+  const opened = [];
+  const fakeSqlite = {
+    DatabaseSync: class {
+      constructor() {
+        this.execs = [];
+        opened.push(this);
+      }
+      exec(sql) { this.execs.push(sql); }
+      prepare() { return { run: () => ({ changes: 1, lastInsertRowid: 1 }) }; }
+      close() {}
+    },
+  };
+  const db = createSessionDb({ dbPath, nodeSqlite: fakeSqlite });
+  await db.run('INSERT INTO t (v) VALUES (?);', ['x']);
+  await db.transaction([{ sql: 'INSERT INTO t (v) VALUES (?)', params: ['y'] }]);
+
+  const busyOf = (instance) => instance.execs.find((sql) => BUSY_TIMEOUT_RE.test(sql));
+  const runBusy = busyOf(opened[0]);
+  const txBusy = busyOf(opened[1]);
+  assert.ok(runBusy, 'run() 必须设置 busy_timeout，否则官方客户端占库时写入会立刻失败');
+  assert.equal(runBusy, txBusy, '写路径必须与事务路径使用同一个锁等待预算');
+  const budget = Number(BUSY_TIMEOUT_RE.exec(runBusy)[1]);
+  assert.ok(budget >= 1000 && budget <= 10000, '锁等待预算应落在合理区间: ' + budget);
+
+  const failing = {
+    DatabaseSync: class {
+      exec() {}
+      prepare() {
+        throw Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR', errcode: 5 });
+      }
+      close() {}
+    },
+  };
+  await assert.rejects(
+    () => createSessionDb({ dbPath, nodeSqlite: failing }).run('INSERT INTO t (v) VALUES (?);', ['z']),
+    (error) => {
+      assert.match(error.message, /^sqlite 写入失败: /);
+      assert.match(error.message, /database is locked/);
+      assert.equal(error.causeCode, 'ERR_SQLITE_ERROR', '底层错误码不能丢，否则只能靠文案猜原因');
+      assert.equal(error.sqliteErrcode, 5, 'sqlite errcode 是排障的关键信息');
+      return true;
+    },
+  );
+});
+
+test('ACL 拒绝（EACCES/EPERM）是确定性失败：不重试、retryable=false、保留 errno', async (t) => {
+  const root = tempRoot(t);
+  const dbPath = path.join(root, 'denied.db');
+  fs.writeFileSync(dbPath, '');
+  let opens = 0;
+  const fakeSqlite = {
+    DatabaseSync: class {
+      constructor() { opens += 1; throw new Error('unable to open database file'); }
+    },
+  };
+  const realStat = fs.statSync;
+  const realAccess = fs.accessSync;
+  const deny = () => { const error = new Error('EACCES'); error.code = 'EACCES'; throw error; };
+  fs.statSync = deny;
+  fs.accessSync = deny;
+  try {
+    await assert.rejects(
+      () => createSessionDb({ dbPath, nodeSqlite: fakeSqlite, readRetryDelaysMs: [0, 0] }).all('SELECT 1;'),
+      (error) => {
+        assert.equal(error.code, SESSION_DB_UNREADABLE);
+        assert.equal(error.retryable, false, 'ACL 拒绝重试没有意义，不能进多轮同步重试');
+        assert.equal(error.aclDenied, true);
+        assert.equal(error.errno, 'EACCES', '权限错误必须带回 errno');
+        return true;
+      },
+    );
+    assert.equal(opens, 1, 'ACL 确定性失败只允许一次尝试（同步阻塞预算 ≤1 秒）');
+  } finally {
+    fs.statSync = realStat;
+    fs.accessSync = realAccess;
+  }
+
+  const realStat2 = fs.statSync;
+  fs.statSync = () => { const error = new Error('EPERM'); error.code = 'EPERM'; throw error; };
+  try {
+    const denied = translateDbError(
+      Object.assign(new Error('unable to open database file'), { code: 'SQLITE_CANTOPEN' }),
+      dbPath,
+      '写入',
+      { checkWritable: true },
+    );
+    assert.equal(denied.retryable, false, 'EPERM 同样是确定性失败');
+    assert.equal(denied.errno, 'EPERM');
+    assert.equal(denied.causeCode, 'SQLITE_CANTOPEN');
+  } finally {
+    fs.statSync = realStat2;
+  }
+});
+
+test('读重试的同步等待总预算不超过 1 秒', async (t) => {
+  const root = tempRoot(t);
+  const dbPath = path.join(root, 'budget.db');
+  fs.writeFileSync(dbPath, '');
+  let opens = 0;
+  const fakeSqlite = {
+    DatabaseSync: class {
+      constructor() { opens += 1; throw new Error('database is locked'); }
+    },
+  };
+  await assert.rejects(
+    () => createSessionDb({ dbPath, nodeSqlite: fakeSqlite, readRetryDelaysMs: [900, 900] }).all('SELECT 1;'),
+    (error) => {
+      assert.equal(error.code, SESSION_DB_UNREADABLE);
+      assert.equal(error.retryable, true);
+      return true;
+    },
+  );
+  assert.equal(opens, 2, '900+900ms 超过 1 秒预算，只允许等待一次（共两次打开）');
+});
+
+test('只读连接按真实路径复用，外部提交后立即可见，新增列不需重新打开', { skip: !hasNodeSqlite }, async (t) => {
+  const root = tempRoot(t);
+  const dbPath = path.join(root, 'reuse.db');
+  let reads = 0;
+  const counting = {
+    DatabaseSync: class extends nodeSqlite.DatabaseSync {
+      constructor(...args) {
+        super(...args);
+        if (args[1] && args[1].readOnly) reads += 1;
+      }
+    },
+  };
+  // dbPath 传函数 = daemon 的宿主会话库（长期存活、路径运行期可变），此时默认复用连接。
+  const db = createSessionDb({ dbPath: () => dbPath, nodeSqlite: counting });
+  await db.run('CREATE TABLE t (v TEXT);');
+  await db.run("INSERT INTO t (v) VALUES ('a');");
+  assert.deepEqual((await db.all('SELECT v FROM t;')).map((row) => row.v), ['a']);
+  assert.equal(reads, 1, '首次读取建立连接');
+  assert.deepEqual((await db.all('SELECT v FROM t;')).map((row) => row.v), ['a']);
+  assert.equal(reads, 1, '第二次读取必须复用同一个只读连接');
+
+  // 外部进程（官方客户端）写入并提交后，复用连接的下一次查询必须能读到新数据。
+  const external = new nodeSqlite.DatabaseSync(dbPath);
+  try {
+    external.prepare("INSERT INTO t (v) VALUES ('b')").run();
+    external.exec('ALTER TABLE t ADD COLUMN extra TEXT');
+  } finally {
+    external.close();
+  }
+  const rows = await db.all('SELECT v, extra FROM t ORDER BY rowid;');
+  assert.deepEqual(rows.map((row) => row.v), ['a', 'b'], '复用连接必须读到外部已提交的新数据');
+  assert.equal(rows[0].extra, null);
+  assert.equal(reads, 1, '不缓存预编译语句：新增列必须靠重新 prepare 才能读到');
+
+  // 库文件被整体替换后必须调用 invalidateReadCache，否则会继续返回旧数据。
+  assert.equal(invalidateReadCache(dbPath), 1, '按路径失效应关闭一个连接');
+  assert.deepEqual((await db.all('SELECT v FROM t;')).map((row) => row.v), ['a', 'b']);
+  assert.equal(reads, 2, '失效后必须重建连接');
+  assert.equal(invalidateReadCache(), 1, '不传参时清空全部缓存');
+  assert.equal(invalidateReadCache(), 0, '缓存已清空时再失效不应报错');
+});
+
+test('固定字符串路径的库不复用连接：读完即关，不长期占用用户文件', { skip: !hasNodeSqlite }, async (t) => {
+  const root = tempRoot(t);
+  const dbPath = path.join(root, 'one-off.db');
+  let reads = 0;
+  const counting = {
+    DatabaseSync: class extends nodeSqlite.DatabaseSync {
+      constructor(...args) {
+        super(...args);
+        if (args[1] && args[1].readOnly) reads += 1;
+      }
+    },
+  };
+  const db = createSessionDb({ dbPath, nodeSqlite: counting });
+  await db.run('CREATE TABLE t (v TEXT);');
+  await db.run("INSERT INTO t (v) VALUES ('a');");
+  assert.deepEqual((await db.all('SELECT v FROM t;')).map((row) => row.v), ['a']);
+  assert.deepEqual((await db.all('SELECT v FROM t;')).map((row) => row.v), ['a']);
+  assert.equal(reads, 2, '一次性库每次查询单独打开并关闭，避免锁住用户的文件');
+  assert.equal(invalidateReadCache(dbPath), 0, '没有缓存连接时失效应为 0');
+  // 没有句柄占用时临时目录必须能删掉（Windows 上被占用的文件会让 rmSync 抛 EPERM）。
+  fs.rmSync(root, { recursive: true, force: true });
+  assert.equal(fs.existsSync(root), false);
+});
+
+test('复用连接异常时关闭并从缓存删除，重建一次后直接返回结果', async (t) => {
+  const root = tempRoot(t);
+  const dbPath = path.join(root, 'rebuild.db');
+  fs.writeFileSync(dbPath, '');
+  const broken = new Set();
+  let constructed = 0;
+  let closed = 0;
+  const fakeSqlite = {
+    DatabaseSync: class {
+      constructor() {
+        constructed += 1;
+        this.id = constructed;
+      }
+      exec() {}
+      prepare() {
+        const id = this.id;
+        return {
+          all: () => {
+            if (broken.has(id)) throw new Error('database is locked');
+            return [{ value: id }];
+          },
+          run: () => ({ changes: 1, lastInsertRowid: 1 }),
+        };
+      }
+      close() { closed += 1; }
+    },
+  };
+  const db = createSessionDb({ dbPath: () => dbPath, nodeSqlite: fakeSqlite, readRetryDelaysMs: [400, 400, 400] });
+  assert.deepEqual((await db.all('SELECT 1;')).map((row) => row.value), [1]);
+  broken.add(1);
+  assert.deepEqual((await db.all('SELECT 1;')).map((row) => row.value), [2],
+    '重建后的连接必须直接把结果返回，而不是把瞬时故障抛给调用方');
+  assert.equal(constructed, 2, '只重建一次');
+  assert.equal(closed, 1, '失效的缓存连接必须被关闭');
+});
+
+test('sqlite3 CLI 回退把“库被锁”映射成不可读，并复用读预算', async (t) => {
+  const root = tempRoot(t);
+  const dbPath = path.join(root, 'cli.db');
+  fs.writeFileSync(dbPath, '');
+  const lockedError = () => new Error('sqlite3 CLI 执行失败(1): Runtime error: database is locked');
+
+  let calls = 0;
+  const flaky = async () => {
+    calls += 1;
+    if (calls <= 2) throw lockedError();
+    return JSON.stringify([{ value: 7 }]);
+  };
+  const db = createSessionDb({ dbPath, disableNodeSqlite: true, cliRunner: flaky, readRetryDelaysMs: [0, 0] });
+  assert.deepEqual((await db.all('SELECT 7 AS value;')).map((row) => row.value), [7]);
+  assert.equal(calls, 3, 'CLI 回退必须复用读路径的重试次数');
+
+  let attempts = 0;
+  const alwaysLocked = async () => { attempts += 1; throw lockedError(); };
+  await assert.rejects(
+    () => createSessionDb({ dbPath, disableNodeSqlite: true, cliRunner: alwaysLocked, readRetryDelaysMs: [0] }).all('SELECT 1;'),
+    (error) => {
+      assert.equal(error.code, SESSION_DB_UNREADABLE, '库被锁必须是 503 语义，不能退化成 500');
+      assert.equal(error.retryable, true);
+      return true;
+    },
+  );
+  assert.equal(attempts, 2);
+
+  let budgetCalls = 0;
+  const budgetLocked = async () => { budgetCalls += 1; throw lockedError(); };
+  await assert.rejects(
+    () => createSessionDb({
+      dbPath,
+      disableNodeSqlite: true,
+      cliRunner: budgetLocked,
+      readRetryDelaysMs: [900, 900],
+    }).all('SELECT 1;'),
+  );
+  assert.equal(budgetCalls, 2, 'CLI 回退同样受 1 秒同步等待总预算约束');
+
+  const seen = [];
+  const capturing = async (command, args, input) => {
+    seen.push({ command, args, input });
+    return '[]';
+  };
+  await createSessionDb({ dbPath, disableNodeSqlite: true, cliRunner: capturing }).all('SELECT 1;');
+  assert.deepEqual(seen[0].args.slice(0, 2), ['-readonly', '-json']);
+  assert.match(seen[0].input, /^\.timeout \d+\n/, 'CLI 读查询必须带锁等待窗口');
 });

@@ -69,9 +69,11 @@ test('上下文分母优先取 usage 自带窗口上限', () => {
   const api = usageApi();
   assert.equal(api.conversationUsageContextTokens({ lastTokens: 104221, inputTokens: 104221 }), 104221);
   assert.equal(api.conversationUsageContextLimit({ maxAllowedSize: 300000 }), 300000);
+  assert.equal(api.conversationUsageContextLimit({ maxAllowedSize: '300K' }), 300000, '宿主给字符串上限时同样要解析，不能丢分母');
+  assert.equal(api.conversationUsageContextLimit({ contextWindow: '1M' }), 1000000);
   assert.equal(api.conversationUsageContextLimit({ contextWindow: 200000 }), 200000);
   assert.equal(api.conversationUsageContextLimit({}), 0, '取不到时返回 0，交给页面兜底而不是猜窗口');
-  assert.match(injectSource, /usageNumber\(last\.maxAllowedSize\)/, '指标必须使用宿主回报的分母');
+  assert.match(injectSource, /usageLengthValue\(last\.maxAllowedSize\)/, '指标必须使用宿主回报的分母，且容忍 300K/1M 字符串');
   assert.match(injectSource, /usageNumber\(last\.lastTokens\) \|\| usageNumber\(last\.promptTokens\)/);
 });
 
@@ -452,7 +454,7 @@ test('指标搬到每条回答末尾：每轮四项，最后一轮才带会话�
   const syncBranch = injectSource.slice(injectSource.indexOf('function syncMessageUsageCards'), injectSource.indexOf('function buildUsageSlider'));
   assert.match(syncBranch, /agent\.querySelector\('\.cr-agent__body'\)/, '卡片插进回答正文容器');
   assert.match(syncBranch, /footerBlock[\s\S]{0,200}insertBefore\(card, footerBlock\)/, '卡片排在宿主操作栏之前');
-  assert.match(syncBranch, /if \(!agents\.length\) agents = Array\.prototype\.slice\.call\(document\.querySelectorAll\('\.cr-agent'\)\)/, '没有 data-message-id 时退回全部回答节点');
+  assert.match(syncBranch, /if \(!agents\.length\) \{\s*agents = Array\.prototype\.slice\.call\(document\.querySelectorAll\('\.cr-agent,\.cb-assistant-message'\)\);\s*\}/, '没有 data-message-id 时退回全部回答节点');
 });
 
 test('调宽后仍可拖动且松手不回跳', () => {
@@ -826,9 +828,9 @@ test('工具与子智能体调用可聚合', () => {
 });
 
 test('上下文分母与宿主「上下文用量」同源（maxAllowedSize 优先）', () => {
-  assert.match(injectSource, /limit: usageNumber\(cu\.maxAllowedSize\) \|\| selectedLength \|\| usageNumber\(cu\.contextWindow\)/,
+  assert.match(injectSource, /limit: usageLengthValue\(cu\.maxAllowedSize\) \|\| selectedLength \|\| usageLengthValue\(cu\.contextWindow\)/,
     '官方面板的分母是 maxAllowedSize，小窗必须一致，不能因为滑条拨到 600K 就显示另一套百分比');
-  assert.doesNotMatch(injectSource, /limit: selectedLength \|\| usageNumber\(cu\.maxAllowedSize\)/,
+  assert.doesNotMatch(injectSource, /limit: selectedLength \|\| usageLengthValue\(cu\.maxAllowedSize\)/,
     '旧的「已选窗口优先」会让小窗和官方面板各算一套');
 });
 

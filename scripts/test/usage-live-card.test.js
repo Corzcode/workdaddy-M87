@@ -241,7 +241,7 @@ test('本会话没有消息 id 时也能挂上指标卡', () => {
     injectSource.indexOf('function syncMessageUsageCards('),
     injectSource.indexOf('// 单条滑条骨架'),
   );
-  assert.match(sync, /if \(!agents\.length\) agents = Array\.prototype\.slice\.call\(document\.querySelectorAll\('\.cr-agent'\)\);/,
+  assert.match(sync, /if \(!agents\.length\) \{\s*agents = Array\.prototype\.slice\.call\(document\.querySelectorAll\('\.cr-agent,\.cb-assistant-message'\)\);\s*\}/,
     '没有 data-message-id 时退回全部回答节点');
   assert.match(sync, /if \(!assignments\.length && turns\.length && agents\.length\) \{[\s\S]{0,320}agents\[agents\.length - 1 - pi\],\s*turn: turns\[turns\.length - 1 - pi\]/,
     '一条 id 都对不上时按「最新对最新」配对');

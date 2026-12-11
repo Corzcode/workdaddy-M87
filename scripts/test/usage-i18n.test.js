@@ -74,6 +74,21 @@ test('占位里的时长片段换成英文单位，不出现「1 hour51 min」',
   assert.doesNotMatch(translated, /hour\d/, '数字与单位之间不能粘连');
 });
 
+test('品牌动态句在非 WorkDaddy 客户端也能翻译（含 {brand} 开头条目）', () => {
+  // {brand} 开头的条目首字符不是中文，旧匹配器按首字符预筛会整条跳过。
+  assert.equal(en('WorkDaddy，点击打开面板，可拖动'), 'WorkDaddy. Click to open the panel; drag to move');
+  assert.equal(en('CodeDaddy 登录桥接不可用'), 'CodeDaddy login bridge unavailable');
+  assert.equal(en('CodeDaddy 即将退出并重新打开到登录页'), 'CodeDaddy will exit and reopen to the login page');
+  assert.equal(en('解决 CodeDaddy 不支持多个同名模型的问题。'),
+    'Solves CodeDaddy not supporting multiple models with the same name.');
+  assert.equal(en('设置已保存，刷新 CodeDaddy 后生效'), 'Saved. Reload CodeDaddy to apply.');
+  assert.equal(en('分支副本会保留为独立会话；CodeDaddy 云端可能看到会话在不同账号间转移，属预期行为。如果云端同步异常，可用备份恢复。').includes('CodeDaddy cloud'), true,
+    '宿主名进入整句模板后仍要整句翻译');
+  assert.equal(en('正在恢复备份并重启 CodeDaddy，请稍候…'), 'Restoring the backup and restarting CodeDaddy — please wait…');
+  assert.equal(en('还没有备份账号。打开/登录一次 CodeDaddy 后会自动备份；也可以点右上角账号互通导入其他产品已登录的账号。').includes('No account backups yet'), true);
+  assert.doesNotMatch(en('已登录 张三，请刷新 CodeDaddy 窗口'), /刷新|窗口/, '账号名保留，固定文案必须翻译');
+});
+
 test('i18n 扫描覆盖面板之外的注入层根节点，并观察整个 body', () => {
   const scope = injectSource.slice(
     injectSource.indexOf('var WBS_I18N_SCOPE = ['),

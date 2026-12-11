@@ -11,6 +11,8 @@ const { pollRendererAccount, createOwnershipMigration } = require('../ownership-
 // 已经换了身份，提前迁移会把会话归属交给尚未生效的账号。
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+// 队列内部的串行链可能跨多轮微任务，等待多轮以拿到稳定结果。
+const settle = async () => { for (let i = 0; i < 6; i += 1) await flush(); };
 
 function createTimerHarness() {
   const timers = new Map();
@@ -244,30 +246,156 @@ test('重试队列：同一 uid 重复入队只迁移一次，避免重复迁移
   assert.equal(queue.status(), null);
 });
 
-test('重试队列：切换到新账号时作废旧账号的待处理项', async () => {
+test('重试队列：切到新账号不再丢弃旧账号的待迁移项，切回后继续处理', async () => {
   const harness = createTimerHarness();
   const migrations = [];
+  let rendererUid = '';
   const queue = createOwnershipMigration({
-    confirm: async () => 'timeout',
+    confirm: async (uid) => (uid === rendererUid ? 'confirmed' : 'timeout'),
     migrate: async (uid) => { migrations.push(uid); },
     setTimeout: harness.setTimeout,
     clearTimeout: harness.clearTimeout,
   });
 
   queue.enqueue('uid-a');
-  await flush();
-  const staleTimer = harness.activeTimers()[0];
-  assert.ok(staleTimer, '旧账号必须有待处理重试');
+  await settle();
+  assert.equal(queue.pendingCount(), 1);
+  assert.deepEqual(harness.delays(), [5000]);
 
+  // 切到 B：B 立即确认并迁移；A 的待迁移项必须保留，且不得被迁到 B 名下。
+  rendererUid = 'uid-b';
   queue.enqueue('uid-b');
-  await flush();
-  assert.equal(staleTimer.active, false, '旧账号的重试必须被清除');
-  assert.deepEqual(queue.status() && queue.status().uid, 'uid-b');
-  assert.equal(harness.activeTimers().length, 1);
+  await settle();
+  assert.deepEqual(migrations, ['uid-b']);
+  assert.equal(queue.pendingCount(), 1);
+  assert.equal(queue.status().uid, 'uid-a');
+  assert.deepEqual(queue.list().map((item) => item.uid), ['uid-a']);
 
-  staleTimer.fn();
-  await flush();
+  // A 的重试仍然有效；此时渲染进程是 B，A 无法确认，只能继续等待，不能迁移。
+  await harness.fire();
+  assert.deepEqual(migrations, ['uid-b'], '旧账号未确认前不得迁移');
+  assert.equal(queue.pendingCount(), 1);
+
+  // 切回 A：确认通过后继续补迁移并出队。
+  rendererUid = 'uid-a';
+  await harness.fire();
+  assert.deepEqual(migrations, ['uid-b', 'uid-a']);
+  assert.equal(queue.pendingCount(), 0);
+});
+
+test('重试队列：CDP 未连接（unavailable）不得迁移，按有界间隔重试后放弃并留日志', async () => {
+  const harness = createTimerHarness();
+  const migrations = [];
+  const logs = [];
+  const queue = createOwnershipMigration({
+    confirm: async () => 'unavailable',
+    migrate: async (uid) => { migrations.push(uid); },
+    setTimeout: harness.setTimeout,
+    clearTimeout: harness.clearTimeout,
+    log: (line) => logs.push(line),
+  });
+
+  queue.enqueue('uid-a');
+  await settle();
+  // 渲染进程账号不可确认时迁移会把归属交给错误账号，必须一次都不迁移。
   assert.deepEqual(migrations, []);
+  assert.equal(queue.pendingCount(), 1);
+  assert.deepEqual(harness.delays(), [15000]);
+  assert.ok(
+    logs.some((line) => line.includes('CDP 未连接') && line.includes('1/5')),
+    '必须留下可诊断的未连接日志：' + JSON.stringify(logs),
+  );
+
+  const delays = [];
+  for (let i = 0; i < 5; i += 1) {
+    delays.push(harness.delays()[0]);
+    await harness.fire();
+  }
+  assert.deepEqual(delays, [15000, 30000, 60000, 120000, 300000], '未连接重试必须有明确上限');
+  assert.deepEqual(migrations, []);
+  assert.equal(queue.pendingCount(), 0);
+  assert.equal(harness.activeTimers().length, 0);
+  assert.equal(queue.status().failed, true);
+});
+
+test('重试队列：多个账号同时待迁移时各自保留，status 附带完整队列', async () => {
+  const harness = createTimerHarness();
+  const queue = createOwnershipMigration({
+    confirm: async () => 'timeout',
+    migrate: async () => { throw new Error('不应迁移'); },
+    setTimeout: harness.setTimeout,
+    clearTimeout: harness.clearTimeout,
+  });
+
+  queue.enqueue('uid-a');
+  queue.enqueue('uid-b');
+  await settle();
+  assert.equal(queue.pendingCount(), 2);
+  assert.deepEqual(harness.delays().sort((x, y) => x - y), [5000, 5000]);
+
+  const state = queue.status();
+  assert.equal(state.uid, 'uid-a');
+  assert.deepEqual(state.pending.map((item) => item.uid), ['uid-a', 'uid-b']);
+
+  // 两个账号各自重试，互不影响。
+  await harness.fire();
+  assert.equal(queue.pendingCount(), 2);
+  assert.deepEqual(harness.delays().sort((x, y) => x - y), [5000, 15000]);
+});
+
+test('重试队列：迁移确定性失效（会话已不存在）直接出队，不再重试', async () => {
+  const harness = createTimerHarness();
+  let attempts = 0;
+  const queue = createOwnershipMigration({
+    confirm: async () => 'confirmed',
+    migrate: async () => {
+      attempts += 1;
+      const error = new Error('会话已不存在');
+      error.fatal = true;
+      throw error;
+    },
+    setTimeout: harness.setTimeout,
+    clearTimeout: harness.clearTimeout,
+  });
+
+  queue.enqueue('uid-a');
+  await settle();
+  assert.equal(attempts, 1);
+  assert.equal(queue.pendingCount(), 0);
+  assert.equal(harness.activeTimers().length, 0);
+  assert.deepEqual(harness.delays(), []);
+  const failed = queue.status();
+  assert.equal(failed.failed, true);
+  assert.match(failed.lastError, /会话已不存在/);
+});
+
+test('重试队列：同一 uid+sessionId 重复入队只迁移一次', async () => {
+  const harness = createTimerHarness();
+  const migrations = [];
+  const queue = createOwnershipMigration({
+    confirm: async () => 'confirmed',
+    migrate: async (uid, sessionId) => { migrations.push([uid, sessionId]); },
+    setTimeout: harness.setTimeout,
+    clearTimeout: harness.clearTimeout,
+  });
+
+  await Promise.all([
+    queue.enqueue('uid-a', 's-1'),
+    queue.enqueue('uid-a', 's-1'),
+    queue.enqueue('uid-a', 's-1'),
+  ]);
+  await settle();
+  assert.deepEqual(migrations, [['uid-a', 's-1']]);
+
+  // 成功迁移后再次入队同一 uid+sessionId 也直接去重，不重复迁移。
+  await queue.enqueue('uid-a', 's-1');
+  await settle();
+  assert.deepEqual(migrations, [['uid-a', 's-1']]);
+
+  // 不同 sessionId 仍然各自入队。
+  await queue.enqueue('uid-a', 's-2');
+  await settle();
+  assert.deepEqual(migrations, [['uid-a', 's-1'], ['uid-a', 's-2']]);
 });
 
 test('daemon 接线：切号走确认队列，/api/status 暴露 pendingOwnershipMigration', () => {

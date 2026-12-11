@@ -307,6 +307,95 @@ test('恢复可以按 lineage 一次解除全部账号的排除', (t) => {
   assert.deepEqual(readLineage(dataDir).excludedUids, []);
 });
 
+// 面板删除（deleteSessionCopies）会真正删掉会话行，所以登记排除之后还要把成员表与
+// sessionIndex 一起摘掉。审查 F1：只要索引被清空，恢复就再也找不到这条 lineage，
+// 排除永远解不掉，后续同步也不会再生成副本——恢复变成假成功。删除必须留下墓碑，
+// 恢复才能据它按 lineage 解除排除。这里按 daemon 的真实调用顺序复现整条链路。
+function panelDelete(dataDir, rows) {
+  lib.recordSessionDeletion(dataDir, rows, { preserveMembers: true });
+  lib.recordSessionDeletion(dataDir, rows);
+}
+
+test('面板删除后恢复仍能按 lineage 解除排除，并重新参与同步', (t) => {
+  const dataDir = temporaryDataDir(t);
+  panelDelete(dataDir, [
+    { id: 'sess-a', user_id: 'uid-a' },
+    { id: 'sess-b', user_id: 'uid-b' },
+  ]);
+
+  // 删除完成：索引与成员都摘掉了，排除仍然有效（挡住下一次全量同步）。
+  assert.equal(lib.getAutoCopySession(dataDir, 'uid-a', 'sess-a').lineageId, null);
+  assert.deepEqual(readLineage(dataDir).members, []);
+  assert.equal(lib.isAutoCopyTargetExcluded(dataDir, 'lineage-shared', 'uid-a'), true);
+  assert.equal(lib.isAutoCopyTargetExcluded(dataDir, 'lineage-shared', 'uid-b'), true);
+  // 旧的恢复通道在索引清空后确实找不到 lineage：这就是被锁死的根因。
+  assert.equal(
+    lib.clearAutoCopyDeletionExclusions(dataDir, [{ id: 'sess-a', user_id: 'uid-a' }], { lineageWide: true }),
+    0
+  );
+
+  const released = lib.releaseSessionDeletionLineage(dataDir, 'uid-a', 'sess-a');
+  assert.equal(released.released, true);
+  assert.equal(released.lineageId, 'lineage-shared');
+  assert.deepEqual(released.members, [{ uid: 'uid-a', id: 'sess-a' }]);
+  // 排除解除 + 会话重新挂回 lineage，下一次同步才能为其它账号重新生成副本。
+  assert.equal(lib.isAutoCopyTargetExcluded(dataDir, 'lineage-shared', 'uid-a'), false);
+  assert.equal(lib.isAutoCopyTargetExcluded(dataDir, 'lineage-shared', 'uid-b'), false);
+  assert.equal(lib.getAutoCopySession(dataDir, 'uid-a', 'sess-a').lineageId, 'lineage-shared');
+  assert.deepEqual(lib.getAutoCopyRules(dataDir, 'uid-a').sessionIds, ['sess-a']);
+  assert.equal(readLineage(dataDir).enabled, true);
+  assert.equal(readLineage(dataDir).deletedMembers, undefined, '解除后墓碑必须清理');
+  // 同源展开重新可见：恢复后被删除范围不再丢失。
+  assert.deepEqual(
+    lib.collectLineageMembersForDelete(dataDir, ['sess-a']).map((member) => member.id),
+    ['sess-a']
+  );
+});
+
+test('恢复解除是幂等的：重复调用不再改写元数据', (t) => {
+  const dataDir = temporaryDataDir(t);
+  panelDelete(dataDir, [
+    { id: 'sess-a', user_id: 'uid-a' },
+    { id: 'sess-b', user_id: 'uid-b' },
+  ]);
+  const first = lib.releaseSessionDeletionLineage(dataDir, 'uid-a', 'sess-a');
+  const metaFile = path.join(dataDir, 'meta.json');
+  const before = fs.readFileSync(metaFile, 'utf8');
+  const second = lib.releaseSessionDeletionLineage(dataDir, 'uid-a', 'sess-a');
+  assert.deepEqual(second, first, '重复调用结果必须稳定');
+  assert.equal(fs.readFileSync(metaFile, 'utf8'), before, '已解除时不应再次写盘');
+});
+
+test('恢复任一账号的副本都会解除整条 lineage 的排除', (t) => {
+  const dataDir = temporaryDataDir(t);
+  panelDelete(dataDir, [
+    { id: 'sess-a', user_id: 'uid-a' },
+    { id: 'sess-b', user_id: 'uid-b' },
+  ]);
+  const released = lib.releaseSessionDeletionLineage(dataDir, 'uid-b', 'sess-b');
+  assert.equal(released.released, true);
+  assert.deepEqual(released.members, [{ uid: 'uid-b', id: 'sess-b' }]);
+  assert.equal(lib.isAutoCopyTargetExcluded(dataDir, 'lineage-shared', 'uid-a'), false);
+  assert.equal(lib.getAutoCopySession(dataDir, 'uid-b', 'sess-b').lineageId, 'lineage-shared');
+});
+
+test('没有对应 lineage 或账号不匹配时不释放任何东西', (t) => {
+  const dataDir = temporaryDataDir(t);
+  assert.deepEqual(lib.releaseSessionDeletionLineage(dataDir, 'uid-a', 'sess-missing'), {
+    released: false, lineageId: null, members: [],
+  });
+
+  panelDelete(dataDir, [{ id: 'sess-a', user_id: 'uid-a' }]);
+  // 归属必须由 uid + id 证明，不能凭 id 猜测（缺 lineage 映射时尤其如此）。
+  assert.deepEqual(lib.releaseSessionDeletionLineage(dataDir, 'uid-z', 'sess-a'), {
+    released: false, lineageId: null, members: [],
+  });
+  assert.equal(lib.isAutoCopyTargetExcluded(dataDir, 'lineage-shared', 'uid-a'), true, '不匹配时排除必须原样保留');
+  assert.deepEqual(lib.releaseSessionDeletionLineage(dataDir, '', ''), {
+    released: false, lineageId: null, members: [],
+  });
+});
+
 // 把 daemon 里的核对函数原样放进沙箱跑一遍：只替换 SQLite、元数据读写与删除核心，
 // 校验「哪些账号的副本会被真正删掉、哪些会被当成恢复而解除排除」的真实判断。
 function reconcileSandbox() {

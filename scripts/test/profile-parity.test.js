@@ -258,3 +258,66 @@ test('README 单产品构建示例必须写 profile id，不能写包名', () =>
   );
   assert.doesNotMatch(readme, /WORKDADDY_BUILD_PROFILE=codedaddycn/, 'codedaddycn 是包名，不是 profile id');
 });
+test('切号后同时刷新 IDE 与面板页，并复核渲染账号', () => {
+  assert.match(daemonSource, /已刷新 CodeDaddy 面板页/, '切号后必须刷新 agentManager 面板页');
+  assert.match(daemonSource, /await reloadWorkBuddyPage\(\{ waitForInjection: false, account: acct \}\);[\s\S]{0,80}已刷新 CodeDaddy 面板页/, '面板页刷新与日志绑定');
+  assert.match(daemonSource, /readRendererAccountUid\(\)[\s\S]{0,240}补刷一次/, '刷新 2.5s 后复核渲染账号，不匹配补刷');
+  assert.match(nativeSource, /未找到原生认证入口\|结构不兼容/, '认证服务未注册时允许有界重试');
+  assert.match(nativeSource, /300 \* \(attempt \+ 1\)/, '重试退避间隔');
+  assert.match(nativeSource, /attempt === 2[\s\S]{0,80}throw error/, '调试端口最多重试三次');
+});
+
+test('CodeDaddy 宿主差异必须逐项登记能力矩阵', () => {
+  // 未登记差异会被 inject.js 里的身份判断静默实现（死入口、少卡片），
+  // 因此这里把五个差异项的取值锁死，任何一侧调整都必须同时改矩阵与实现。
+  const expectations = {
+    sessionFork: { 'workbuddy-cn': true, 'workbuddy-ai': true, 'codebuddy-cn': false, 'codebuddy-intl': false },
+    sidebarGroups: { 'workbuddy-cn': true, 'workbuddy-ai': true, 'codebuddy-cn': false, 'codebuddy-intl': false },
+    softwareRendering: { 'workbuddy-cn': false, 'workbuddy-ai': true, 'codebuddy-cn': false, 'codebuddy-intl': false },
+    clientTempCleanup: { 'workbuddy-cn': true, 'workbuddy-ai': true, 'codebuddy-cn': false, 'codebuddy-intl': false },
+    avatarLibrary: { 'workbuddy-cn': true, 'workbuddy-ai': true, 'codebuddy-cn': false, 'codebuddy-intl': false },
+  };
+  for (const [key, values] of Object.entries(expectations)) {
+    assert.ok(CAPABILITY_MATRIX.differences[key], `${key} 必须登记在 CAPABILITY_MATRIX.differences`);
+    for (const [id, expected] of Object.entries(values)) {
+      assert.equal(PROFILES[id].capabilities[key], expected, `${id} 的 ${key} 必须为 ${expected}`);
+    }
+  }
+  // robotStyle 四产品同值，必须留在 shared，不能继续谎称是差异。
+  assert.equal(CAPABILITY_MATRIX.differences.robotStyle, undefined, 'robotStyle 不能继续登记为差异项');
+  assert.equal(CAPABILITY_MATRIX.shared.robotStyle, 'black', 'robotStyle 必须登记在 shared');
+  // clientName 只有 PROFILES.name 一份事实源。
+  assert.equal(CAPABILITY_MATRIX.differences.clientName, undefined, 'clientName 不能继续在差异表里抄一份');
+  for (const id of Object.keys(PROFILES)) {
+    assert.equal(PROFILES[id].capabilities.clientName, PROFILES[id].name, `${id} 的 clientName 必须从 name 派生`);
+  }
+});
+
+test('会话分支、侧边栏分组与两张设置卡不得按 profile 身份门禁', () => {
+  assert.doesNotMatch(injectSource, /PROFILE_ID\.indexOf\('codebuddy-'\)/, 'inject 不能用字符串前缀判断宿主');
+  // 只看「CAPS.sessionFork 出现过」会被注释或无关引用蒙混过关，必须锁定实际分支表达式。
+  assert.match(injectSource, /fork: CAPS\.sessionFork !== false && readForkEnabled\(\)/, '分支开关初值必须由 CAPS.sessionFork 决定');
+  assert.match(injectSource, /CAPS\.sessionFork === false \? '' :/, '分支设置行必须由 CAPS.sessionFork 决定');
+  assert.match(injectSource, /CAPS\.sessionFork === false \|\| !sessState\.fork/, '逐消息分支按钮必须由 CAPS.sessionFork 撤除');
+  assert.match(injectSource, /if \(CAPS\.sidebarGroups !== false\) \{/, '侧边栏分组必须由 CAPS.sidebarGroups 决定');
+  assert.match(injectSource, /CAPS\.softwareRendering === true/, '软件渲染卡必须由 CAPS.softwareRendering 决定');
+  assert.match(injectSource, /CAPS\.clientTempCleanup !== false/, '客户端临时文件卡必须由 CAPS.clientTempCleanup 决定');
+  assert.match(injectSource, /typeof CAPS\.avatarLibrary === 'boolean'/, '头像库与毛玻璃选项必须由 CAPS.avatarLibrary 决定');
+
+  const forkAt = daemonSource.indexOf('/api/sessions/fork');
+  assert.ok(forkAt > 0, '找不到 /api/sessions/fork 路由');
+  const forkBlock = daemonSource.slice(forkAt, forkAt + 900);
+  assert.match(forkBlock, /!PROFILE\.capabilities\.sessionFork/, '分支接口必须读 capabilities.sessionFork');
+  assert.doesNotMatch(forkBlock, /PROFILE\.kind\s*!==\s*'workbuddy'/, '分支接口不能再按 profile 身份拒绝');
+
+  const sidebarAt = daemonSource.indexOf('/api/sidebar-groups/maps');
+  assert.ok(sidebarAt > 0, '找不到侧边栏分组接口');
+  const sidebarBlock = daemonSource.slice(sidebarAt, sidebarAt + 600);
+  assert.match(sidebarBlock, /!PROFILE\.capabilities\.sidebarGroups/, '侧边栏分组必须读 capabilities.sidebarGroups');
+  assert.doesNotMatch(sidebarBlock, /PROFILE\.kind\s*!==\s*'workbuddy'/, '侧边栏分组不能再按 profile 身份拒绝');
+
+  const dedupeAt = daemonSource.indexOf('function dedupeSharedPoolSpaces');
+  assert.ok(dedupeAt > 0, '找不到 dedupeSharedPoolSpaces');
+  const dedupeBlock = daemonSource.slice(dedupeAt, dedupeAt + 900);
+  assert.match(dedupeBlock, /!PROFILE\.capabilities\.poolDedupe/, '共享池去重必须读 capabilities.poolDedupe');
+});

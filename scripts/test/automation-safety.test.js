@@ -119,7 +119,7 @@ test('内置任务提示写明可以复制后修改，且字号大于定时提�
   assert.ok(size >= 12, `内置任务提示字号要读得清，当前 ${size}px`);
 });
 
-test('旧版本退休过的手动保活任务会在启动时重新接纳', (t) => {
+test('reAdmitBuiltinTask 仅在任务本体不存在时清理旧标记', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-readmit-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const markerFile = path.join(root, 'automation-builtins.json');
@@ -253,16 +253,14 @@ test('内置任务默认开启，升级采用新定时，国产域名按产品�
   }
 });
 
-test('手动保活任务保留，但只能手动触发并显著标注模拟活跃风险', () => {
+test('逐账号手动保活任务已下架，启动时清理旧副本且不再安装', () => {
   const file = path.join(__dirname, '..', 'builtin', 'automations', 'keep-accounts-active.json');
-  const task = JSON.parse(fs.readFileSync(file, 'utf8'));
-  assert.equal(task.trigger.type, 'manual', '保活任务不允许改成自动触发');
-  assert.equal(task.schedule.type, 'manual', '保活任务不允许挂定时计划');
-  assert.match(task.description, /模拟活跃/, '任务说明必须标注模拟活跃');
-  assert.match(task.description, /仅在你明确需要时手动运行/, '任务说明必须提示手动运行');
-  assert.match(daemonSource, /keep-accounts-active\.json/, '内置预设必须重新安装该任务');
-  assert.doesNotMatch(daemonSource, /removeBuiltinTasks\(DATA_DIR, \['keep-accounts-active-1-plus-1'\]\)/,
-    '不能一边安装一边退休同一个任务');
-  assert.match(daemonSource, /reAdmitBuiltinTask\(DATA_DIR, 'keep-accounts-active-1-plus-1'\)/,
-    '旧版本退休过的任务必须在启动时重新接纳');
+  assert.equal(fs.existsSync(file), false, '保活预设不应再随安装包分发');
+  assert.doesNotMatch(daemonSource, /keep-accounts-active\.json/, '启动清单不得再安装该任务');
+  assert.doesNotMatch(daemonSource, /reAdmitBuiltinTask\(DATA_DIR, 'keep-accounts-active-1-plus-1'\)/,
+    '已下架任务不得在启动时重新接纳');
+  assert.match(daemonSource, /removeBuiltinTasks\(DATA_DIR, \['keep-accounts-active-1-plus-1'\]\)/,
+    '启动时必须清理旧版本安装的副本');
+  assert.doesNotMatch(injectSource, /['"]keep-accounts-active-1-plus-1['"]\s*:/,
+    '文案表不得再维护已下架任务的说明');
 });

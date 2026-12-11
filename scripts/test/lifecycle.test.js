@@ -184,3 +184,99 @@ test('Windows 防休眠进程随 daemon 退出，不留下永久阻止休眠的 
   assert.match(daemon, /while\(Get-Process -Id " \+ process\.pid \+ " -ErrorAction SilentlyContinue\)/);
   assert.ok(!daemon.includes('while($true){ [WB.WSleep]'));
 });
+test('客户端退出后重启不再撞旧实例权限错误', () => {
+  const launcher = readSource('win-launcher.js');
+  assert.match(launcher, /async function waitForNativeWorkBuddyGone\(timeoutMs\)/, '新增等待旧客户端退出的轮询');
+  assert.match(launcher, /if \(result\.status === 11\) return true;/, '权限不足按运行中处理，交给等待重试');
+  assert.match(launcher, /result\.status === 11 && await waitForNativeWorkBuddyGone\(15000\)/, '权限错误后先等旧实例自行退出');
+  assert.match(launcher, /waitForNativeWorkBuddyGone\(2000\)/, '重启前先给正在退出的客户端留出收尾时间');
+  assert.match(launcher, /await stopNativeWorkBuddy\(\);/, '停止流程改为异步等待');
+  assert.ok(!/^\s*stopNativeWorkBuddy\(\);/m.test(launcher), '不能再有未等待的同步停止调用');
+});
+
+// ── F13：daemon 重启退避只在稳定运行 60 秒后重置，定时器句柄必须可清理 ──────
+function watchdogBackoffSandbox() {
+  const vm = require('node:vm');
+  const source = readSource('watchdog.js');
+  const start = source.indexOf('let child = null;');
+  const end = source.indexOf('// 与 daemon 的 armInstallingWatchdog 同一上限');
+  assert.ok(start >= 0 && end > start, 'watchdog 退避定时器必须可定位');
+  const timers = new Map();
+  let nextId = 1;
+  const sandbox = {
+    timers,
+    setTimeout: (fn, ms) => {
+      const id = nextId++;
+      timers.set(id, { id, fn, ms });
+      return id;
+    },
+    clearTimeout: (id) => { timers.delete(id); },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(
+    source.slice(start, end) +
+      '\nthis.armStableRunReset = armStableRunReset;' +
+      '\nthis.clearStableRunTimer = clearStableRunTimer;' +
+      '\nthis.clearRestartTimer = clearRestartTimer;' +
+      '\nthis.armRestartTimer = (delay) => { clearRestartTimer(); restartTimer = setTimeout(() => {}, delay); };' +
+      '\nthis.getRestartDelay = () => restartDelay;' +
+      '\nthis.setRestartDelay = (value) => { restartDelay = value; };' +
+      '\nthis.pendingTimers = () => Array.from(timers.values());' +
+      '\nthis.RESTART_DELAY_BASE = RESTART_DELAY_BASE;' +
+      '\nthis.RESTART_DELAY_MAX = RESTART_DELAY_MAX;' +
+      '\nthis.RESTART_STABLE_MS = RESTART_STABLE_MS;',
+    sandbox
+  );
+  return sandbox;
+}
+
+test('watchdog 退避只在稳定运行 60 秒后重置，且定时器不叠加、可清理', () => {
+  const source = readSource('watchdog.js');
+  const sandbox = watchdogBackoffSandbox();
+  assert.equal(sandbox.RESTART_DELAY_BASE, 3000);
+  assert.equal(sandbox.RESTART_DELAY_MAX, 60000);
+  assert.equal(sandbox.RESTART_STABLE_MS, 60000, '稳定运行阈值必须是 60 秒');
+
+  // 未满 60 秒：退避保持当前值。
+  sandbox.setRestartDelay(24000);
+  sandbox.armStableRunReset();
+  let pending = sandbox.pendingTimers();
+  assert.equal(pending.length, 1, '启动时只允许有一个稳定运行计时器');
+  assert.equal(pending[0].ms, 60000);
+  assert.equal(sandbox.getRestartDelay(), 24000, '未到 60 秒不得重置退避');
+  sandbox.timers.delete(pending[0].id);
+  pending[0].fn();
+  assert.equal(sandbox.getRestartDelay(), 3000, '满 60 秒才回到基准值');
+
+  // 连续启动不叠加定时器；未满 60 秒就退出时必须撤销。
+  sandbox.armStableRunReset();
+  sandbox.armStableRunReset();
+  assert.equal(sandbox.pendingTimers().length, 1, '重复启动不得叠加稳定运行计时器');
+  sandbox.clearStableRunTimer();
+  assert.equal(sandbox.pendingTimers().length, 0, 'daemon 提前退出必须撤掉稳定运行计时器');
+  sandbox.clearStableRunTimer();
+  sandbox.clearRestartTimer();
+
+  // 重启定时器同样只保留一个句柄。
+  sandbox.armRestartTimer(3000);
+  sandbox.armRestartTimer(6000);
+  assert.equal(sandbox.pendingTimers().length, 1, '重启定时器不得叠加');
+  assert.equal(sandbox.pendingTimers()[0].ms, 6000);
+  sandbox.clearRestartTimer();
+  assert.equal(sandbox.pendingTimers().length, 0);
+
+  // 源码接线：exit 回调先撤销稳定运行计时再判重启；shutdown 同时清理两个句柄。
+  const exitBlock = source.slice(source.indexOf("child.on('exit'"), source.indexOf('function shutdown'));
+  assert.ok(exitBlock.indexOf('clearStableRunTimer();') > 0, 'daemon 退出必须撤销稳定运行计时');
+  assert.ok(
+    exitBlock.indexOf('clearStableRunTimer();') < exitBlock.indexOf('reconcileUpdateAttempt()'),
+    '撤销动作必须发生在重启判定之前'
+  );
+  assert.match(source, /clearRestartTimer\(\);\n\s*restartTimer = setTimeout\(startDaemon, delay\);/);
+  assert.match(source, /armStableRunReset\(\);\n\}/);
+  assert.match(source, /restartDelay = Math\.min\(restartDelay \* 2, RESTART_DELAY_MAX\)/);
+  assert.match(source, /function shutdown\(\) \{[\s\S]{0,300}clearRestartTimer\(\);[\s\S]{0,100}clearStableRunTimer\(\);/);
+  // 旧的「启动即排 60 秒重置」必须消失，watchdog 里也不允许残留 interval。
+  assert.doesNotMatch(source, /setTimeout\(\(\) => \{ restartDelay = 3000; \}, 60000\);/);
+  assert.doesNotMatch(source, /setInterval\(/);
+});

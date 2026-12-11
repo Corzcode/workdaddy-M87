@@ -9,10 +9,10 @@ const {writeSessionBusChanges, reconcileSessionMigrations} = require('../codebud
 const {createCodeBuddyFiles} = require('../codebuddy-files');
 const {createCodeBuddySessionStore} = require('../codebuddy-session-store');
 
-function fixture(t) {
+function fixture(t, options={}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codedaddy-migration-'));
   t.after(()=>fs.rmSync(root, {recursive:true, force:true}));
-  const files = createCodeBuddyFiles({root, sync:{}, journalPath:path.join(root, 'state', 'migration.json')});
+  const files = createCodeBuddyFiles({root, sync:{}, journalPath:path.join(root, 'state', 'migration.json'), ...options});
   const workspaceHash = crypto.createHash('md5').update(path.normalize(path.join(root, 'workspace'))).digest('hex');
   for (const id of ['one', 'two']) {
     files.register({id, user_id:'old', cwd:path.join(root, 'workspace')});
@@ -176,4 +176,44 @@ test('没有文件搬移的未知迁移按未提交结算并清除 journal', asy
   assert.equal(recovered.recovered, 1);
   assert.equal(fs.existsSync(files.journalPath), false);
   assert.equal(files.inspectMigration().recoveryRequired, false);
+});
+
+function workspaceIndex(root, user, workspaceHash) {
+  return path.join(root, user, 'CodeBuddyIDE', user, 'history', workspaceHash, 'index.json');
+}
+
+test('进程中断残留的过期索引锁会被回收，切回账号不再被 EEXIST 卡死', async t=>{
+  const {files, root, change, workspaceHash} = fixture(t);
+  const lock = workspaceIndex(root, 'old', workspaceHash) + '.lock';
+  fs.mkdirSync(lock);
+  const stale = new Date(Date.now() - 60 * 60 * 1000);
+  fs.utimesSync(lock, stale, stale);
+  const result = await files.commit([change('one')], async()=>({changed:1}));
+  assert.equal(result.changed, 1);
+  assert.equal(fs.existsSync(path.join(root, 'new', 'CodeBuddyIDE', 'new', 'history', workspaceHash, 'one')), true);
+  assert.equal(fs.existsSync(lock), false, '过期锁必须被回收，不能继续阻断迁移');
+  const index = JSON.parse(fs.readFileSync(workspaceIndex(root, 'new', workspaceHash), 'utf8'));
+  assert.equal(index.conversations.some(item=>item.id === 'one'), true, '迁入账号的索引必须发布会话');
+});
+
+test('索引锁被正常占用时短暂等待后继续，而不是立刻失败', async t=>{
+  const {files, root, change, workspaceHash} = fixture(t);
+  const lock = workspaceIndex(root, 'old', workspaceHash) + '.lock';
+  fs.mkdirSync(lock);
+  const timer = setTimeout(()=>{try{fs.rmdirSync(lock);}catch(_){}}, 400);
+  t.after(()=>{clearTimeout(timer);try{fs.rmdirSync(lock);}catch(_){}});
+  const result = await files.commit([change('one')], async()=>({changed:1}));
+  assert.equal(result.changed, 1);
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test('索引锁持续占用时返回可重试的明确错误且不搬移文件', async t=>{
+  const {files, root, change, workspaceHash} = fixture(t, {indexLockTimeoutMs:250, indexLockStaleMs:60000});
+  const lock = workspaceIndex(root, 'old', workspaceHash) + '.lock';
+  fs.mkdirSync(lock);
+  t.after(()=>fs.rmSync(lock, {recursive:true, force:true}));
+  await assert.rejects(files.commit([change('one')], async()=>({changed:1})),
+    error=>error.code === 'CODEBUDDY_INDEX_LOCKED' && /稍后重试/.test(error.message));
+  assert.equal(fs.existsSync(path.join(root, 'old', 'CodeBuddyIDE', 'old', 'history', workspaceHash, 'one')), true);
+  assert.equal(fs.existsSync(files.journalPath), false);
 });

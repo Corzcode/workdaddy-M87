@@ -90,8 +90,8 @@ test('五套主题只有一份配色来源，正式胶囊与预览共享几何�
   for (const key of ['codex', 'gemini', 'claude', 'deepseek', 'kimi']) {
     assert.match(injectSource, new RegExp(`key:\\s*'${key}'`), `${key} 主题已登记`);
   }
-  assert.match(injectSource, /'--wbs-slider-fill':\s*theme\.fill/, '填充渐变来自主题表');
-  assert.match(injectSource, /'--wbs-slider-energy-bg':\s*theme\.energy/, '能量层渐变来自主题表');
+  assert.match(injectSource, /'--wbs-slider-fill':\s*[^,]*theme\.fill/, '填充渐变来自主题表（浅色用同表的 fillLight 变体）');
+  assert.match(injectSource, /'--wbs-slider-energy-bg':\s*[^,]*theme\.energy/, '能量层渐变来自主题表');
   assert.match(injectSource, /'--wbs-usage-theme-rail':\s*theme\.rail/, '顶部光束来自主题表');
   assert.doesNotMatch(daddyUiCss, /\[data-usage-slider-style="[a-z]+"\]\s*\{[\s\S]{0,200}--wbs-usage-accent/, 'CSS 不再写第二份主题强调色');
   assert.doesNotMatch(injectSource, /\[data-usage-slider-style="[a-z]+"\] \.wbs-session-usage-(ctx|effort)\{--wbs-slider-fill/, 'CSS 不再写第二份胶囊填充');
