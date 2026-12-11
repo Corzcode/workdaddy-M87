@@ -357,7 +357,11 @@ function buildNativeProcessQuery(helperPath, processSource) {
     throw new Error('Native process query requires a trusted absolute helper and source');
   }
   const quotedHelper = helper.replace(/'/g, "''");
-  return `. '${quotedHelper}'; ${source} | ForEach-Object { ConvertTo-WorkDaddyProcessRecordIfPresent -Process $_ } | Where-Object { $null -ne $_ } | ConvertTo-Json -Compress -Depth 4`;
+  // 输出必须显式转成 UTF-8：Windows PowerShell 默认按控制台代码页（GBK）输出，
+  // 装在中文目录（如 D:\工具\WorkBuddy）的客户端路径会被 Node 侧按 UTF-8 解码成
+  // 替换字符，realpath 随之 ENOENT，整条进程解析链误判为「没有客户端在运行」，
+  // 注入安装根也跟着退回不存在的默认路径。
+  return `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; . '${quotedHelper}'; ${source} | ForEach-Object { ConvertTo-WorkDaddyProcessRecordIfPresent -Process $_ } | Where-Object { $null -ne $_ } | ConvertTo-Json -Compress -Depth 4`;
 }
 
 function sameWindowsFilePath(a, b) {

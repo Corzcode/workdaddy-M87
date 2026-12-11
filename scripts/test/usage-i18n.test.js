@@ -45,6 +45,7 @@ test('小窗 / 消息卡 / 下拉 / 主题面板的核心文案都有英文', ()
     ['模型选择', 'Model picker'],
     ['显示内容', 'Visible modules'],
     ['全部隐藏', 'All hidden'],
+    ['显示内容已全部隐藏', 'All visible modules are hidden'],
     ['翡翠绿', 'Emerald'],
     ['极致', 'Extreme'],
   ];

@@ -638,6 +638,40 @@ function collectConversationUsage(messages) {
       modelName: live.modelName || '',
     };
   }
+  // 会话指标与本轮指标走同一份实时读数：进行中的这一轮只要宿主已经给出用量，
+  // 就先按「已完成合计 + 本轮实时值」显示，不必等它落定。这份增量只加在会话
+  // 展示值上，不写进 records / turns / 累计字段；这一轮落定后实时值退出、终态
+  // 记录补进来，数字连续且不会被累加两次。
+  var liveSession = null;
+  if (live && live.addToTotal !== false) {
+    // 会话「耗时」与终态记录同口径：先看消息起止时间（流式期间以「此刻」当终点，
+    // 所以这一项跟着秒表一起涨），缺失才退回宿主回报的耗时。
+    // 等待回答的阶段还没有回答起点，先不加耗时。
+    var liveSpanMs = 0;
+    // 生成耗时另存一份：算速度用它，避免 steering 续写把 tok/s 算出天文数字。
+    var liveGenerationMs = 0;
+    if (live.phase === 'streaming') {
+      if (live.startedAt) liveSpanMs = Math.max(0, Date.now() - live.startedAt);
+      liveGenerationMs = finite(live.hostElapsedMs) || 0;
+      if (!liveSpanMs) liveSpanMs = liveGenerationMs;
+      if (!liveGenerationMs) liveGenerationMs = liveSpanMs;
+    }
+    var liveCreditNow = finite(live.credit);
+    liveSession = {
+      // 这一轮还没落定，但已经在跑：次数也先算上，模型行与汇总行才对得上。
+      calls: live.phase === 'streaming' ? 1 : 0,
+      tokens: (live.inputTokens || 0) + (live.outputTokens || 0),
+      inputTokens: live.inputTokens || 0,
+      outputTokens: live.outputTokens || 0,
+      cacheRead: live.cacheRead || 0,
+      cacheWrite: live.cacheWrite || 0,
+      credit: liveCreditNow === null ? 0 : liveCreditNow,
+      creditKnown: liveCreditNow !== null,
+      durationMs: liveSpanMs,
+      // 算速度用的生成耗时（宿主回报口径），与展示用耗时分开。
+      generationMs: liveGenerationMs,
+    };
+  }
   turns = turns.filter(function (turn) { return !!turn; });
 
   // 工具调用明细：从消息内容块里聚合，用于上下文明细展开。
@@ -687,15 +721,24 @@ function collectConversationUsage(messages) {
   toolSummary.mcpTools = rankedTools(mcpToolCounts);
   toolSummary.skills = rankedTools(skillCounts);
 
-  // 生成中的这一轮积分也要落到模型行上：会话累计已经含实时值，
+  // 生成中的这一轮用量也要落到模型行上：会话合计已经含实时值，
   // 模型明细不含的话，展开后各行加起来会跟会话那一行对不上。
-  if (live && live.addToTotal && live.creditKnown && live.modelId) {
+  if (live && live.addToTotal && live.modelId) {
     var liveModel = models[live.modelId];
     if (!liveModel) {
       liveModel = models[live.modelId] = { modelId: live.modelId, modelName: live.modelName || live.modelId,
         calls: 0, inputTokens: 0, outputTokens: 0, tokens: 0, credit: 0, cacheRead: 0, creditKnown: true };
     }
-    liveModel.credit += live.credit;
+    // Token / 次数 / 缓存跟着会话一起实时涨：只加积分会让「各行之和」落后会话那一行。
+    if (liveSession) {
+      liveModel.calls += liveSession.calls;
+      liveModel.tokens += liveSession.tokens;
+      liveModel.inputTokens += liveSession.inputTokens;
+      liveModel.outputTokens += liveSession.outputTokens;
+      liveModel.cacheRead += liveSession.cacheRead;
+    }
+    // 积分未知时只跳过积分，不回退 Token。
+    if (live.creditKnown) liveModel.credit += live.credit;
   }
 
   var lastRecord = records.length ? records[records.length - 1] : null;
@@ -711,6 +754,8 @@ function collectConversationUsage(messages) {
     thinkingTokens: totalThinking,
     turns: turns,
     liveTurn: liveTurn,
+    // 会话展示值的实时增量（仅进行中、尚未计入终端记录时存在）。
+    liveSession: liveSession,
     live: live,
     toolSummary: toolSummary,
     cacheMissCount: cacheMissCount,
@@ -4112,6 +4157,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 更长的句子靠「最长优先」先命中自己的整句 key。
     'daddy小窗': 'Daddy window', 'daddy小窗明细': 'Daddy window details',
     '钉住小窗': 'Pin window', '取消钉住': 'Unpin', '退出设置': 'Exit edit mode',
+    '显示内容已全部隐藏': 'All visible modules are hidden',
+    '到侧边栏主题页的 daddy小窗 卡片，点一下要显示的项就能加回来': 'Open the Daddy window card in the side panel theme page and turn a module back on',
     '拖动排序，点滑条换样式': 'Drag to reorder · click a slider to restyle',
     '选择模型': 'Select model', '当前会话没有可选模型列表': 'No model list in this conversation',
     '没有可用模型': 'No models available', '恢复模型': 'Restore model', '删除模型': 'Delete model',
@@ -4956,6 +5003,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       })(),
       popover: null,
       configuring: false,
+      // 用户本次会话亲手拖过/调过宽：记忆落点即便压住正文也不再自动挪走。
+      // 不落盘：下次启动仍会检查一遍，压住正文的旧位置自动回到停靠位。
+      userPlaced: false,
       hoverTimer: null,
       closeTimer: null,
       restoringUsageFocus: false,
@@ -5881,6 +5931,24 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!live || live.addToTotal === false || live.creditKnown !== true) return 0;
       return usageNumber(live.credit);
     }
+    // Token 与耗时同理：实时增量由聚合层算好（liveSession），已经作为终态记录计过的
+    // 请求不再加。会话指标因此和本轮指标同步变化，而不是等这一轮落定才刷新。
+    function usageLiveSessionAdd(state) {
+      var add = state && state.liveSession;
+      return add && state.live && state.live.addToTotal !== false ? add : null;
+    }
+    function usageLiveTokens(state) {
+      var add = usageLiveSessionAdd(state);
+      return add ? usageNumber(add.tokens) : 0;
+    }
+    function usageLiveDurationMs(state) {
+      var add = usageLiveSessionAdd(state);
+      return add ? usageNumber(add.durationMs) : 0;
+    }
+    function usageLiveCalls(state) {
+      var add = usageLiveSessionAdd(state);
+      return add ? usageNumber(add.calls) : 0;
+    }
     function buildUsageMetrics(state) {
       var last = state && state.lastRecord || null;
       var official = usageOfficialContext();
@@ -5914,16 +5982,36 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           recentDurationMs = Math.round(stats.seconds * 1000);
         }
       });
+      // 进行中的这一轮也算一条实时样本：会话平均速度与本轮速度同一口径，
+      // 生成过程中就跟着涨，不必等这一轮落定。阈值与 usageTimingStats 一致。
+      var liveAdd = state && state.liveSession || null;
+      // 速度按「生成耗时」算：展示用耗时含等待与工具间隙，除出来的 tok/s 会偏低。
+      var liveGenMs = liveAdd ? (usageNumber(liveAdd.generationMs) || usageNumber(liveAdd.durationMs)) : 0;
+      var liveSpeedStat = null;
+      if (liveAdd && liveAdd.outputTokens >= 15 && liveGenMs >= 250) {
+        var liveSeconds = liveGenMs / 1000;
+        var liveTpsValue = liveAdd.outputTokens / liveSeconds;
+        if (liveTpsValue >= 1 && liveTpsValue <= 400) {
+          liveSpeedStat = { output: liveAdd.outputTokens, seconds: liveSeconds, tps: liveTpsValue };
+        }
+      }
       // 会话平均/加权速度优先用整段会话的累计值；最近 40 条只负责「本轮/最近」与波动。
       var totals = conversationUsage.timingTotals;
-      var averageTps = totals && totals.count > 0 ? totals.tps / totals.count : null;
-      var weightedTps = totals && totals.seconds > 0 ? totals.output / totals.seconds : null;
-      if (averageTps === null || weightedTps === null) {
-        // 累计值尚未建立时退回现有记录，避免整块显示空白。
-        averageTps = speeds.length
-          ? speeds.reduce(function (sum, value) { return sum + value; }, 0) / speeds.length : null;
-        weightedTps = weightedSeconds > 0 ? weightedOutput / weightedSeconds : null;
+      var baseCount = totals && totals.count > 0 ? totals.count : speeds.length;
+      var baseTpsSum = totals && totals.count > 0
+        ? totals.tps
+        : speeds.reduce(function (sum, value) { return sum + value; }, 0);
+      var baseOutput = totals && totals.count > 0 ? totals.output : weightedOutput;
+      var baseSeconds = totals && totals.count > 0 ? totals.seconds : weightedSeconds;
+      if (liveSpeedStat) {
+        // 分子分母一起加：多算一轮实时样本，平均速度不会因此虚高。
+        baseCount += 1;
+        baseTpsSum += liveSpeedStat.tps;
+        baseOutput += liveSpeedStat.output;
+        baseSeconds += liveSpeedStat.seconds;
       }
+      var averageTps = baseCount > 0 ? baseTpsSum / baseCount : null;
+      var weightedTps = baseSeconds > 0 ? baseOutput / baseSeconds : null;
       var tpsStdDev = null;
       if (speeds.length > 1 && averageTps !== null) {
         var variance = speeds.reduce(function (sum, value) { return sum + (value - averageTps) * (value - averageTps); }, 0) / speeds.length;
@@ -5974,9 +6062,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         ] : []),
         official: official,
         toolSummary: state && state.toolSummary ? state.toolSummary : null,
-        cumulativeCalls: state ? usageNumber(state.calls) : 0,
-        cumulativeTokens: state ? usageNumber(state.tokens) : 0,
-        cumulativeDurationMs: state ? usageNumber(state.durationMs) : 0,
+        cumulativeCalls: state ? usageNumber(state.calls) + usageLiveCalls(state) : 0,
+        // 会话合计 = 已完成记录 + 进行中这一轮的实时值：卡片与浮层的会话指标
+        // 和本轮指标一起走，落定后实时值退出、终态记录补进来，不会重复累加。
+        cumulativeTokens: state ? usageNumber(state.tokens) + usageLiveTokens(state) : 0,
+        cumulativeDurationMs: state ? usageNumber(state.durationMs) + usageLiveDurationMs(state) : 0,
         cumulativeCredit: state ? usageNumber(state.credit) + usageLiveCredit(state) : 0,
         cumulativeCreditKnown: !state || state.creditKnown !== false,
         live: live,
@@ -6895,11 +6985,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (line && state && state.models && state.models.length) {
           line.hidden = false;
           // 复原旧口径：单模型写「模型名 × 次数」，多模型写「N 个模型 · N 次」。
-          var modelCalls = usageNumber(state.calls);
+          // 次数与下面瓦片同源（含进行中这一轮），Token 用会话合计。
+          var metricsNow = conversationUsage.metrics;
+          var modelCalls = metricsNow ? metricsNow.cumulativeCalls : usageNumber(state.calls);
           var modelLabel = state.models.length === 1
             ? state.models[0].modelName + ' × ' + state.models[0].calls
             : state.models.length + ' 个模型，' + modelCalls + ' 次';
-          line.textContent = modelLabel + '，Token ' + formatUsageTokens(usageNumber(state.tokens));
+          var sessionTokens = metricsNow ? metricsNow.cumulativeTokens : usageNumber(state.tokens);
+          line.textContent = modelLabel + '，Token ' + formatUsageTokens(sessionTokens);
         }
       } else {
         if (head) head.hidden = headHidden;
@@ -7085,21 +7178,34 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       updateUsageLiveText();
       return true;
     }
-    // 浮层宽度可拖左边缘调整，钉住后仍然可以改宽；默认 320，窄窗按视口收。
-    var USAGE_POPOVER_MIN_WIDTH = 240;
-    var USAGE_POPOVER_MAX_WIDTH = 480;
+    // 浮层宽度可拖左边缘调整，钉住后仍然可以改宽；默认 300，窄窗按视口收。
+    // 最小 140：会话侧栏并排、或只想留一条读数时，小窗必须能缩到很小。
+    var USAGE_POPOVER_MIN_WIDTH = 140;
+    var USAGE_POPOVER_MAX_WIDTH = 520;
+    var USAGE_POPOVER_DEFAULT_WIDTH = 300;
     var USAGE_POPOVER_WIDTH_KEY = 'wbs-usage-pop-width';
     function usagePopoverWidth() {
       // 调宽进行中优先用实时宽度，避免轮询把宽度读回旧值造成抽搐。
       if (conversationUsage.liveWidth) return conversationUsage.liveWidth;
       var saved = 0;
       try { saved = usageNumber(localStorage.getItem(USAGE_POPOVER_WIDTH_KEY)); } catch (_) { saved = 0; }
-      var max = Math.max(240, Math.min(USAGE_POPOVER_MAX_WIDTH, window.innerWidth - 24));
+      var max = Math.max(USAGE_POPOVER_MIN_WIDTH, Math.min(USAGE_POPOVER_MAX_WIDTH, window.innerWidth - 24));
       var min = Math.min(USAGE_POPOVER_MIN_WIDTH, max);
-      if (!saved) return Math.min(300, max);
+      if (!saved) return Math.min(USAGE_POPOVER_DEFAULT_WIDTH, max);
       return Math.max(min, Math.min(saved, max));
     }
-    // 右侧空白不够时退回右下角：贴视口右缘、底边压输入区上沿，像图里那样落右下。
+    // 正文真正结束的位置：正文列与输入区谁更窄就以谁为准（取两者右缘的较小值），
+    // 保证落点在任何内容之外。实测 .cr-document 比输入区窄 20px 左右，用输入区会白白
+    // 少掉一条空白；而某些布局里 .cr-document 是整列满宽，用输入区才救得回来。
+    function usageContentRightEdge(convRect, inputRect) {
+      var rights = [];
+      if (convRect && convRect.width > 0 && convRect.height > 0) rights.push(convRect.right);
+      if (inputRect && inputRect.width > 0 && inputRect.height > 0) rights.push(inputRect.right);
+      if (!rights.length) return 0;
+      return Math.min.apply(null, rights);
+    }
+    // 右侧空白不够时退回右下角：贴视口右缘、底边压输入区上沿。
+    // 宽度直接收到最小：既然只能压在内容上，就压得越少越好；用户拖宽后由落点记忆接管。
     function usageCornerRect(width) {
       var host = usageSummaryHost();
       var inputRect = host ? host.getBoundingClientRect() : null;
@@ -7107,17 +7213,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var viewHeight = Math.max(240, window.innerHeight);
       var margin = 12;
       var gap = 10;
-      var cornerWidth = Math.max(240, Math.min(width, viewWidth - margin * 2));
+      var cornerWidth = Math.max(USAGE_POPOVER_MIN_WIDTH, Math.min(width, USAGE_POPOVER_MIN_WIDTH, viewWidth - margin * 2));
       var anchorTop = inputRect && inputRect.height > 0 ? inputRect.top : viewHeight - margin;
-      var bottom = Math.max(margin, Math.round(viewHeight - anchorTop + gap));
+      // 底边贴输入区上沿，但至少给窗口留 140px：输入区几乎占满视口时不至于整块飞出屏幕。
+      var bottom = Math.max(margin, Math.min(Math.round(viewHeight - anchorTop + gap), Math.round(viewHeight - margin - 140)));
       return {
         left: Math.max(margin, Math.round(viewWidth - cornerWidth - margin)),
         width: cornerWidth,
         bottom: bottom,
-        maxHeight: Math.max(240, Math.round(viewHeight - bottom - margin)),
+        // 高度只按「输入区上沿到视口顶部」的剩余空间算，不再保底 240 把窗口撑出屏幕。
+        maxHeight: Math.max(140, Math.round(viewHeight - bottom - margin)),
       };
     }
-    // 默认停靠区：会话内容列右侧的空白带，底边贴输入区上沿，不压住会话输出。
+    // 默认停靠区：正文右侧的空白带，底边贴输入区上沿，不压住会话输出。
+    // 宽度按可用留白收口——留白只有 180 就停 180，不再为了保底宽度退回角落盖住正文。
+    // 左侧不放：那边通常是会话列表侧栏，压上去比压正文更碍事。
     function usageDockRect(width) {
       var surface = conversationUsage.surface;
       var conversation = surface && surface.conversation;
@@ -7128,34 +7238,45 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var viewHeight = Math.max(240, window.innerHeight);
       var margin = 12;
       var gap = 10;
-      var rights = [];
-      if (convRect && convRect.width > 0 && convRect.height > 0) rights.push(convRect.right);
-      if (inputRect && inputRect.width > 0 && inputRect.height > 0) rights.push(inputRect.right);
-      if (!rights.length) return null;
-      // 取两者里更靠右的右缘：会话列与输入框谁的右边界更靠右就以谁为准，
-      // 保证停靠位永远在全部内容之外，不会压住消息。
-      var right = Math.max.apply(null, rights);
-      var left = Math.round(right + gap);
-      // 右侧空白至少放得下最小宽度才停靠，否则退回右下角。
-      if (left + USAGE_POPOVER_MIN_WIDTH > viewWidth - margin) return null;
-      var dockWidth = Math.max(USAGE_POPOVER_MIN_WIDTH, Math.min(width, viewWidth - left - margin));
+      var edges = usageContentRightEdge(convRect, inputRect);
+      if (!edges) return null;
+      var rightFree = Math.round(viewWidth - margin - (edges + gap));
+      if (rightFree < USAGE_POPOVER_MIN_WIDTH) return null;
       var anchorTop = inputRect && inputRect.height > 0
         ? inputRect.top
         : (convRect && convRect.height > 0 ? convRect.bottom : viewHeight - margin);
-      var bottom = Math.max(margin, Math.round(viewHeight - anchorTop + gap));
+      var bottom = Math.max(margin, Math.min(Math.round(viewHeight - anchorTop + gap), Math.round(viewHeight - margin - 140)));
       return {
-        left: left,
-        width: dockWidth,
+        left: Math.round(edges + gap),
+        width: Math.min(width, rightFree),
         bottom: bottom,
-        maxHeight: Math.max(240, Math.min(Math.round(viewHeight - 24), Math.round(viewHeight - bottom - margin))),
+        maxHeight: Math.max(140, Math.min(Math.round(viewHeight - 24), Math.round(viewHeight - bottom - margin))),
       };
+    }
+    // 记忆落点是否压住正文：与正文列横向相交超过 24px 才算（留一点贴边容差）。
+    // 旧版默认算法把窗口推到正文右上角，用户拖小后位置被记住，升级后仍会挡字；
+    // 这种落点直接忽略，回到新的默认停靠位。用户重新拖一次后以新位置为准。
+    function usagePopoverCoversContent(left, top, width, height) {
+      var surface = conversationUsage.surface;
+      var conversation = surface && surface.conversation;
+      var convRect = conversation && conversation.getBoundingClientRect ? conversation.getBoundingClientRect() : null;
+      var host = usageSummaryHost();
+      var inputRect = host ? host.getBoundingClientRect() : null;
+      var rect = convRect && convRect.width > 0 && convRect.height > 0
+        ? convRect
+        : (inputRect && inputRect.width > 0 && inputRect.height > 0 ? inputRect : null);
+      if (!rect) return false;
+      var tol = 24;
+      var overlapX = Math.min(left + width, rect.right) - Math.max(left, rect.left);
+      var overlapY = Math.min(top + height, rect.bottom) - Math.max(top, rect.top);
+      return overlapX > tol && overlapY > tol;
     }
     function usageOverlayRect(anchorRect, viewport, panelWidth) {
       var margin = 12;
       var gap = 8;
       var viewWidth = Math.max(240, usageNumber(viewport && viewport.width));
       var viewHeight = Math.max(240, usageNumber(viewport && viewport.height));
-      var width = Math.max(240, Math.min(usageNumber(panelWidth) || 320, viewWidth - margin * 2));
+      var width = Math.max(USAGE_POPOVER_MIN_WIDTH, Math.min(usageNumber(panelWidth) || USAGE_POPOVER_DEFAULT_WIDTH, viewWidth - margin * 2));
       var left = Math.min(Math.max(margin, usageNumber(anchorRect && anchorRect.left)), Math.max(margin, viewWidth - width - margin));
       var top = usageNumber(anchorRect && anchorRect.top);
       var bottom = usageNumber(anchorRect && anchorRect.bottom);
@@ -7163,8 +7284,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var spaceBelow = viewHeight - bottom - gap - margin;
       var placement = spaceAbove < 260 && spaceBelow > spaceAbove ? 'below' : 'above';
       var available = placement === 'above' ? spaceAbove : spaceBelow;
-      // 高度按「视口留边」与「与图标之间的空档」取小，上下都不越界。
-      var maxHeight = Math.max(240, Math.min(Math.round(viewHeight - 24), available));
+      // 高度按「视口留边」与「与图标之间的空档」取小，上下都不越界；
+      // 小视口里允许收到 140，不强行占满一屏把会话盖住。
+      var maxHeight = Math.max(140, Math.min(Math.round(viewHeight - 24), available));
       return {
         left: Math.round(left),
         width: Math.round(width),
@@ -7257,9 +7379,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!popover || popover.hidden) return;
       if (conversationUsage.interacting) return;
       var base = scaledUsagePopoverPos();
+      var width = usagePopoverWidth();
+      var height = Math.min(popover.offsetHeight || 320, window.innerHeight - 16);
+      // 记忆落点压住正文时不再沿用：旧版默认位置就是这样把窗口顶到正文上的。
+      // 用户本次会话里亲手拖过（userPlaced）则以用户为准，不再干预。
+      if (base && !conversationUsage.userPlaced &&
+          usagePopoverCoversContent(base.left, base.top, width, height)) {
+        base = null;
+      }
       if (base) {
-        var width = usagePopoverWidth();
-        var height = Math.min(popover.offsetHeight || 320, window.innerHeight - 16);
         // 夹紧结果只写内联样式与 dragLeft/dragTop（渲染缓存），不回写基准：
         // 窗口缩小被夹到边上，放大回来还能回到用户拖的位置。
         var dragged = clampUsagePopover(base.left, base.top, width, height);
@@ -7281,9 +7409,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         anchor = toolbar ? toolbar.getBoundingClientRect() : null;
       }
       if (!anchor || !anchor.width) return;
-      var box = usageOverlayRect(anchor, { width: window.innerWidth, height: window.innerHeight }, usagePopoverWidth());
-      // 默认停靠视口最左侧：小窗是常驻读数窗，贴着输入区中间会挡正文，
+      // 默认落点按「先不挡内容」排优先级：
+      // 1) 正文右侧的空白带（宽度按留白收口，不压住正文，输入区上沿对齐）；
+      // 2) 放不下最小宽度时才落右下角，且只占最小宽度（最后手段，仍贴输入区上沿）；
+      // 3) 连输入区都量不到时退回最左侧。
       // 拖过一次之后位置由 wbs-usage-pop-pos-v3 记住，不再回到这里。
+      var dock = usageDockRect(width) || usageCornerRect(width);
+      if (dock) {
+        popover.style.left = dock.left + 'px';
+        popover.style.top = 'auto';
+        popover.style.bottom = dock.bottom + 'px';
+        popover.style.width = dock.width + 'px';
+        popover.style.maxHeight = dock.maxHeight + 'px';
+        popover.style.overflow = 'hidden';
+        return;
+      }
+      var box = usageOverlayRect(anchor, { width: window.innerWidth, height: window.innerHeight }, width);
       box.left = 12;
       popover.style.left = box.left + 'px';
       popover.style.width = box.width + 'px';
@@ -7325,8 +7466,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           conversationUsage.dragCleanup = null;
           stale();
         }
-        if (conversationUsage.interactionKind === 'resize') return;
+        // 调宽没收到收尾事件时 interactionKind 会停在 'resize'：
+        // 以前这里直接 return，等于把小窗的拖动永久锁死。只有调宽真的还在跑才让位，
+        // 残留状态一律就地清掉再继续拖动。
+        if (conversationUsage.interactionKind === 'resize') {
+          if (conversationUsage.resizeCleanup) return;
+          conversationUsage.interacting = false;
+        }
         conversationUsage.interactionKind = '';
+        // 样式面板挂在 body 上、层级比小窗高：拖动开始时先收起它，
+        // 免得下一拍重新定位时又盖到标题栏上抢走按下。
+        if (conversationUsage.sliderConfig && !conversationUsage.sliderConfig.hidden) {
+          conversationUsage.sliderConfig.hidden = true;
+        }
         // 起点取布局坐标（computed left/top 不受动画或主题 transform 影响），
         // rect 只做兜底；这样动画还没结束就抓取也不会先跳一下。
         popover.classList.add('is-dragging');
@@ -7386,6 +7538,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (!conversationUsage.pinned) scheduleHideUsageDetail();
           if (!persist) return;
           // 松手即落盘：记下当前像素与当前视口尺寸，之后视口变化按比例换算。
+          conversationUsage.userPlaced = true;
           saveUsagePopoverPos(conversationUsage.dragLeft, conversationUsage.dragTop);
           positionUsagePopover();
         };
@@ -7400,6 +7553,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (event.cancelable) event.preventDefault();
       });
       listen(handle, 'dblclick', function () {
+        // 双击复位：位置交回默认停靠算法，压不压正文也重新判定。
+        conversationUsage.userPlaced = false;
         clearUsagePopoverPos();
         positionUsagePopover();
       });
@@ -7414,7 +7569,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           conversationUsage.resizeCleanup = null;
           stale();
         }
-        if (conversationUsage.interactionKind === 'drag') return;
+        // 与拖动对称：只有拖动真的还在跑才让位，残留的 'drag' 就地清掉，
+        // 否则一次丢失的 pointerup 会让左边缘的调宽也永久失效。
+        if (conversationUsage.interactionKind === 'drag') {
+          if (conversationUsage.dragCleanup) return;
+          conversationUsage.interactionKind = '';
+          conversationUsage.interacting = false;
+        }
         popover.classList.add('is-resizing');
         var rect = popover.getBoundingClientRect();
         var computed = window.getComputedStyle(popover);
@@ -7478,6 +7639,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           var live = popover.getBoundingClientRect();
           conversationUsage.dragLeft = Math.round(live.left);
           conversationUsage.dragTop = Math.round(live.top);
+          conversationUsage.userPlaced = true;
           try { localStorage.setItem(USAGE_POPOVER_WIDTH_KEY, String(Math.round(live.width))); } catch (_) {}
           saveUsagePopoverPos(conversationUsage.dragLeft, conversationUsage.dragTop);
           // 用最终 left/top 重新定位，避免松手跳回调宽前的位置。
@@ -7534,7 +7696,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var popover = conversationUsage.popover;
       if (!popover) return [];
       if (name === 'models') {
+        // 模型选择行才是「模型选择」这一项的真身；明细表是旧布局残留，存在时一起带上。
         return [
+          popover.querySelector('.wbs-session-usage-model'),
           popover.querySelector('.wbs-session-usage-detail-head'),
           popover.querySelector('.wbs-session-usage-detail-body'),
           popover.querySelector('.wbs-session-usage-models-line'),
@@ -7557,6 +7721,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var popover = conversationUsage.popover;
       if (!popover) return;
       var configuring = !!conversationUsage.configuring;
+      // 模型选择行与滑条同一条规则：关掉就整行消失；设置模式里以置灰形态留着，
+      // 否则用户在设置里看不到自己刚关掉的那一项，也就没法再点回来。
+      var modelRow = popover.querySelector('.wbs-session-usage-model');
+      if (modelRow) {
+        var modelOff = wbsUsagePlacement('models') === 'off';
+        // 没有官方模型数据时同样收起（渲染侧本来就这么判），设置模式下才露出来置灰。
+        modelRow.hidden = (modelOff || !conversationUsage.modelOfficial) && !configuring;
+        modelRow.classList.toggle('is-off-slider', modelOff);
+      }
       var ctx = popover.querySelector('.wbs-session-usage-ctx');
       if (ctx) {
         var ctxOff = wbsUsagePlacement('contextSlider') === 'off';
@@ -7583,6 +7756,36 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }
       }
     }
+    // 「显示内容」里真正会渲染的小窗模块。全部关掉时小窗没有任何读数，自动收起；
+    // 只有用户主动点开图标时才用空态说明告诉他去哪儿加回来。
+    var WBS_USAGE_WINDOW_MODULES = ['context', 'models', 'contextSlider', 'thinkingSlider'];
+    function usageVisibleWindowModules() {
+      var visible = [];
+      for (var i = 0; i < WBS_USAGE_WINDOW_MODULES.length; i++) {
+        if (wbsUsagePlacement(WBS_USAGE_WINDOW_MODULES[i]) !== 'off') visible.push(WBS_USAGE_WINDOW_MODULES[i]);
+      }
+      return visible;
+    }
+    function syncUsageEmptyState() {
+      var popover = conversationUsage.popover;
+      if (!popover) return false;
+      var empty = popover.querySelector('.wbs-usage-empty');
+      if (!empty) return false;
+      var none = usageVisibleWindowModules().length === 0;
+      // 设置模式下被关掉的模块会以置灰形态露出来，此时不显示空态说明。
+      empty.hidden = !none || !!conversationUsage.configuring;
+      return none;
+    }
+    // 显示内容全部关掉后自动收起小窗：空窗口没有任何读数，留着只是挡住会话。
+    // 设置模式下先不动（否则用户没法把内容加回来），退出设置时再补一次。
+    function closeUsageIfEmpty() {
+      if (conversationUsage.configuring || conversationUsage.closingDetail) return false;
+      if (usageVisibleWindowModules().length) return false;
+      var popover = conversationUsage.popover;
+      if (!popover || popover.hidden || popover.classList.contains('is-closing')) return false;
+      setUsageDetailOpen(false);
+      return true;
+    }
     // 应用顺序与置灰：可见瓦片按保存顺序在前，隐藏的自动沉到最后。
     function applyUsageLayout() {
       var popover = conversationUsage.popover;
@@ -7599,10 +7802,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       // 顺序和显隐都没变就跳过 DOM 重排，轮询刷新只更新数值。
       var layoutSig = tileKeys.join(',') + '|' + offKeys.join(',') + '|' + moduleKeys.join(',') + '|' +
-        (conversationUsage.configuring ? 1 : 0) + '|' + ctxPlace + '|' + thinkPlace;
+        (conversationUsage.configuring ? 1 : 0) + '|' + ctxPlace + '|' + thinkPlace + '|' +
+        usageVisibleWindowModules().join(',');
       if (conversationUsage.layoutSig === layoutSig) {
         applyUsageSliderVisibility();
         syncUsageSliderConfig();
+        syncUsageEmptyState();
         return;
       }
       conversationUsage.layoutSig = layoutSig;
@@ -7624,6 +7829,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       moduleKeys.forEach(function (name) {
         usageModuleNodes(name).forEach(function (node) { popover.appendChild(node); });
       });
+      syncUsageEmptyState();
       applyUsageSliderVisibility();
       syncUsageSliderConfig();
     }
@@ -7739,6 +7945,59 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       renderUsageSliderConfig();
     }
     // 面板优先贴在小窗左侧，左边放不下就翻到右侧，纵向对齐小窗顶部。
+    // 样式面板落点：只占小窗外面的空白，绝不压住小窗（尤其是整条标题栏）。
+    // 面板挂在 body 上、层级比小窗高一级：一旦盖住标题栏，按下就被面板吃掉，
+    // 小窗表现为「拖不动」，而点面板本身又不会收起面板，于是怎么按都没反应。
+    // 所以这里宁可缩窄、翻到窗口下方，也不让两块矩形相交。
+    function usageSliderConfigRect(popRect, viewport, desiredWidth, panelHeight) {
+      var margin = 8;
+      var gap = 12;
+      // 面板窄到这个程度就没法看预览了，再窄就改换到窗口下方/上方。
+      var minWidth = 180;
+      // 下方/上方至少留这么多才值得整块搬过去（再少就只能贴边了）。
+      var minDrop = 120;
+      var vw = Math.max(320, usageNumber(viewport && viewport.width));
+      var vh = Math.max(320, usageNumber(viewport && viewport.height));
+      var height = Math.max(minDrop, Math.min(usageNumber(panelHeight) || 320, vh - margin * 2));
+      var wantWidth = Math.max(minWidth, Math.min(usageNumber(desiredWidth) || 240, vw - margin * 2));
+      var place = function (left, top, width, capHeight) {
+        var w = Math.max(minWidth, Math.min(Math.round(width), vw - margin * 2));
+        var h = Math.max(minDrop, Math.min(usageNumber(capHeight) || height, vh - margin * 2));
+        return {
+          left: Math.max(margin, Math.min(Math.round(left), vw - w - margin)),
+          top: Math.max(margin, Math.min(Math.round(top), Math.max(margin, vh - h - margin))),
+          width: w,
+          maxHeight: h,
+        };
+      };
+      var leftSpace = Math.round(popRect.left - gap - margin);
+      var rightSpace = Math.round(vw - margin - gap - popRect.right);
+      // 1) 左右外侧的真空空白：放不下就把面板缩到空白宽度，也不越到窗口上。
+      if (leftSpace >= minWidth) {
+        var leftWidth = Math.min(wantWidth, leftSpace);
+        return place(popRect.left - gap - leftWidth, popRect.top, leftWidth, height);
+      }
+      if (rightSpace >= minWidth) {
+        var rightWidth = Math.min(wantWidth, rightSpace);
+        return place(popRect.right + gap, popRect.top, rightWidth, height);
+      }
+      // 2) 两侧都太窄（窗口几乎占满宽度）：整块搬到窗口下方，其次上方，
+      //    放不下就按剩余空间收高度——宁可列表内滚动，也不压住标题栏。
+      var belowTop = Math.round(popRect.bottom + gap);
+      var belowSpace = Math.round(vh - margin - belowTop);
+      var aboveSpace = Math.round(popRect.top - gap - margin);
+      if (belowSpace >= minDrop) return place(popRect.left, belowTop, wantWidth, Math.min(height, belowSpace));
+      if (aboveSpace >= minDrop) {
+        var aboveHeight = Math.min(height, aboveSpace);
+        return place(popRect.left, popRect.top - gap - aboveHeight, wantWidth, aboveHeight);
+      }
+      // 3) 上下左右都塞不下（窗口几乎占满屏幕）：贴边，只占最窄的一条，
+      //    并把高度收到窗口以外的剩余空间，尽量别盖标题栏。
+      if (rightSpace >= leftSpace) {
+        return place(popRect.right + gap, popRect.top + 44, Math.max(minWidth, rightSpace), height);
+      }
+      return place(popRect.left - gap - Math.max(minWidth, leftSpace), popRect.top + 44, Math.max(minWidth, leftSpace), height);
+    }
     function positionUsageSliderConfig() {
       var panel = conversationUsage.sliderConfig;
       var popover = conversationUsage.popover;
@@ -7760,13 +8019,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       panel.style.maxHeight = maxHeight + 'px';
       panel.style.overflow = 'hidden';
       var height = Math.min(panel.offsetHeight || 320, maxHeight);
-      var gap = 12;
-      var left = rect.left - width - gap;
-      if (left < 8) left = rect.right + gap;
-      if (left + width > window.innerWidth - 8) left = Math.max(8, window.innerWidth - width - 8);
-      var top = Math.max(8, Math.min(rect.top + 40, window.innerHeight - height - 8));
-      panel.style.left = Math.round(left) + 'px';
-      panel.style.top = Math.round(top) + 'px';
+      var box = usageSliderConfigRect(rect, { width: window.innerWidth, height: window.innerHeight }, width, height);
+      panel.style.width = box.width + 'px';
+      panel.style.maxHeight = box.maxHeight + 'px';
+      panel.style.left = box.left + 'px';
+      panel.style.top = box.top + 'px';
     }
     function openUsageSliderConfig(kind) {
       var panel = conversationUsage.sliderConfig;
@@ -7785,7 +8042,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       for (var i = 0; i < nodes.length; i++) {
         if (nodes[i] && typeof nodes[i].contains === 'function' && nodes[i].contains(target)) return true;
       }
-      return !!(target.closest && target.closest('.wbs-session-usage-popover,.wbs-usage-slider-config,.wbs-usage-model-menu,.wbs-usage-unit,.wbs-usage-launcher'));
+      // 侧边栏里的「daddy小窗」卡片同样算操作面：在「显示内容」里点一项，
+      // 不能把它当成点空白处而把窗口关掉。
+      return !!(target.closest && target.closest('.wbs-session-usage-popover,.wbs-usage-slider-config,.wbs-usage-model-menu,.wbs-usage-unit,.wbs-usage-launcher,.wbs-usage-card'));
     }
     // 设置模式：模块抓手拖动整组、瓦片拖动换位或点击置灰、点滑条换胶囊样式。
     function wireUsageConfigMode(popover, configButton, configBar, sliderConfig, controls) {
@@ -7811,6 +8070,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (!on) sliderConfig.hidden = true;
         if (on) closeUsageModelMenu();
         applyUsageLayout();
+        // 退出设置时如果内容已被全部关掉，小窗就地收起，不留在空态上。
+        if (!on) closeUsageIfEmpty();
         // 进入设置时，「进行中」这条要作为可置灰的开关露出来；退出时按真实状态收起。
         updateUsageLiveText();
       };
@@ -8120,6 +8381,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         return;
       }
       if (detail.hidden || detail.classList.contains('is-closing')) return;
+      // 收起过程中 setConfigMode(false) 会回到 closeUsageIfEmpty，标记一下避免重入。
+      conversationUsage.closingDetail = true;
       // 收起时一并退出设置模式，下次打开是普通视图。
       if (conversationUsage.setConfigMode) conversationUsage.setConfigMode(false);
       // 小窗收起时，挂在 body 上的模型菜单与样式面板一并消失。
@@ -8153,6 +8416,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         launcher.focus();
         conversationUsage.restoringUsageFocus = false;
       }
+      conversationUsage.closingDetail = false;
       // 不在这里停表：还在生成时浮层里的计时必须继续走，
       // 计时器自己会在 live 消失且浮层关闭后退出。
     }
@@ -8354,11 +8618,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (conversationUsage.configuring) return;
       var modelMenu = conversationUsage.modelMenu;
       if (modelMenu && !modelMenu.hidden && (modelMenu.matches(':hover') || modelMenu.contains(document.activeElement))) return;
+      // 样式面板同样挂在 body 上、在小窗外面：指针停在面板上时不能把小窗收掉，
+      // 否则挑个配色窗口自己就没了（面板也跟着被 setUsageDetailOpen 关掉）。
+      var stylePanel = conversationUsage.sliderConfig;
+      if (stylePanel && !stylePanel.hidden &&
+        (stylePanel.matches(':hover') || stylePanel.contains(document.activeElement))) return;
       var unit = conversationUsage.launcherUnit;
       if (unit && (unit.matches(':hover') || unit.contains(document.activeElement))) return;
       if (launcher.matches(':hover') || (popover && popover.matches(':hover'))) return;
       if (popover && popover.contains(document.activeElement)) return;
       if (launcher.contains(document.activeElement)) return;
+      // 侧边栏「daddy小窗」卡片（开关 / 打开方式 / 显示内容）也是小窗的操作面：
+      // 指针停在这张卡上或焦点在里面时不能收起，否则改一次显隐窗口就自己没了。
+      var settingsCard = document.querySelector('.wbs-usage-card');
+      if (settingsCard && (settingsCard.matches(':hover') || settingsCard.contains(document.activeElement))) return;
       setUsageDetailOpen(false);
     }
     function scheduleHideUsageDetail() {
@@ -8382,15 +8655,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!stats) return;
       var average = metrics.weightedTps !== null ? metrics.weightedTps : metrics.averageTps;
       var turn = latestUsageTurn(state);
-      var turnDuration = 0;
-      if (turn) {
-        var wallMs = turn.finishedAt > 0 && turn.userStartedAt > 0 && turn.finishedAt > turn.userStartedAt
-          ? turn.finishedAt - turn.userStartedAt : 0;
-        turnDuration = wallMs > 0 ? wallMs : usageNumber(turn.durationMs);
-        if (!turnDuration && turn.finishedAt > turn.startedAt) turnDuration = turn.finishedAt - turn.startedAt;
-      }
+      // 本轮耗时与消息卡共用一个口径：流式期间以「现在」为终点，数字每秒在走。
+      var turnDuration = turn ? usageMessageDuration(turn) : 0;
       var turnSpeed = turn ? usageTurnSpeedValue(turn) : null;
-      if (turnSpeed === null) turnSpeed = metrics.lastTps;
+      // 进行中还没算出速度时留空，不把上一条回答的速度当成这一轮。
+      if (turnSpeed === null && !(turn && turn.streaming)) turnSpeed = metrics.lastTps;
       var values = {
         turnDuration: turnDuration > 0 ? formatUsageDuration(turnDuration) : '',
         turnSpeed: turnSpeed !== null ? formatUsageSpeed(turnSpeed) : '',
@@ -8466,8 +8735,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!isFinite(speed) || speed <= 0 || speed > 2000) return null;
       return speed;
     }
-    // 最近一条已完成的轮次，用于「本轮」四块瓦片。
+    // 「本轮」四块瓦片：有进行中的轮次时它就是本轮，数值和消息卡同源；
+    // 没有进行中的轮次才取最近一条已完成轮次。
     function latestUsageTurn(state) {
+      if (state && state.liveTurn) return state.liveTurn;
       var turns = state && state.turns || [];
       for (var i = turns.length - 1; i >= 0; i--) {
         if (turns[i] && turns[i].calls) return turns[i];
@@ -8506,7 +8777,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function usageMessageStatLine(turn, metrics, last, prefix) {
       var line = el('div', 'wbs-message-usage-line');
       var speed = usageTurnSpeedValue(turn);
-      if (speed === null && last && metrics) speed = metrics.lastTps;
+      // 流式刚开始还不够算速度时不要借上一条回答的读数：宁可空着，
+      // 也不把上一轮的速度当成本轮（那会让「本轮指标」在开头几秒说假话）。
+      if (speed === null && last && metrics && !turn.streaming) speed = metrics.lastTps;
       line.appendChild(usageMessageStat('Token', formatUsageTokens(turn.tokens), prefix + '-token'));
       line.appendChild(usageMessageStat('积分', turn.creditKnown ? formatUsageCredit(turn.credit, true) : '—', prefix + '-credit'));
       line.appendChild(usageMessageStat('速度', speed !== null ? formatUsageSpeed(speed) : '—', prefix + '-speed'));
@@ -9287,7 +9560,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }
       }
       var speed = usageTurnSpeedValue(turn);
-      if (speed === null && last && metrics) speed = metrics.lastTps;
+      // 流式刚开始还不够算速度时不要借上一条回答的读数：宁可空着，
+      // 也不把上一轮的速度当成本轮（那会让「本轮指标」在开头几秒说假话）。
+      if (speed === null && last && metrics && !turn.streaming) speed = metrics.lastTps;
       var duration = usageMessageDuration(turn);
       usageMessageSetText(usageMessageStatValue(card, 'turn-token'), formatUsageTokens(turn.tokens));
       usageMessageSetText(usageMessageStatValue(card, 'turn-credit'), turn.creditKnown ? formatUsageCredit(turn.credit, true) : '—');
@@ -9766,6 +10041,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         controls.appendChild(thinking);
         popover.appendChild(controls);
 
+        // 「显示内容」全部关掉时留一句可操作的说明：小窗保持打开，
+        // 用户能看着它把内容一项项加回来，而不是窗口自己消失。
+        var emptyState = el('div', 'wbs-usage-empty');
+        emptyState.hidden = true;
+        emptyState.appendChild(el('span', 'wbs-usage-empty-title', '显示内容已全部隐藏'));
+        emptyState.appendChild(el('span', 'wbs-usage-empty-hint', '到侧边栏主题页的 daddy小窗 卡片，点一下要显示的项就能加回来'));
+        popover.appendChild(emptyState);
+
         // 指标瓦片与模型明细已搬到每条回答消息末尾，小窗只保留上下文与生成设置。
         // 设置模式：每个模块各带抓手，可整体拖动排序。
         var modulePairs = [['context', hero], ['model', modelSection], ['controls', controls]];
@@ -9799,7 +10082,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           var popoverNode = conversationUsage.popover;
           if (!popoverNode || popoverNode.hidden || conversationUsage.pinned) return;
           var target = event.target;
-          if (target && target.closest && (target.closest('.wbs-usage-slider-config') || target.closest('.wbs-usage-model-menu'))) return;
+          if (target && target.closest && (target.closest('.wbs-usage-slider-config') || target.closest('.wbs-usage-model-menu') || target.closest('.wbs-usage-card'))) return;
           var launcherNode = conversationUsage.launcher;
           var unitNode = conversationUsage.launcherUnit;
           // 整块「图标 + 时间」都算入口：点时间不能被当成点外部，否则刚点的
@@ -10178,9 +10461,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var usage = last.usage || {};
       // 积分/思考/完成时间可能比 token 晚一拍写入同一条消息；不进签名会让
       // 本轮积分、思考强度与耗时停在旧值，直到下一条消息才刷新。
-      // 流式期间秒表与耗时每秒都要走：把「第几秒」也打进签名，
+      // 流式期间秒表、耗时与会话合计每秒都要走：把「第几秒」也打进签名，
       // 600ms/1s 的 tick 才会真的重算一次 liveTurn，而不是停在上一帧。
-      var liveTick = conversationUsage.state && conversationUsage.state.live
+      // 进行中直接看消息本身（末条是用户消息，或末条回答还没终态），不依赖
+      // 「上一拍是否已经识别出 live」：否则流式刚开始的那一拍不进签名，
+      // 会话指标要等这一轮结束才动。
+      var lastRole = conversationUsageRole(last);
+      var liveActive = !!(conversationUsage.state && conversationUsage.state.live) ||
+        lastRole === 'user' || (lastRole === 'assistant' && last.complete !== true);
+      var liveTick = liveActive
         ? '|live' + Math.floor(Date.now() / 1000)
         : '';
       return (conversationUsage.surfaceId || '') + '|' + messages.length + '|' + (last.id || '') + '|' + (last.complete ? 1 : 0) + '|' +
@@ -10382,6 +10671,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         renderConversationUsage(conversationUsage.state);
       }
       syncUsageAppearanceControls();
+      // 在侧边栏「显示内容」里把最后一项也移到隐藏后，小窗自动收起：
+      // 此时窗口里已经没有任何指标，继续挂着只会遮住会话。
+      closeUsageIfEmpty();
     }
     listen(window, 'wbs-usage-prefs', onUsagePrefsChanged);
     // 启动即把主题强调色写到根节点：即使 daddy 小窗被关掉，暂存按钮与快捷短语面板
@@ -28820,7 +29112,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-session-usage-popover{--wbs-primary:#22c55e;--wbs-primary-rgb:34,197,94;--wbs-series-1:#4c1d95;--wbs-series-2:#5b21b6;--wbs-series-3:#6d28d9;--wbs-series-4:#7c3aed;--wbs-series-5:#8b5cf6;--wbs-cat-1:#2563eb;--wbs-cat-2:#d2760f;--wbs-cat-3:#16a34a;--wbs-cat-4:#7c3aed;--wbs-cat-5:#db2777;--wbs-usage-surface:var(--wb-bg-popover,#fff);--wbs-usage-surface-raised:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 4%,transparent);--wbs-usage-border:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 10%,transparent);--wbs-usage-border-subtle:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 7%,transparent);--wbs-usage-text:var(--wb-color-text-primary,#1f1f1f);--wbs-usage-text-secondary:var(--wb-color-text-secondary,#5f6368);--wbs-usage-text-tertiary:var(--wb-icon-tertiary,#969aa3);--wbs-usage-success:#22c55e;--wbs-usage-warning:#d4940a;--wbs-usage-danger:#e24b4a;--wbs-usage-radius-summary:12px;--wbs-usage-radius-panel:16px;--wbs-usage-radius-inner:10px;--wbs-usage-shadow-summary:0 4px 18px rgba(20,24,32,.10);--wbs-usage-shadow-panel:0 1px 3px rgba(0,0,0,.05),0 14px 36px -14px rgba(0,0,0,.38);--wbs-usage-duration-fast:120ms;--wbs-usage-duration-base:180ms;--wbs-usage-duration-exit:140ms;--wbs-usage-duration-progress:220ms;--wbs-usage-ease:cubic-bezier(.2,.8,.2,1);--wbs-usage-progress-height:4px;--wbs-usage-hero-progress-height:5px;--wbs-slider-size:24px}',
     ':is(html[data-wbs-theme-id="dark"],html[data-wbs-theme-id="cyber-purple"],html[data-wbs-theme-id="nebula"],html[data-theme="dark"],html.cb-dark,body[data-vscode-theme-name*="dark" i]) .wbs-session-usage-popover{--wbs-primary:#7f77dd;--wbs-primary-rgb:127,119,221;--wbs-series-1:#c4b5fd;--wbs-series-2:#a78bfa;--wbs-series-3:#8b5cf6;--wbs-series-4:#7c3aed;--wbs-series-5:#6d28d9;--wbs-cat-1:#62a8ff;--wbs-cat-2:#f0a347;--wbs-cat-3:#4ade80;--wbs-cat-4:#a78bfa;--wbs-cat-5:#f472b6;--wbs-usage-surface:#202126;--wbs-usage-surface-raised:rgba(255,255,255,.065);--wbs-usage-border:rgba(255,255,255,.14);--wbs-usage-border-subtle:rgba(255,255,255,.09);--wbs-usage-text:#f2f3f5;--wbs-usage-text-secondary:#b7bbc5;--wbs-usage-text-tertiary:#8d909a;--wbs-usage-shadow-summary:0 4px 18px rgba(0,0,0,.32);--wbs-usage-shadow-panel:0 2px 4px rgba(0,0,0,.2),0 18px 40px -12px rgba(0,0,0,.5)}',
     // 机器人入口：贴在输入工具条「上下文」左侧，28px 圆形命中区，生成中右上角脉冲。
-    '.wbs-usage-launcher{position:relative;z-index:1;display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;flex:0 0 30px;margin:0 2px;padding:0;border:0;border-radius:9px;background:transparent;color:var(--wb-icon-secondary,#6b7280);vertical-align:middle;visibility:visible;opacity:1;cursor:pointer;isolation:isolate;transition:background var(--wbs-usage-duration-fast) var(--wbs-usage-ease),color var(--wbs-usage-duration-fast) var(--wbs-usage-ease),transform var(--wbs-usage-duration-fast) var(--wbs-usage-ease)}',
+    '.wbs-usage-launcher{position:relative;-webkit-app-region:no-drag;app-region:no-drag;z-index:1;display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;flex:0 0 30px;margin:0 2px;padding:0;border:0;border-radius:9px;background:transparent;color:var(--wb-icon-secondary,#6b7280);vertical-align:middle;visibility:visible;opacity:1;cursor:pointer;isolation:isolate;transition:background var(--wbs-usage-duration-fast) var(--wbs-usage-ease),color var(--wbs-usage-duration-fast) var(--wbs-usage-ease),transform var(--wbs-usage-duration-fast) var(--wbs-usage-ease)}',
     '.wbs-usage-launcher[hidden]{display:none}',
     '.wbs-usage-launcher:hover,.wbs-usage-launcher:focus-visible{background:color-mix(in srgb,var(--wbs-primary,#8b5cf6) 12%,transparent);color:var(--wbs-primary,#8b5cf6)}',
     '.wbs-usage-launcher:active{transform:scale(.94)}',
@@ -28855,10 +29147,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '@keyframes wbs-session-copy-check{from{opacity:0;transform:scale(.55)}to{opacity:1;transform:scale(1)}}',
     '@keyframes wbs-session-copy-check-draw{from{stroke-dashoffset:24}to{stroke-dashoffset:0}}',
     '.wbs-session-usage-loading{color:var(--wb-icon-secondary,#667085);font-weight:400}',
-    '.wbs-session-usage-popover{position:fixed;z-index:2147483000;box-sizing:border-box;padding:12px;border:1px solid var(--wbs-usage-border);border-radius:var(--wbs-usage-radius-panel);background:color-mix(in srgb,var(--wbs-usage-surface) 94%,transparent);color:var(--wbs-usage-text);font:inherit;font-size:12px;line-height:1.45;box-shadow:var(--wbs-usage-shadow-panel);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);overflow:hidden;overscroll-behavior:contain;transform-origin:var(--wbs-usage-transform-origin,50% 100%);animation:wbs-usage-pop-in var(--wbs-usage-duration-base) var(--wbs-usage-ease);transition:border-color .2s ease,box-shadow .2s ease,background-color .2s ease}',
+    '.wbs-session-usage-popover{position:fixed;-webkit-app-region:no-drag;app-region:no-drag;z-index:2147483000;box-sizing:border-box;padding:12px;border:1px solid var(--wbs-usage-border);border-radius:var(--wbs-usage-radius-panel);background:color-mix(in srgb,var(--wbs-usage-surface) 94%,transparent);color:var(--wbs-usage-text);font:inherit;font-size:12px;line-height:1.45;box-shadow:var(--wbs-usage-shadow-panel);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);overflow:hidden;overscroll-behavior:contain;transform-origin:var(--wbs-usage-transform-origin,50% 100%);animation:wbs-usage-pop-in var(--wbs-usage-duration-base) var(--wbs-usage-ease);transition:border-color .2s ease,box-shadow .2s ease,background-color .2s ease}',
     '.wbs-session-usage-popover[hidden]{display:none}',
-    '.wbs-session-usage-popover.is-dragging{transition:none!important;will-change:left,top}',
-    '.wbs-session-usage-popover.is-resizing{transition:none!important}',
+    // 拖动/调宽期间关掉背景模糊：毛玻璃每帧都要按新位置重算背景（尤其换过主题、
+    // 背景渐变刚变过时），Windows 上表现为按下后窗口滞后一两秒才跟手。
+    '.wbs-session-usage-popover.is-dragging,.wbs-session-usage-popover.is-resizing{transition:none!important;will-change:left,top;backdrop-filter:none;-webkit-backdrop-filter:none}',
     // 拖拽/调宽结束后兜底禁用动画：防止任何后续样式让浮层在松手后重播位移。
     '.wbs-session-usage-popover.no-pop-anim{animation:none!important}',
     '.wbs-session-usage-popover.is-dragging .wbs-session-usage-detail-title-row{cursor:grabbing}',
@@ -29434,7 +29727,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-usage-tile.is-off{opacity:.42;border-style:dashed;filter:grayscale(.7)}',
     '.wbs-usage-tile.is-dragging{opacity:.85;box-shadow:0 10px 24px rgba(0,0,0,.18);transform:scale(1.02);z-index:3}',
     '.is-configuring .wbs-usage-tile:hover{border-color:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 45%,transparent)}',
-    '.wbs-usage-slider-config{position:fixed;z-index:2147483001;box-sizing:border-box;max-width:calc(100vw - 24px);padding:12px;border:1px solid color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 24%,var(--wbs-usage-border,#e5e7eb));border-radius:14px;background:linear-gradient(180deg,color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 7%,var(--wbs-usage-surface,#fff)),var(--wbs-usage-surface,#fff) 46%);color:var(--wbs-usage-text,#1f1f1f);box-shadow:var(--wbs-usage-shadow-panel,0 18px 40px rgba(0,0,0,.24)),0 0 0 1px color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 8%,transparent);font:inherit}',
+    '.wbs-usage-slider-config{position:fixed;-webkit-app-region:no-drag;app-region:no-drag;z-index:2147483001;box-sizing:border-box;max-width:calc(100vw - 24px);padding:12px;border:1px solid color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 24%,var(--wbs-usage-border,#e5e7eb));border-radius:14px;background:linear-gradient(180deg,color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 7%,var(--wbs-usage-surface,#fff)),var(--wbs-usage-surface,#fff) 46%);color:var(--wbs-usage-text,#1f1f1f);box-shadow:var(--wbs-usage-shadow-panel,0 18px 40px rgba(0,0,0,.24)),0 0 0 1px color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 8%,transparent);font:inherit}',
     '.wbs-usage-slider-config[hidden]{display:none}',
     '.wbs-usage-slider-config-title{font-size:12px;font-weight:600;color:var(--wbs-usage-text,#1f1f1f);display:inline-flex;align-items:center;gap:6px}',
     '.wbs-usage-slider-config-title::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--wbs-usage-accent,#8b5cf6);box-shadow:0 0 0 3px color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 16%,transparent)}',
@@ -29611,6 +29904,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     'html.cb-dark .wbs-message-usage-model-head,html[data-theme="dark"] .wbs-message-usage-model-head,body[data-vscode-theme-name*="dark" i] .wbs-message-usage-model-head{background:color-mix(in srgb,var(--wbs-message-accent) 8%,rgba(255,255,255,.05))}',
     // 小窗里的模型选择：原生 select 保证在 Electron 里稳定可用，只重绘外观。
     '.wbs-session-usage-model{display:flex;align-items:center;gap:10px;margin-top:10px;padding:10px 12px;border:1px solid var(--wbs-usage-border-subtle);border-radius:var(--wbs-usage-radius-inner);background:var(--wbs-usage-surface-raised)}',
+    // display:flex 会压过 UA 的 [hidden]{display:none}：「显示内容」关掉模型选择后
+    // 节点上确实写了 hidden，但整行照旧在——必须显式补一条更高特异性的规则。
+    '.wbs-session-usage-popover .wbs-session-usage-model[hidden]{display:none}',
     '.wbs-session-usage-model-label{flex:0 0 auto;font-size:12px;color:var(--wbs-usage-text-secondary)}',
     '.wbs-session-usage-model-field{position:relative;flex:1 1 auto;min-width:0}',
     // 自绘模型触发条：与滑条同宽，名称过长省略，右侧固定小箭头。
@@ -29620,8 +29916,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-session-usage-model-trigger:disabled{opacity:.6;cursor:default}',
     '.wbs-session-usage-model-trigger[aria-expanded="true"]{border-color:color-mix(in srgb,var(--wbs-usage-accent) 55%,var(--wbs-usage-border-subtle))}',
     '.wbs-session-usage-model-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    // 小窗宽度可拖到 160px：浮层自己当容器查询的容器，内容按实际宽度逐级收口。
+    // 收口规则写在 daddy-ui.css 之后（见文件末尾），否则同特异性的基础样式会赢。
+    '.wbs-session-usage-popover{container-type:inline-size;container-name:wbs-usage}',
+    // 「显示内容」全部关掉时小窗不再变成一只空盒子：留一句可操作的说明，
+    // 窗口本身保持打开（用户要能看着它把内容一项项加回来）。
+    '.wbs-usage-empty{display:flex;flex-direction:column;gap:3px;margin-top:10px;padding:9px 10px;border:1px dashed color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 38%,var(--wbs-usage-border));border-radius:var(--wbs-usage-radius-inner);background:color-mix(in srgb,var(--wbs-usage-accent,#8b5cf6) 6%,transparent);color:var(--wbs-usage-text-secondary);font-size:11px;line-height:1.5}',
+    '.wbs-usage-empty[hidden]{display:none}',
+    '.wbs-usage-empty-title{color:var(--wbs-usage-text);font-size:11.5px;font-weight:600}',
     // 模型菜单：固定定位挂 body，按当前主题复制小窗变量，不被浮层裁剪。
-    '.wbs-usage-model-menu{position:fixed;z-index:2147483005;box-sizing:border-box;padding:5px;border:1px solid var(--wbs-usage-border-subtle,rgba(127,127,127,.24));border-radius:10px;background:var(--wbs-usage-surface,#fff);color:var(--wbs-usage-text,#1f1f1f);box-shadow:var(--wbs-usage-shadow-panel,0 10px 28px rgba(0,0,0,.18));font-size:12px;line-height:1.4}',
+    '.wbs-usage-model-menu{position:fixed;-webkit-app-region:no-drag;app-region:no-drag;z-index:2147483005;box-sizing:border-box;padding:5px;border:1px solid var(--wbs-usage-border-subtle,rgba(127,127,127,.24));border-radius:10px;background:var(--wbs-usage-surface,#fff);color:var(--wbs-usage-text,#1f1f1f);box-shadow:var(--wbs-usage-shadow-panel,0 10px 28px rgba(0,0,0,.18));font-size:12px;line-height:1.4}',
     '.wbs-usage-model-menu[hidden]{display:none}',
     '.wbs-usage-model-row{display:flex;align-items:center;gap:2px;border-radius:7px}',
     '.wbs-usage-model-row:hover{background:color-mix(in srgb,var(--wbs-usage-accent,#4d6bfe) 9%,transparent)}',
@@ -30517,6 +30821,45 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // daddy 小窗的独立 UI 层由 daemon 从 scripts/daddy-ui.css 注入；保留 typeof 兜底，
     // 让 inject.js 单独做语法检查或旧 daemon 拼接时仍然可用。
     (typeof __WBS_DADDY_UI_CSS__ === 'string' ? __WBS_DADDY_UI_CSS__ : ''),
+    // ===== 小窗窄窗收口 =====
+    // 必须排在 daddy-ui.css 之后：那边的 `.wbs-session-usage-popover .xxx` 与这里
+    // 特异性相同，靠顺序决定胜负；写在前面等于没写（真实故障：拖到 160px 时
+    // 图例仍是四列，名称被挤成「对…」，模型行也还横着排）。
+    '@container wbs-usage (max-width:268px){' +
+      '.wbs-session-usage-popover .wbs-session-usage-detail-title-row{gap:4px}' +
+      '.wbs-session-usage-popover .wbs-session-usage-detail-title{font-size:12px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
+      '.wbs-session-usage-popover :is(.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy){flex-basis:22px;width:22px;height:22px}' +
+      '.wbs-session-usage-popover :is(.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy) svg{width:12px;height:12px}' +
+      '.wbs-session-usage-popover .wbs-session-usage-hero{padding:8px}' +
+      '.wbs-session-usage-popover .wbs-session-usage-hero-head{flex-wrap:wrap;gap:2px 6px}' +
+      '.wbs-session-usage-popover[data-usage-slider-style] .wbs-session-usage-hero-pct{font-size:20px}' +
+      '.wbs-session-usage-popover :is(.wbs-session-usage-hero-used,.wbs-session-usage-hero-limit){font-size:10.5px}' +
+      '.wbs-session-usage-popover .wbs-session-usage-legend-item{grid-template-columns:6px minmax(0,1fr) auto}' +
+      '.wbs-session-usage-popover .wbs-session-usage-legend-pct{display:none}' +
+      '.wbs-session-usage-popover .wbs-session-usage-model{flex-wrap:wrap;gap:4px 8px;padding:8px}' +
+      // 模型名放不下时才换行：字段基宽 120，标签与触发条能同排就同排。
+      '.wbs-session-usage-popover .wbs-session-usage-model-field{flex:1 1 120px}' +
+      '.wbs-session-usage-popover .wbs-session-usage-controls{gap:10px;padding:8px}' +
+    '}',
+    '@container wbs-usage (max-width:196px){' +
+      '.wbs-session-usage-popover .wbs-session-usage-detail-title-row{gap:2px}' +
+      '.wbs-session-usage-popover .wbs-session-usage-detail-title{font-size:10.5px;letter-spacing:0}' +
+      '.wbs-session-usage-popover :is(.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy){flex-basis:20px;width:20px;height:20px}' +
+      '.wbs-session-usage-popover :is(.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy) svg{width:11px;height:11px}' +
+      '.wbs-session-usage-popover[data-usage-slider-style] .wbs-session-usage-hero-pct{font-size:18px}' +
+      // 极窄窗里图例改成两行：名称占满一行，数值缩到名称下面，不再把名称截成「对…」。
+      '.wbs-session-usage-popover .wbs-session-usage-legend-item{grid-template-columns:6px minmax(0,1fr);gap:0 6px}' +
+      '.wbs-session-usage-popover .wbs-session-usage-legend-value{grid-column:2;justify-self:start;text-align:left;font-size:10px}' +
+      '.wbs-session-usage-popover .wbs-session-usage-model-trigger{height:24px;font-size:11px;padding:0 22px 0 7px}' +
+      '.wbs-session-usage-popover .wbs-session-usage-slider-title,.wbs-session-usage-popover .wbs-session-usage-slider-value{font-size:10.5px}' +
+      '.wbs-session-usage-popover .wbs-usage-config-text{font-size:10px}' +
+    '}',
+    // 最窄一档（140px 附近）：标题会被三个按钮挤成省略号，先把复制按钮让出去，
+    // 标题保住全文；复制仍可从更宽的小窗或消息卡里用。
+    '@container wbs-usage (max-width:152px){' +
+      '.wbs-session-usage-popover .wbs-session-usage-copy{display:none}' +
+      '.wbs-session-usage-popover .wbs-session-usage-detail-title-row{gap:6px}' +
+    '}',
     // ===== 低负载模式：只降绘制成本，不改布局、不改颜色 =====
     // 1) 毛玻璃（backdrop-filter）是合成器最重的一项：宿主内容区与注入层一并停掉，
     //    视觉上从「半透明模糊」变成「半透明」，层级和可读性不变。

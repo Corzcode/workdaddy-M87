@@ -106,6 +106,9 @@ test('live pre-injection read ignores cached identity and fails closed without C
   let live = { url: 'https://evil.example/', isTop: true };
   const sandbox = {
     URL, path, process, PROFILE: profiles.cn, log: () => {},
+    // 安装根解析（Windows 自定义盘符 / 版本化布局）由 daemon 侧负责，这里只验证
+    // 「每次注入都读实时 URL」这条边界，用 profile 原样兜底。
+    injectionTrustProfile: () => profiles.cn,
     cdp: { connected: true, ws: { readyState: 1 }, targetUrl: 'https://www.workbuddy.cn/old' },
     cdpSend: async () => { calls++; return { result: { value: live } }; },
   };
@@ -128,6 +131,7 @@ test('built injection source embeds URL-only trust config without changing API/C
   const sandbox = {
     fs, path, URL, __dirname: path.join(__dirname, '..'), process: { platform: 'win32' },
     PROFILE: { ...profiles.cn, capabilities: {}, appName: 'WorkDaddy' },
+    injectionTrustProfile: () => ({ ...profiles.cn, capabilities: {}, appName: 'WorkDaddy' }),
     ACTUAL_PORT: 47832, HOST: '127.0.0.1', API_TOKEN: 'test-secret', DAEMON_VERSION: 'test',
     diagnosticsEnabled: () => false, rendererBridgeSource: () => '',
   };
@@ -171,4 +175,28 @@ test('版本化安装目录下的页面仍然可信，且不放宽到兄弟目�
   // 兄弟目录 / 伪装目录不得因此被信任。
   assert.equal(context.isTrustedInjectionUrl('file:///C:/Program%20Files/WorkBuddyAI-evil/versions/9.9.9/resources/app.asar/agentManager.html', profiles.ai), false);
   assert.equal(context.isTrustedInjectionUrl('file:///C:/Program%20Files/Other/versions/9.9.9/resources/app.asar/agentManager.html', profiles.ai), false);
+});
+
+// 自定义安装盘（如 D:\工具\WorkBuddy）+ 版本化布局：默认 appPath 不存在，
+// 安装根必须能由实际运行目录覆盖，否则注入会被整轮拒绝（面板完全不出现）。
+test('显式安装根覆盖缺省 appPath，自定义盘符与版本目录都可注入', () => {
+  const page = 'file:///D:/%E5%B7%A5%E5%85%B7/WorkBuddy/versions/5.13.1/resources/app.asar/renderer/index.html';
+  const stale = { id: 'workbuddy-cn', kind: 'workbuddy', appPath: 'C:\\Users\\me\\AppData\\Local\\Programs\\WorkBuddy\\WorkBuddy.exe' };
+  assert.equal(context.isTrustedInjectionUrl(page, stale), false, '缺省 appPath 不得放行自定义盘符');
+  const versionRoot = { ...stale, installRoot: 'D:\\工具\\WorkBuddy\\versions\\5.13.1' };
+  assert.equal(context.isTrustedInjectionUrl(page, versionRoot), true);
+  const installRoot = { ...stale, installRoot: 'D:\\工具\\WorkBuddy' };
+  assert.equal(context.isTrustedInjectionUrl(page, installRoot), true);
+  assert.equal(context.injectionInstallationRoot(installRoot), 'D:\\工具\\WorkBuddy');
+  const sibling = { ...stale, installRoot: 'D:\\工具\\WorkBuddy-evil' };
+  assert.equal(context.isTrustedInjectionUrl(page, sibling), false, '兄弟目录不得被信任');
+});
+
+test('daemon 注入链路两端都用实时安装根，不直接读静态 PROFILE', () => {
+  assert.match(daemon, /isTrustedInjectionUrl\(current\.url, injectionTrustProfile\(\)\)/);
+  assert.match(daemon, /JSON\.stringify\(injectionTargetConfig\(trustProfile\)\)/);
+  const trust = daemon.match(/function injectionTrustProfile\(\)[\s\S]*?\n}\n/);
+  assert.ok(trust, 'injectionTrustProfile 必须存在');
+  assert.match(trust[0], /resolveWorkBuddyBinary\(\)/, '安装根必须来自已校验的运行主程序');
+  assert.match(trust[0], /PROFILE\.customTarget \|\| PROFILE\.configuredTarget/, '显式配置的 target 不得被覆盖');
 });

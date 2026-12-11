@@ -102,8 +102,16 @@ test('会话一开就出卡：流式轮次有指标、标题叫本轮指标、�
   assert.match(injectSource, /var liveTurn = state\.liveTurn \|\| null;/, '流式轮次直接进卡片同步');
   assert.match(injectSource, /liveTurn\.lastAssistantId \? byId\[liveTurn\.lastAssistantId\] : null/,
     '流式消息有 id 时按 id 对齐，没有 id 时按位置对齐，所以回答一开始就有卡片');
-  assert.match(injectSource, /var liveTick = conversationUsage\.state && conversationUsage\.state\.live[\s\S]{0,120}Math\.floor\(Date\.now\(\) \/ 1000\)/,
+  // 进行中直接看消息本身：不必等上一拍先把 live 识别出来，流式刚开始的那一秒就进签名。
+  assert.match(injectSource, /var liveActive = !!\(conversationUsage\.state && conversationUsage\.state\.live\) \|\|[\s\S]{0,160}lastRole === 'user'[\s\S]{0,160}lastRole === 'assistant' && last\.complete !== true/,
+    '末条是用户消息或回答还没终态时都算进行中');
+  assert.match(injectSource, /var liveTick = liveActive[\s\S]{0,120}Math\.floor\(Date\.now\(\) \/ 1000\)/,
     '流式期间把「第几秒」打进签名，耗时与速度每秒都真的在涨');
+  // 小窗的「本轮」四块瓦片与消息卡同源：有进行中的轮次时就读它，不再停在上一条回答。
+  assert.match(injectSource, /function latestUsageTurn\(state\) \{\s*if \(state && state\.liveTurn\) return state\.liveTurn;/,
+    '小窗「本轮」瓦片读进行中的轮次');
+  assert.match(injectSource, /if \(speed === null && last && metrics && !turn\.streaming\) speed = metrics\.lastTps;/,
+    '流式开头还没算出速度时留空，不借上一条回答的读数');
   const speed = injectSource.slice(injectSource.indexOf('function usageTurnSpeedValue('),
     injectSource.indexOf('function latestUsageTurn('));
   assert.match(speed, /turn\.streaming \? Date\.now\(\) : 0/, '流式速度用「现在」当终点，不返回空');
@@ -136,8 +144,14 @@ test('消息卡与「会话指标」的积分跟宿主实时值同步', () => {
     '已经记过终态的请求不能再加一次实时值');
   assert.match(injectSource, /cumulativeCredit: state \? usageNumber\(state\.credit\) \+ usageLiveCredit\(state\) : 0/,
     '会话累计积分要含进行中那一轮');
-  assert.match(injectSource, /if \(live && live\.addToTotal && live\.creditKnown && live\.modelId\) \{[\s\S]{0,400}liveModel\.credit \+= live\.credit;/,
+  assert.match(injectSource, /cumulativeTokens: state \? usageNumber\(state\.tokens\) \+ usageLiveTokens\(state\) : 0/,
+    '会话总 Token 也要含进行中那一轮，不能等这一轮结束才更新');
+  assert.match(injectSource, /cumulativeDurationMs: state \? usageNumber\(state\.durationMs\) \+ usageLiveDurationMs\(state\) : 0/,
+    '会话总耗时要含进行中那一轮已跑的时间');
+  assert.match(injectSource, /if \(live && live\.addToTotal && live\.modelId\) \{[\s\S]{0,900}liveModel\.credit \+= live\.credit;/,
     '模型明细也要带上实时值，展开后各行加起来才对得上会话那一行');
+  assert.match(injectSource, /if \(liveSession\) \{[\s\S]{0,240}liveModel\.tokens \+= liveSession\.tokens;/,
+    '模型行的 Token 与缓存同样跟着实时值走');
 });
 
 test('小窗标题栏只留标题与操作，不再摆装饰', () => {
@@ -148,7 +162,8 @@ test('小窗标题栏只留标题与操作，不再摆装饰', () => {
   assert.match(head, /var detailTitle = el\('div', 'wbs-session-usage-detail-title', 'daddy小窗'\);/, '标题只留文字');
   assert.doesNotMatch(injectSource, /'\.wbs-session-usage-grip\{/, '圆点矩阵的样式一起删掉');
   assert.doesNotMatch(injectSource, /'\.wbs-session-usage-theme-name\{/, '空胶囊的样式一起删掉');
-  assert.match(injectSource, /box\.left = 12;/, '默认停靠视口最左边');
+  assert.match(injectSource, /var dock = usageDockRect\(width\) \|\| usageCornerRect\(width\);/, '默认先停靠会话列右侧，避开正文');
+  assert.match(injectSource, /box\.left = 12;/, '两侧都没空间时才退回视口最左边');
   assert.ok(injectSource.indexOf("var USAGE_POP_POS_KEY = 'wbs-usage-pop-pos-v3'") > 0, '落点记忆升到 v3（像素 + 视口尺寸）');
   assert.match(injectSource, /localStorage\.getItem\(USAGE_POP_POS_LEGACY_KEY\)/, 'v2 只作兼容读取来源');
 });

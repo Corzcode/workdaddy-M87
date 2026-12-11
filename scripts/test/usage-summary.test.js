@@ -157,6 +157,52 @@ test('思考中实时推进，半截用量不进累计', () => {
   assert.equal(done.tokens, 2120, '落定后才写进累计');
 });
 
+test('进行中的轮次给会话一份实时增量，落定后不重复累加', () => {
+  const api = usageApi();
+  const base = { messageType: 'user', createTime: Date.now() - 6000 };
+  const liveMessage = {
+    id: 'a1', messageType: 'assistant', createTime: Date.now() - 3000,
+    usage: { inputTokens: 2000, outputTokens: 120, credit: 3, elapsedMs: 2800, modelId: 'm1', modelName: '模型一' },
+  };
+  const streaming = api.collectConversationUsage([{ id: 'u1', ...base }, liveMessage]);
+  // 历史统计与累计字段仍然只收终态：会话展示值靠 liveSession 单独补齐。
+  assert.equal(streaming.tokens, 0, '累计 Token 不因半截用量而变化');
+  assert.equal(streaming.calls, 0, '调用数不因半截用量而变化');
+  assert.equal(streaming.turns.length, 0, '历史轮次统计不塞进行中的轮次');
+  assert.ok(streaming.liveSession, '进行中给出一份会话实时增量');
+  assert.equal(streaming.liveSession.calls, 1, '进行中的请求先算一次');
+  assert.equal(streaming.liveSession.tokens, 2120, '实时增量 = 输入 + 输出');
+  assert.equal(streaming.liveSession.credit, 3, '实时积分同源');
+  assert.ok(streaming.liveSession.durationMs >= 2900, '会话耗时可起止时间走，和终态记录同口径');
+  assert.equal(streaming.liveSession.generationMs, 2800, '速度用宿主回报的生成耗时，另存一份');
+  assert.equal(streaming.liveTurn.tokens, streaming.liveSession.tokens, '会话增量与本轮指标同源');
+  const liveModel = streaming.models.filter((row) => row.modelId === 'm1')[0];
+  assert.ok(liveModel, '进行中的模型先挂一行');
+  assert.equal(liveModel.calls, 1, '模型行的次数含进行中这一轮');
+  assert.equal(liveModel.tokens, 2120, '模型行的 Token 含实时值，各行之和等于会话');
+  assert.equal(liveModel.credit, 3, '模型行的积分含实时值');
+
+  const done = api.collectConversationUsage([{ id: 'u1', ...base }, { ...liveMessage, complete: true }]);
+  assert.equal(done.liveSession, null, '落定后实时增量退出');
+  assert.equal(done.tokens, 2120, '终态记录补进累计，总额与实时值一致');
+  assert.equal(done.models[0].tokens, 2120, '模型行落定后仍然只有一份');
+});
+
+test('同一请求已有终态快照时不再叠加实时增量', () => {
+  const api = usageApi();
+  const now = Date.now();
+  const state = api.collectConversationUsage([
+    { id: 'u1', messageType: 'user', createTime: now - 8000 },
+    { id: 'a1', messageType: 'assistant', complete: true, createTime: now - 5000,
+      extra: { conversationRequestId: 'r1' }, usage: { inputTokens: 2000, outputTokens: 120, credit: 3 } },
+    { id: 'a2', messageType: 'assistant', complete: false, createTime: now - 3000,
+      extra: { conversationRequestId: 'r1' }, usage: { inputTokens: 2000, outputTokens: 130, credit: 3 } },
+  ]);
+  assert.equal(state.liveSession, null, '已经按终态计过的请求不再实时加一遍');
+  assert.equal(state.tokens, 2120, '会话合计只有终态那一次');
+  assert.equal(state.models[0].tokens, 2120, '模型行同样只算一次');
+});
+
 test('缓存命中整项移除：宿主没有可信的命中率，就不留这个指标', () => {
   // 宿主只回报缓存读取/写入的 Token 数，命中率是本地算出来的，官方面板里没有这项。
   // 以前它只是一个永远不可见的设置项（行节点从来没被创建过），现在连开关一起删掉。
@@ -231,7 +277,12 @@ test('浮层跟随机器人图标，底部不够时向上展开并夹进视口',
   const start = injectSource.indexOf('function usageOverlayRect');
   const end = injectSource.indexOf('function positionUsagePopover');
   assert.ok(start > 0 && end > start, '定位函数必须独立成段便于单测');
-  const sandbox = { Math, Number, isFinite };
+  const sandbox = {
+    Math, Number, isFinite,
+    // 宽度常量在浮层定位函数之外定义，单测沙箱里补一份同名常量。
+    USAGE_POPOVER_MIN_WIDTH: 140,
+    USAGE_POPOVER_DEFAULT_WIDTH: 300,
+  };
   vm.createContext(sandbox);
   vm.runInContext(injectSource.slice(start, end) + [
     'function usageNumber(value) { var n = Number(value); return isFinite(n) ? n : 0; }',
@@ -255,7 +306,7 @@ test('入口支持悬浮展开、点击固定与再次点击关闭', () => {
   assert.match(injectSource, /function toggleUsageDetailPin\(\)[\s\S]{0,220}pinUsageDetail/, '点击要在固定与解除之间切换');
   assert.match(injectSource, /function pinUsageDetail\(\)[\s\S]{0,240}conversationUsage\.pinned = true/, '固定状态要落变量');
   assert.match(injectSource, /function collapseUsageDetailIfIdle\(\)[\s\S]{0,220}conversationUsage\.pinned\) return/, '固定后移出指针不收起');
-  assert.match(injectSource, /function collapseUsageDetailIfIdle\(\)[\s\S]{0,700}unit\.matches\(':hover'\)/, '未固定时折叠前要确认指针已离开整块（含时间）');
+  assert.match(injectSource, /function collapseUsageDetailIfIdle\(\)[\s\S]{0,1400}unit\.matches\(':hover'\)/, '未固定时折叠前要确认指针已离开整块（含时间）');
   assert.match(injectSource, /popover\.matches\(':hover'\)/, '指针在浮层内也不能收起');
   assert.match(injectSource, /conversationUsage\.openMode !== 'hover' \|\| conversationUsage\.pinned/, '悬浮模式才自动弹出');
   // 交互挂在整块容器上：时钟与图标是一体的，点时间等于点图标。
@@ -286,9 +337,9 @@ test('标题栏图钉钉住后禁拖动并可调宽', () => {
 });
 
 test('默认锚定机器人图标上方，位置与宽度持久化', () => {
-  assert.match(injectSource, /var width = Math\.max\(240, Math\.min\(usageNumber\(panelWidth\) \|\| 320/, '默认宽度 320，窄窗按视口收');
+  assert.match(injectSource, /var width = Math\.max\(USAGE_POPOVER_MIN_WIDTH, Math\.min\(usageNumber\(panelWidth\) \|\| USAGE_POPOVER_DEFAULT_WIDTH/, '默认宽度按最小/默认宽度收口，窄窗再按视口收');
   assert.match(injectSource, /var anchor = launcher && launcher\.parentNode \? launcher\.getBoundingClientRect\(\) : null/, '默认锚定机器人图标');
-  assert.match(injectSource, /var box = usageOverlayRect\(anchor, \{ width: window\.innerWidth, height: window\.innerHeight \}, usagePopoverWidth\(\)\)/, '锚点上方展开');
+  assert.match(injectSource, /var box = usageOverlayRect\(anchor, \{ width: window\.innerWidth, height: window\.innerHeight \}, width\)/, '锚点上方展开');
   assert.match(injectSource, /localStorage\.getItem\(USAGE_POP_POS_KEY\)/, '位置落盘并在重进时恢复');
   assert.match(injectSource, /function keepUsagePopoverInView\(\)/, '内容变长后要整体上移避免被裁');
   assert.match(injectSource, /if \(conversationUsage\.interacting\) return;/, '拖动与调宽期间不自动挪位置');
@@ -310,7 +361,10 @@ test('胶囊样式五套配色在小窗设置面板里切换并带缩略预览',
   assert.match(injectSource, /data-usage-slider-style-opt="' \+ theme\.key/, '样式项动态生成');
   assert.match(injectSource, /function usageSliderItemHtml\(theme, active\)/, '每项是一条完整胶囊');
   assert.match(injectSource, /class="wbs-usage-slider-item-name"/, '样式名写在胶囊上方');
-  assert.match(injectSource, /var left = rect\.left - width - gap;\n\s*if \(left < 8\) left = rect\.right \+ gap;/, '面板优先贴左侧，放不下翻右侧');
+  assert.match(injectSource, /if \(leftSpace >= minWidth\) \{[\s\S]{0,140}place\(popRect\.left - gap - leftWidth/, '面板优先贴左侧');
+  assert.match(injectSource, /if \(rightSpace >= minWidth\) \{[\s\S]{0,140}place\(popRect\.right \+ gap/, '左侧放不下翻右侧');
+  assert.match(injectSource, /var box = usageSliderConfigRect\(rect, \{ width: window\.innerWidth, height: window\.innerHeight \}, width, height\);/,
+    '落点统一交给 usageSliderConfigRect 算，保证永远不压住小窗');
   assert.match(injectSource, /data-usage-slider-hide="1"/, '面板里带隐藏项');
   assert.match(injectSource, /key: 'deepseek', name: 'DeepSeek', tag: '深海蓝',[\s\S]{0,120}accent: '#4d6bfe'/, 'DeepSeek 用品牌蓝');
   assert.match(injectSource, /key: 'kimi', name: 'Kimi', tag: '银灰',[\s\S]{0,200}linear-gradient\(90deg,#18181b 0%,#3f3f46/, 'Kimi 用黑色系');
@@ -364,7 +418,8 @@ test('样式预览复用正式滑条结构、统一手柄与实时扫光', () =>
   assert.doesNotMatch(daddyUiCss, /wbs-session-usage-slider-(?:stars|sparks|ticks)[\s\S]{0,120}display:\s*none !important/, '不再整层隐藏粒子');
   assert.match(injectSource, /data-usage-theme-name/, '主题名同步显示在标题栏');
   assert.doesNotMatch(injectSource, /实时动效预览/, '样式面板不再摆一行解释性小字');
-  assert.match(injectSource, /box\.left = 12;/, '小窗默认停靠视口最左侧');
+  assert.match(injectSource, /var dock = usageDockRect\(width\) \|\| usageCornerRect\(width\);/, '默认先停靠会话列右侧空白带，放不下再落右下角');
+  assert.match(injectSource, /box\.left = 12;/, '两侧都没空间时才退回视口最左侧');
 });
 
 test('本轮与会话统计进入消息末尾卡片，不再走旧的统计行', () => {
@@ -477,6 +532,23 @@ test('调宽后仍可拖动且松手不回跳', () => {
   assert.match(drag, /clampUsagePopover\(startLeft \+ \(ev\.clientX - startX\)/, '移动只用起点加位移计算位置');
   assert.match(drag, /classList\.add\('no-pop-anim'\)/, '松手后禁掉入场动画重播，避免位置跳一下');
   assert.match(injectSource, /function collapseUsageDetailIfIdle\(\)[\s\S]{0,320}if \(conversationUsage\.interacting\) \{/, '拖动期间不能被悬浮收起逻辑打断');
+  // 中断的调宽不能把小窗的拖动永久锁死：只有真的还在调宽才让位，残留状态就地清掉。
+  assert.match(drag, /if \(conversationUsage\.interactionKind === 'resize'\) \{\s*if \(conversationUsage\.resizeCleanup\) return;/,
+    '残留的 resize 状态要清掉继续拖动，不能直接 return');
+  assert.match(resize, /if \(conversationUsage\.interactionKind === 'drag'\) \{\s*if \(conversationUsage\.dragCleanup\) return;/,
+    '残留的 drag 状态同样不能永久挡住调宽');
+  // 拖动开始时先收起样式面板：面板挂在 body 上、层级更高，抢到按下就没法拖了。
+  assert.match(drag, /conversationUsage\.sliderConfig\.hidden = true/, '按下标题栏时收起样式面板');
+  assert.match(injectSource, /var stylePanel = conversationUsage\.sliderConfig;[\s\S]{0,200}stylePanel\.matches\(':hover'\)/,
+    '指针停在样式面板上时不自动收起小窗');
+  // 拖动/调宽期间关掉背景模糊：换过主题后每帧重算毛玻璃，Windows 上会拖不动。
+  assert.match(injectSource, /\.wbs-session-usage-popover\.is-dragging,[^']*backdrop-filter:none/,
+    '拖动与调宽期间禁用 backdrop-filter，窗口跟手');
+  // 小窗与两个 body 级浮层都要声明 no-drag，避免落在宿主窗口拖动区上被系统接管。
+  assert.match(injectSource, /\.wbs-session-usage-popover\{position:fixed;-webkit-app-region:no-drag/,
+    '小窗自身 no-drag');
+  assert.match(injectSource, /\.wbs-usage-slider-config\{position:fixed;-webkit-app-region:no-drag/,
+    '样式面板 no-drag');
 });
 
 test('daddy 小窗提供模型选择，旧的指标与模型表不再渲染', () => {
@@ -607,6 +679,7 @@ test('设置模式不依赖完成按钮，齿轮、Esc 与外部点击均退出�
   const state = { configuring: false, pinned: true, sliderConfig: null };
   const styleTarget = {};
   let savedStyle = null;
+  let emptyChecks = 0;
   const document = {
     addEventListener(type, fn, capture) { docListeners.push({ type, fn, capture }); },
     removeEventListener() {},
@@ -631,6 +704,9 @@ test('设置模式不依赖完成按钮，齿轮、Esc 与外部点击均退出�
     readUsageModelState() { return { removed: {} }; },
     writeUsageModelState() {},
     renderUsageModelMenu() {},
+    // 退出设置时的空态收窗走另一条路径（依赖浮层的显示内容状态），
+    // 这里只验证「退出设置会问一声要不要收」，具体的收与不收由它自己判断。
+    closeUsageIfEmpty() { emptyChecks++; },
   };
   vm.createContext(sandbox);
   vm.runInContext(injectSource.slice(start, end), sandbox, { filename: 'usage-config.extracted.js' });
@@ -655,6 +731,7 @@ test('设置模式不依赖完成按钮，齿轮、Esc 与外部点击均退出�
   assert.equal(state.configuring, false, '点外部退出设置');
   assert.equal(state.pinned, true, '退出设置不改变固定状态');
   assert.equal(popover.hidden, true, '退出设置不关闭小窗');
+  assert.ok(emptyChecks >= 1, '退出设置会走一次空态检查');
 
   configButton.listeners.click(click());
   sliderConfig.hidden = false;
@@ -755,9 +832,10 @@ test('上下文进度具备可访问语义和未知状态', () => {
 });
 
 test('浮层宽度收敛到紧凑范围', () => {
-  assert.match(injectSource, /if \(!saved\) return Math\.min\(300, max\)/, '默认浮层宽度收紧为 300px');
-  assert.match(injectSource, /Math\.max\(240, Math\.min\(USAGE_POPOVER_MAX_WIDTH, window\.innerWidth - 24\)\)/, '宽度上限同时受视口约束');
-  assert.match(injectSource, /USAGE_POPOVER_MIN_WIDTH = 240/, '最小宽度 240px');
+  assert.match(injectSource, /if \(!saved\) return Math\.min\(USAGE_POPOVER_DEFAULT_WIDTH, max\)/, '默认浮层宽度收紧为 300px');
+  assert.match(injectSource, /Math\.max\(USAGE_POPOVER_MIN_WIDTH, Math\.min\(USAGE_POPOVER_MAX_WIDTH, window\.innerWidth - 24\)\)/, '宽度上限同时受视口约束');
+  assert.match(injectSource, /USAGE_POPOVER_MIN_WIDTH = 140/, '最小宽度 140px：小窗必须能缩到很小');
+  assert.match(injectSource, /USAGE_POPOVER_DEFAULT_WIDTH = 300/, '默认宽度 300px');
   assert.match(injectSource, /if \(conversationUsage\.liveWidth\) return conversationUsage\.liveWidth;/, '调宽时用实时宽度避免回跳');
 });
 
@@ -797,7 +875,7 @@ test('旧版隐藏状态、积分签名与历史测速边界', () => {
   assert.match(injectSource, /<div class="wbs-usage-transfer" data-usage-transfer-root="1"><\/div>/, '主题 Tab 必须渲染显示/隐藏双框容器');
   // 空闲时不再每秒全量重绘。
   assert.match(injectSource, /maybeRenderUsage\(conversationUsage\.messages\);/, '每秒按签名比对一次，空闲时不重建');
-  assert.match(injectSource, /var liveTick = conversationUsage\.state && conversationUsage\.state\.live/, '流式期间把秒数打进签名，耗时与速度每秒真的在走');
+  assert.match(injectSource, /var liveTick = liveActive/, '流式期间把秒数打进签名，耗时与速度每秒真的在走');
   // 清理已删除在账号未知时必须显式确认全部账号。
   assert.match(injectSource, /allAccounts: allAccounts/, '清理请求要带显式全部账号标记');
   assert.match(injectSource, /本次会清理本机全部账号的已删除会话/, '账号未知时确认文案必须写明范围');

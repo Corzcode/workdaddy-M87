@@ -4779,6 +4779,10 @@ function dispatchAutomationEvent(type, detail = {}) {
 // Injection identity is deliberately URL-only: titles can belong to the old
 // document while a cross-origin navigation is already committed.
 function injectionInstallationRoot(profile) {
+  // 显式安装根优先：Windows 自定义盘符与版本化安装没有可用的默认 appPath，
+  // 由 injectionTrustProfile() 按实际运行的主程序解析后通过 installRoot 传入。
+  const explicit = String(profile && profile.installRoot || '').trim();
+  if (explicit) return explicit;
   const binary = String(profile && profile.appPath || '');
   if (!binary) return '';
   const app = /^(.+?\.app)[\\/]Contents[\\/]/i.exec(binary);
@@ -4877,6 +4881,38 @@ function applyCdpSameDocumentNavigation(state, frameId, url) {
   return { targetUrl, role: 'mainframe', changed: targetUrl !== next.targetUrl };
 }
 // __wbsInjectionTargetBlockEnd
+
+// Windows 官方客户端可以装在任意盘符（README 也以「支持非系统盘」为卖点），5.12+ 更是
+// versions/<版本>/ 的版本化布局：profile.appPath 的缺省值
+// %LOCALAPPDATA%\Programs\WorkBuddy\WorkBuddy.exe 在自定义安装盘上并不存在。只按它推导
+// 安装根，真实页面就会被判成「非可信注入目标」，注入被整轮拒绝、面板完全不出现。
+// 未显式绑定 target 时安装根必须以「已通过进程校验的实际运行主程序」为准；安装器
+// --configure 写入 workbuddy-target.json 的机器继续使用配置值，不做任何放宽。
+const INJECTION_TRUST_PROFILE_TTL_MS = 60 * 1000;
+let injectionTrustProfileCache = { at: 0, profile: null };
+
+function injectionTrustProfile() {
+  if (!IS_WIN || PROFILE.kind !== 'workbuddy' || PROFILE.customTarget || PROFILE.configuredTarget) return PROFILE;
+  const now = Date.now();
+  if (injectionTrustProfileCache.profile && now - injectionTrustProfileCache.at < INJECTION_TRUST_PROFILE_TTL_MS) {
+    return injectionTrustProfileCache.profile;
+  }
+  let root = '';
+  try {
+    const binary = resolveWorkBuddyBinary();
+    if (binary) root = path.win32.dirname(binary);
+  } catch (e) {
+    log('[cdp] 解析客户端安装目录失败，沿用 profile 安装根: ' + e.message);
+  }
+  if (root && root !== path.win32.dirname(PROFILE.appPath)) {
+    log('[cdp] 注入安装根按实际客户端目录解析: ' + root);
+  }
+  // 版本化布局下实体进程在 versions/<版本>/ 且页面同在该目录内；启动桩在安装根时
+  // 页面是根目录的子目录。两种布局都由「实际运行目录」这一条覆盖，不放宽到兄弟目录。
+  const profile = root ? { ...PROFILE, installRoot: root } : PROFILE;
+  injectionTrustProfileCache = { at: now, profile };
+  return profile;
+}
 
 function onCdpEvent(method, params) {
   switch (method) {
@@ -5593,7 +5629,16 @@ function resolveWorkBuddyBinary() {
     }
   };
   const { execFileSync } = require('child_process');
-  const psCmd = (cmd) => execFileSync('powershell', ['-NoProfile', '-Command', cmd], { encoding: 'utf8', timeout: 8000, windowsHide: true });
+  const psCmd = (cmd) => {
+    // 注册表发现是机会性的：键不存在时 PowerShell 仍以 exit=1 结束（本机实测
+    // HKCU/HKLM 的 App Paths 未注册即如此）。若把这类失败当成异常抛出，整条客户端
+    // 路径解析会被打断——便携安装、自定义盘符的机器上注入与账号操作一起失效。
+    try {
+      return execFileSync('powershell', ['-NoProfile', '-Command', cmd], { encoding: 'utf8', timeout: 8000, windowsHide: true });
+    } catch (_) {
+      return '';
+    }
+  };
   const processEnumeration = enumerateWindowsWorkBuddyProcesses();
   // 解析运行中的安装目录前必须确认枚举完整，部分结果不得用来选择或无进程结论。
   assertProcessEnumerationComplete(processEnumeration);
@@ -7344,7 +7389,7 @@ async function readCurrentInjectionTarget(executionContextId) {
   }
   // Never authorize from cdp.targetUrl: this read is the injection boundary.
   cdp.targetUrl = current.url;
-  if (!isTrustedInjectionUrl(current.url, PROFILE)) {
+  if (!isTrustedInjectionUrl(current.url, injectionTrustProfile())) {
     throw new Error('当前页面不属于可信 WorkBuddy 注入目标，拒绝注入');
   }
   return current;
@@ -7500,9 +7545,13 @@ function injectSourceSignature() {
 }
 
 function buildInjectScript() {
+  // 安装根参与缓存键：客户端换盘/换版本后注入脚本里的 INJECTION_TARGET 必须同步更新，
+  // 否则页面内的可信守卫会拿旧安装根否掉自己的面板接口。
+  const trustProfile = injectionTrustProfile();
   const cacheKey = [
     ACTUAL_PORT, API_TOKEN, DAEMON_VERSION, PROFILE.id, PROFILE.kind, PROFILE.appName,
     diagnosticsEnabled() ? '1' : '0', process.platform, injectSourceSignature(),
+    injectionInstallationRoot(trustProfile),
   ].join('|');
   if (injectScriptCache.key === cacheKey) return injectScriptCache.source;
   const markdownScript = fs.readFileSync(path.join(__dirname, 'markdown-preview.js'), 'utf8');
@@ -7573,7 +7622,7 @@ function buildInjectScript() {
     // 注入本地 API 能力凭证；旧版面板不会携带该 header，但新版 daemon 会在启动时重新注入新版面板。
     .replace(/'__WBS_API_TOKEN__'/g, tokenBinding)
     .replace(/__WBS_API_TOKEN__/g, tokenBinding)
-    .replace(/__WBS_INJECTION_TARGET__/g, () => JSON.stringify(injectionTargetConfig(PROFILE)).replace(/</g, '\\u003c'))
+    .replace(/__WBS_INJECTION_TARGET__/g, () => JSON.stringify(injectionTargetConfig(trustProfile)).replace(/</g, '\\u003c'))
     .replace(/__WBS_DIAGNOSTICS_ENABLED__/g, diagnosticsEnabled() ? 'true' : 'false')
     .replace(/__WBS_PROFILE__/g, PROFILE.id)
     .replace(/__WBS_CAPS__/g, () => JSON.stringify({

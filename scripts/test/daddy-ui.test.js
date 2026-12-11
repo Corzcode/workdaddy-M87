@@ -56,6 +56,15 @@ function createInjectBuilder() {
     HOST: '127.0.0.1',
     rendererBridgeSource: () => '',
     injectionTargetConfig: () => ({ profile: 'workbuddy-cn' }),
+    // 安装根解析属于 Windows 运行时发现（见 injection-target.test.js），这里固定返回，
+    // 只关心 CSS 的内嵌与缓存签名。
+    injectionTrustProfile: () => ({
+      id: 'workbuddy-cn',
+      kind: 'workbuddy',
+      appName: 'WorkDaddy',
+      capabilities: {},
+    }),
+    injectionInstallationRoot: () => '/Applications/WorkBuddy.app',
     console,
   };
   vm.createContext(sandbox);
@@ -213,4 +222,50 @@ test('暂存提示词与快捷短语按钮完全跟随主题，不再是一块�
     '两枚按钮的底是透明的，跟随背后输入栏');
   assert.match(injectSource, /\.wbs-stash-inline\{[^']*color:color-mix\(in srgb,var\(--wbs-theme-accent/,
     '图标颜色来自当前主题强调色');
+});
+
+test('隐藏「模型选择」真的收起整行，全部隐藏时小窗自动收起', () => {
+  // 真实故障：渲染侧确实写了 section.hidden，但 CSS 里 .wbs-session-usage-model 是
+  // display:flex，压过 UA 的 [hidden]{display:none}，于是关掉模型选择后整行照旧在。
+  assert.match(injectSource, /\.wbs-session-usage-popover \.wbs-session-usage-model\[hidden\]\{display:none\}/,
+    '模型选择关掉后整行必须真的消失');
+  assert.match(injectSource, /var off = wbsUsagePlacement\('models'\) === 'off';[\s\S]{0,120}section\.hidden = off \|\| !official;/,
+    '渲染侧仍按「显示内容」收起模型行');
+  // 全部隐藏：窗口里没有任何读数，自动收起，不再留一只空盒子挡会话。
+  assert.match(injectSource, /var WBS_USAGE_WINDOW_MODULES = \['context', 'models', 'contextSlider', 'thinkingSlider'\];/,
+    '小窗可见模块清单与「显示内容」四项一致');
+  assert.match(injectSource, /function closeUsageIfEmpty\(\)[\s\S]{0,420}setUsageDetailOpen\(false\);[\s\S]{0,40}return true;/,
+    '空窗收口：没有任何可见模块时真正关闭小窗');
+  assert.match(injectSource, /if \(conversationUsage\.configuring \|\| conversationUsage\.closingDetail\) return false;/,
+    '设置模式与收起过程中不重复触发');
+  assert.match(injectSource, /syncUsageAppearanceControls\(\);[\s\S]{0,220}closeUsageIfEmpty\(\);/,
+    '在侧边栏改「显示内容」后立刻判定是否该收起');
+  assert.match(injectSource, /if \(!on\) closeUsageIfEmpty\(\);/, '退出设置模式时补一次空窗收口');
+  assert.match(injectSource, /var emptyState = el\('div', 'wbs-usage-empty'\);[\s\S]{0,340}显示内容已全部隐藏/,
+    '主动点开图标时仍给出可操作说明，而不是留一只空盒子');
+  const setModule = injectSource.slice(
+    injectSource.indexOf('function setUsageModuleOn('),
+    injectSource.indexOf('function usageTransferItem('),
+  );
+  assert.ok(setModule.length > 0, '显隐开关必须还在');
+  assert.doesNotMatch(setModule, /setUsageDetailOpen/, '显隐开关只改偏好，关闭统一走空窗收口');
+  // 侧边栏那张「daddy小窗」卡片算小窗的操作面：点它、停它都不收起。
+  assert.match(injectSource, /target\.closest\('\.wbs-usage-model-menu'\) \|\| target\.closest\('\.wbs-usage-card'\)/,
+    '点侧边栏卡片不算点外部，窗口不跟着关');
+  assert.match(injectSource, /var settingsCard = document\.querySelector\('\.wbs-usage-card'\);[\s\S]{0,220}settingsCard\.matches\(':hover'\)/,
+    '指针停在卡片上时不自动收起');
+});
+
+test('小窗能缩到很小，窄窗内容按容器宽度收口', () => {
+  assert.match(injectSource, /USAGE_POPOVER_MIN_WIDTH = 140/, '最小宽度 140px');
+  assert.match(injectSource, /USAGE_POPOVER_MAX_WIDTH = 520/, '最大宽度 520px');
+  assert.match(injectSource, /container-type:inline-size;container-name:wbs-usage/, '浮层自己就是容器查询的容器');
+  assert.match(injectSource, /@container wbs-usage \(max-width:268px\)/, '窄窗一级让位');
+  assert.match(injectSource, /@container wbs-usage \(max-width:196px\)/, '极窄窗二级让位');
+  assert.match(injectSource, /@container wbs-usage \(max-width:152px\)[\s\S]{0,160}\.wbs-session-usage-copy\{display:none\}/,
+    '最窄一档让出复制按钮，标题不被挤成省略号');
+  assert.match(injectSource, /\.wbs-usage-empty\[hidden\]\{display:none\}/, '空态也能被 hidden 收起');
+  // 高度不再保底 240：小视口里把窗口撑出屏幕，就是「盖住会话」的另一种形态。
+  assert.doesNotMatch(injectSource, /maxHeight: Math\.max\(240,/, '高度不再保底 240');
+  assert.match(injectSource, /maxHeight: Math\.max\(140,/, '高度下限收到 140');
 });

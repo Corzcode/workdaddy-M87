@@ -94,8 +94,90 @@ test('松手、调宽都记新落点，双击清空回到贴边', () => {
   const drag = pick('function wireUsagePopoverDrag(', 'function wireUsagePopoverResize(');
   assert.match(drag, /clearUsagePopoverPos\(\);/, '双击清空落点');
   assert.doesNotMatch(drag, /localStorage\.removeItem\('wbs-usage-pop-pos-v2'\)/, '不再直接动旧键');
+  assert.match(injectSource, /userPlaced: false,/, '「亲手摆过」只在本次会话有效，下次启动仍做压正文检查');
 });
 
 test('窗口尺寸变化会重新走一遍定位', () => {
   assert.match(injectSource, /listen\(window, 'resize', function \(\) \{ positionUsagePopover\(\); \}\);/, 'resize 触发重定位');
+});
+
+test('默认停靠按正文右侧留白收口，不留白才落角落且只占最小宽度', () => {
+  const dockSource = pick('function usageContentRightEdge(', 'function usageOverlayRect(');
+  const make = (viewWidth, viewHeight, rects) => {
+    const box = {
+      window: { innerWidth: viewWidth, innerHeight: viewHeight },
+      conversationUsage: { surface: { conversation: rects.conv ? { getBoundingClientRect: () => rects.conv } : null } },
+      usageSummaryHost: () => (rects.input ? { getBoundingClientRect: () => rects.input } : null),
+      USAGE_POPOVER_MIN_WIDTH: 140,
+    };
+    vm.createContext(box);
+    vm.runInContext(dockSource + '\nthis.dock = usageDockRect; this.corner = usageCornerRect; this.covers = usagePopoverCoversContent;', box);
+    return box;
+  };
+  // 实测布局：视口 1440、输入区 468..1252、正文 479..1231，右侧只剩 166px 空白。
+  const real = {
+    input: { left: 468, right: 1252, top: 692, bottom: 826, width: 784, height: 134 },
+    conv: { left: 479, right: 1231, top: -1281, bottom: 692, width: 752, height: 1974 },
+  };
+  const box = make(1440, 860, real);
+  const dock = box.dock(300);
+  assert.ok(dock, '右侧留白够最小宽度时必须停靠，不能退回角落');
+  assert.strictEqual(dock.width, 187, '宽度收进留白：正文列右缘 1231，留白 187 就停 187');
+  assert.strictEqual(dock.left, 1241, '贴在正文列右缘之外，不压正文');
+  assert.ok(dock.left >= real.conv.right, '落点必须在正文右缘右侧');
+  // 窗口再窄一点，右侧留白 100px：放不下最小宽度，退回角落且只占 140。
+  const tight = make(1200, 860, {
+    input: { left: 300, right: 1100, top: 692, bottom: 826, width: 800, height: 134 },
+    conv: { left: 300, right: 1100, top: -100, bottom: 692, width: 800, height: 792 },
+  });
+  assert.strictEqual(tight.dock(300), null, '留白不足最小宽度时不硬停');
+  const corner = tight.corner(300);
+  assert.strictEqual(corner.width, 140, '角落是最后手段，只占最小宽度');
+  assert.strictEqual(corner.left, 1200 - 140 - 12, '贴右缘落角');
+  // 记忆落点判定：压住正文才算，贴边 24px 容差内不算。
+  assert.strictEqual(box.covers(1191, 19, 240, 486), true, '旧默认位置（压住正文 40px）要被识别');
+  assert.strictEqual(box.covers(1241, 19, 187, 486), false, '新的停靠位不能算压住正文');
+  assert.strictEqual(box.covers(20, 19, 240, 486), false, '侧栏上的位置不算压正文');
+});
+
+test('主题样式面板绝不压住小窗（否则标题栏被面板吃掉，小窗拖不动）', () => {
+  const rectSource = pick('function usageSliderConfigRect(', 'function positionUsageSliderConfig(');
+  const make = (viewWidth, viewHeight) => {
+    const box = { window: { innerWidth: viewWidth, innerHeight: viewHeight }, Math, isFinite };
+    vm.createContext(box);
+    vm.runInContext('function usageNumber(value) { var n = parseFloat(value); return isFinite(n) ? n : 0; }\n' +
+      rectSource + '\nthis.rect = usageSliderConfigRect;', box);
+    return box;
+  };
+  // 面板只给出 left/top/width，高度按传入值算；比较前补成完整矩形。
+  const box4 = (r, height) => ({ left: r.left, top: r.top, right: r.left + r.width, bottom: r.top + height });
+  const overlaps = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+
+  // 常规布局：窗口停右侧留白带，面板只能在左边或右边，不能骑在窗口上。
+  const wide = make(1440, 900);
+  const pop = { left: 900, right: 1200, top: 300, bottom: 700 };
+  const left = wide.rect(pop, { width: 1440, height: 900 }, 300, 420);
+  assert.ok(!overlaps(box4(left, 420), pop), '面板与小窗不能相交');
+  assert.ok(left.left + left.width <= pop.left, '左侧放得下就贴在左边');
+  assert.strictEqual(left.width, 300, '空间够时按期望宽度显示');
+
+  // 窗口拖到左边：左边没地方，翻到右侧，仍不重叠。
+  const leftPop = { left: 120, right: 420, top: 300, bottom: 700 };
+  const right = wide.rect(leftPop, { width: 1440, height: 900 }, 300, 420);
+  assert.ok(!overlaps(box4(right, 420), leftPop), '翻到右侧后同样不能相交');
+  assert.ok(right.left >= leftPop.right, '贴在窗口右缘外侧');
+
+  // 窄视口两侧都塞不下：改到窗口下方，纵向完全避开标题栏。
+  const narrow = make(520, 720);
+  const narrowPop = { left: 40, right: 480, top: 200, bottom: 520 };
+  const below = narrow.rect(narrowPop, { width: 520, height: 720 }, 300, 300);
+  assert.ok(!overlaps(box4(below, 300), narrowPop), '两侧都窄时必须整块避开窗口');
+  assert.ok(below.top >= narrowPop.bottom, '放在窗口下方，不盖标题栏');
+  assert.ok(below.left >= 8 && below.left + below.width <= 520 - 8, '仍然留在视口内');
+
+  // 短视口 + 高面板：不能为了塞进屏幕把面板顶到窗口上方去盖标题栏。
+  const short = make(1440, 600);
+  const shortPop = { left: 500, right: 800, top: 420, bottom: 580 };
+  const side = short.rect(shortPop, { width: 1440, height: 600 }, 300, 560);
+  assert.ok(!overlaps(box4(side, 560), shortPop), '纵向被夹紧也不能变成压住窗口');
 });
