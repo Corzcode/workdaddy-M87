@@ -540,24 +540,21 @@ for root, _dirs, files in os.walk(stage):
             open(path, 'wb').write(prefix + updated.encode('utf-8'))
             touched += 1
 print('==> renamed entries + patched %d script files' % touched)
-
-# 面板文案品牌化：inject.js 的 i18n 表里长期把品牌写成 WorkDaddy，CodeDaddy 包里
-# 用户会在面板看到"WorkDaddy 主题""通过 WorkDaddy 启动"之类的错品牌文案。
-# WorkDaddyAutomationRepository 是对外协议关键词（仓库描述必须原样），必须保护。
-inject_path = os.path.join(stage, 'scripts', 'inject.js')
-if base != 'WorkDaddy' and os.path.exists(inject_path):
-    raw = open(inject_path, 'rb').read()
-    text = raw.decode('utf-8-sig')
-    repo_token = '\x00WBS_REPO_TOKEN\x00'
-    ai_token = '\x00WBS_AI_TOKEN\x00'
-    text = text.replace('WorkDaddyAutomationRepository', repo_token)
-    text = text.replace('WorkDaddy AI', ai_token)
-    text = re.sub(r'WorkDaddy', brand, text)
-    text = text.replace(ai_token, brand).replace(repo_token, 'WorkDaddyAutomationRepository')
-    prefix = b'\xef\xbb\xbf' if raw.startswith(b'\xef\xbb\xbf') else b''
-    open(inject_path, 'wb').write(prefix + text.encode('utf-8'))
-    print('==> 面板品牌化: WorkDaddy -> %s' % brand)
 PY
+fi
+# 3.3.3b) 面板文案品牌化：只替换展示文案，协议标识（请求头名 / 仓库关键词）必须原样。
+#         早先这里是整体 re.sub(r'WorkDaddy', brand)，结果 WorkDaddy AI 包里
+#         'X-WorkDaddy-Token' 被换成 'X-WorkDaddy AI-Token'——HTTP 头名不允许空格，
+#         浏览器直接抛 "TypeError: Failed to execute 'fetch' on 'Window': Invalid name"，
+#         面板所有接口全挂（初始化设置点确定就报这个错）；CodeDaddy 包则是头名漂移成
+#         'X-CodeDaddy-Token'，daemon 仍只认原头名，全部 401。改由 brand-panel.js
+#         做「保护协议标识 + 校验头名」，失败即终止打包，不产出残包。
+if [ "${FILE_BASE}" != "WorkDaddy" ]; then
+  if ! node scripts/brand-panel.js "$(winpath "$STAGE/scripts/inject.js")" "${FILE_BASE}" "${PACKAGE_APP_NAME:-$FILE_BASE}"; then
+    echo "==> ERROR: 面板品牌化失败，已终止打包！" >&2
+    find "$STAGE" -depth -delete 2>/dev/null || rm -rf "$STAGE" || true
+    exit 4
+  fi
 fi
 # 3.3.4) 安装器与便携版共用此暂存树；打包前强制执行同一份资源/版本/更新脚本契约。
 STAGE_ROOT="$STAGE" BUILD_PROFILE="$PROFILE" BUILD_VERSION="$VERSION" node - <<'NODE'
