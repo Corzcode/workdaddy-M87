@@ -6,6 +6,26 @@ const crypto = require('crypto');
 const { validateRequirements, assessRequirements } = require('./automation-compatibility');
 const { normalizeToastOptions } = require('./toast-options.js');
 const { normalizeAutomationModelId } = require('./automation-model.js');
+const { PROFILES } = require('./profiles.js');
+
+// 产品显示名的唯一来源是 profiles.js 的 PROFILES[id].appName（WorkDaddy / WorkDaddy AI /
+// CodeDaddy CN / CodeDaddy）。协议标题、Agent 桥接说明与错误提示一律经这里解析，四个
+// 同源产品里 CodeDaddy 用户才不会看到 WorkDaddy。解析优先级：显式 profileId →
+// WBSWITCH_PROFILE → workbuddy-cn（未知 profile 回退到缺省产品）。
+function currentAppName(profileId) {
+  const id = String(profileId || process.env.WBSWITCH_PROFILE || '').trim();
+  const profile = PROFILES[id] || PROFILES['workbuddy-cn'];
+  return profile.appName;
+}
+
+// 宿主官方名（WorkBuddy / WorkBuddy AI / CodeBuddy CN / CodeBuddy）只有一份事实源：
+// PROFILES[id].name。文案里让用户去操作宿主客户端时用它，产品自称仍用 appName，
+// 两者解析规则相同：显式 profileId → WBSWITCH_PROFILE → workbuddy-cn。
+function currentClientName(profileId) {
+  const id = String(profileId || process.env.WBSWITCH_PROFILE || '').trim();
+  const profile = PROFILES[id] || PROFILES['workbuddy-cn'];
+  return profile.name || profile.appName;
+}
 
 const SCHEMA_VERSION = 3;
 const SUPPORTED_SCHEMA_VERSIONS = new Set([1, 2, 3]);
@@ -21,18 +41,18 @@ const AGENT_EXAMPLES = [
     titleZh: '账号积分与活跃天数', titleEn: 'Account credits and active streak',
     descriptionZh: '每次切换账号或页面加载完成后，显示当前账号的剩余积分和连续活跃天数。',
     descriptionEn: 'Show the current account credits and consecutive active days after account switching or page load.',
-    promptZh: '每次切换账号或 WorkBuddy 页面加载完成后，立即从窗口底部弹出 toast，展示当前账号的名称、剩余积分和连续活跃天数。同一次加载只提示一次，快速切换时不要显示上一个账号的过时结果。积分不限量时显示“不限量”，天数查询失败时显示“暂不可用”。把这个任务添加到 WorkDaddy 的自动化列表。',
-    promptEn: 'After each account switch or WorkBuddy page load, immediately show a toast at the window bottom with the current account name, remaining credits and consecutive active days. Show it once per load, and discard stale results when accounts change quickly. Display Unlimited for unlimited credits, and Unavailable if active days cannot be retrieved. Add this task to WorkDaddy Automation.',
+    promptZh: '每次切换账号或 ' + currentClientName() + ' 页面加载完成后，立即从窗口底部弹出 toast，展示当前账号的名称、剩余积分和连续活跃天数。同一次加载只提示一次，快速切换时不要显示上一个账号的过时结果。积分不限量时显示“不限量”，天数查询失败时显示“暂不可用”。把这个任务添加到 ' + currentAppName() + ' 的自动化列表。',
+    promptEn: 'After each account switch or ' + currentClientName() + ' page load, immediately show a toast at the window bottom with the current account name, remaining credits and consecutive active days. Show it once per load, and discard stale results when accounts change quickly. Display Unlimited for unlimited credits, and Unavailable if active days cannot be retrieved. Add this task to ' + currentAppName() + ' Automation.',
 
   },
 ];
 
 const CAPABILITIES = [
-  { id: 'event.pageReady', zh: '页面就绪触发', en: 'Run when the page is ready', descriptionZh: 'WorkBuddy 首次打开、导航完成或账号切换后的页面刷新完成后运行任务。', descriptionEn: 'Run after WorkBuddy opens, finishes navigation, or completes the refresh after an account switch.', example: { trigger: { type: 'pageReady', oncePerNavigation: true }, steps: [{ op: 'logic.delay', ms: 3000 }, { op: 'dom.click', locator: { kind: 'xpath', value: "//button[contains(normalize-space(.), '关闭')]" } }] } },
-  { id: 'event.pageLoaded', zh: '页面加载完成触发', en: 'Run when page loads', descriptionZh: 'WorkBuddy 页面首次打开或导航完成后运行任务。可配合等待和 DOM 点击处理弹窗。', descriptionEn: 'Run after WorkBuddy first opens or finishes a navigation. Combine with waits and DOM clicks to handle dialogs.', example: { trigger: { type: 'pageLoaded', oncePerNavigation: true }, steps: [{ op: 'logic.delay', ms: 3000 }, { op: 'dom.click', locator: { kind: 'xpath', value: "//button[contains(normalize-space(.), '关闭')]" } }] } },
+  { id: 'event.pageReady', zh: '页面就绪触发', en: 'Run when the page is ready', descriptionZh: currentClientName() + ' 首次打开、导航完成或账号切换后的页面刷新完成后运行任务。', descriptionEn: 'Run after ' + currentClientName() + ' opens, finishes navigation, or completes the refresh after an account switch.', example: { trigger: { type: 'pageReady', oncePerNavigation: true }, steps: [{ op: 'logic.delay', ms: 3000 }, { op: 'dom.click', locator: { kind: 'xpath', value: "//button[contains(normalize-space(.), '关闭')]" } }] } },
+  { id: 'event.pageLoaded', zh: '页面加载完成触发', en: 'Run when page loads', descriptionZh: currentClientName() + ' 页面首次打开或导航完成后运行任务。可配合等待和 DOM 点击处理弹窗。', descriptionEn: 'Run after ' + currentClientName() + ' first opens or finishes a navigation. Combine with waits and DOM clicks to handle dialogs.', example: { trigger: { type: 'pageLoaded', oncePerNavigation: true }, steps: [{ op: 'logic.delay', ms: 3000 }, { op: 'dom.click', locator: { kind: 'xpath', value: "//button[contains(normalize-space(.), '关闭')]" } }] } },
   { id: 'event.accountSwitched', zh: '账号切换完成触发', en: 'Run after account switch', descriptionZh: '账号切换并完成页面刷新后运行任务。', descriptionEn: 'Run after an account switch and the resulting page refresh completes.', example: { trigger: { type: 'accountSwitched' }, steps: [] } },
   { id: 'event.clientLoaded', zh: '客户端加载触发', en: 'Client loaded', descriptionZh: '客户端页面加载完成时触发，可与打开面板和定时组合。', descriptionEn: 'Run after the client page loads; combine with panel-open and interval triggers.', example: { trigger: { types: ['clientLoaded', 'panelOpened'] } } },
-  { id: 'event.panelOpened', zh: '打开面板触发', en: 'Panel opened', descriptionZh: '用户打开 WorkDaddy 面板时触发；自动化恢复面板不会触发。', descriptionEn: 'Run when the user opens the panel, excluding automatic panel restoration.', example: { trigger: { type: 'panelOpened' } } },
+  { id: 'event.panelOpened', zh: '打开面板触发', en: 'Panel opened', descriptionZh: '用户打开 ' + currentAppName() + ' 面板时触发；自动化恢复面板不会触发。', descriptionEn: 'Run when the user opens the panel, excluding automatic panel restoration.', example: { trigger: { type: 'panelOpened' } } },
   { id: 'event.schedule', zh: '定时触发', en: 'Schedule', descriptionZh: '支持间隔、每天、每周、每月和指定时间一次；使用电脑本地时区，错过不补跑，运行中跳过。', descriptionEn: 'Interval, daily, weekly, monthly or once in local computer time. Missed or overlapping runs are skipped.', example: { schedule: { type: 'interval', minutes: 60 } } },
   { id: 'logic.sequence', zh: '顺序执行', en: 'Run a sequence', descriptionZh: '按顺序执行嵌套步骤。', descriptionEn: 'Run nested steps in order.', example: { op: 'logic.sequence', steps: [] } },
   { id: 'logic.delay', zh: '等待指定时间', en: 'Wait for a duration', descriptionZh: '暂停任务若干秒或毫秒。', descriptionEn: 'Pause the task for seconds or milliseconds.', example: { op: 'logic.delay', ms: 3000 } },
@@ -56,7 +76,7 @@ const CAPABILITIES = [
   { id: 'dom.readText', zh: '读取页面文字', en: 'Read DOM text', descriptionZh: '读取页面元素的可见文字。', descriptionEn: 'Read visible text from an element.', example: { op: 'dom.readText', locator: { kind: 'css', value: '.result' }, saveAs: 'resultText' } },
   { id: 'dom.readAttribute', zh: '读取元素属性', en: 'Read an attribute', descriptionZh: '读取页面元素的指定属性。', descriptionEn: 'Read a named attribute from a page element.', example: { op: 'dom.readAttribute', locator: { kind: 'css', value: 'a.result' }, attribute: 'href', saveAs: 'href' } },
   { id: 'dom.wait', zh: '等待页面变化', en: 'Wait for DOM', descriptionZh: '等待固定时间或等待元素达到指定状态。', descriptionEn: 'Wait for a duration or an element state.', example: { op: 'dom.wait', seconds: 2 } },
-  { id: 'session.sendCurrent', zh: '发送当前会话消息', en: 'Send in current session', descriptionZh: '向当前 WorkBuddy 会话发送文字。', descriptionEn: 'Send text in the current WorkBuddy session.', example: { op: 'session.sendCurrent', message: '你好' } },
+  { id: 'session.sendCurrent', zh: '发送当前会话消息', en: 'Send in current session', descriptionZh: '向当前 ' + currentClientName() + ' 会话发送文字。', descriptionEn: 'Send text in the current ' + currentClientName() + ' session.', example: { op: 'session.sendCurrent', message: '你好' } },
   { id: 'session.waitReply', zh: '等待会话回复', en: 'Wait for session reply', descriptionZh: '等待当前会话产生新回复。', descriptionEn: 'Wait for a new reply in the current session.', example: { op: 'session.waitReply', timeoutMs: 120000 } },
   { id: 'state.get', zh: '读取任务状态', en: 'Read task state', descriptionZh: '读取任务或账号范围内的持久化值。', descriptionEn: 'Read a persisted value scoped to a task or account.', example: { op: 'state.get', key: 'lastRun' } },
   { id: 'state.set', zh: '保存任务状态', en: 'Write task state', descriptionZh: '保存任务或账号范围内的持久化值。', descriptionEn: 'Persist a value scoped to a task or account.', example: { op: 'state.set', key: 'lastRun', value: '{{now}}' } },
@@ -65,7 +85,7 @@ const CAPABILITIES = [
   { id: 'value.number', zh: '数值计算', en: 'Calculate number', descriptionZh: '对数值执行加减乘除、最小值或最大值运算，并可限制结果范围。', descriptionEn: 'Add, subtract, multiply, divide, minimize, or maximize numeric values with optional bounds.', example: { op: 'value.number', operator: 'subtract', values: [10, 3], min: 0, saveAs: 'remaining' } },
   { id: 'notify.toast', zh: '显示提示', en: 'Show notification', descriptionZh: '使用 react-hot-toast 从窗口底部弹出提示。level 支持 info/success/warning/error/loading；duration 为 1000–60000 毫秒，默认 4200（loading 默认持续显示）。同一 id 更新原提示；saveAs 保存返回的 id。', descriptionEn: 'Show a react-hot-toast notification at the window bottom. Levels: info/success/warning/error/loading. duration: 1000–60000 ms, default 4200 (loading persists). Reuse id to update; saveAs stores the returned id.', example: { op: 'notify.toast', level: 'success', message: '任务完成', duration: 4200, id: 'progress' } },
   { id: 'notify.dismiss', zh: '关闭通知', en: 'Dismiss notification', descriptionZh: '按 id 关闭本次运行创建的提示，不影响其他任务或界面通知。任务结束时自动清理未结束的 loading 提示。', descriptionEn: 'Dismiss a notification by id within this run. Unfinished loading notifications are cleared when the run ends.', example: { op: 'notify.dismiss', id: 'progress' } },
-  { id: 'notify.afterAllTasks', zh: '全部任务完成后汇报主账号', en: 'Report completion to primary account', descriptionZh: '手动监听当前账号的全部 WorkBuddy 会话，连续确认完成后用主账号 token 新建云端汇报会话；不切换账号。未设置主账号或当前即主账号时跳过；账号变化、失败、状态不明时不发送。最长等待 24 小时。', descriptionEn: 'Manually wait for all current-account WorkBuddy conversations, then create a cloud report conversation as the primary account without switching. Skip if no primary or already primary. Abort on changed account, failure or unknown status. Maximum 24 hours.', example: { op: 'notify.afterAllTasks', timeoutMs: 86400000 } },
+  { id: 'notify.afterAllTasks', zh: '全部任务完成后汇报主账号', en: 'Report completion to primary account', descriptionZh: '手动监听当前账号的全部 ' + currentClientName() + ' 会话，连续确认完成后用主账号 token 新建云端汇报会话；不切换账号。未设置主账号或当前即主账号时跳过；账号变化、失败、状态不明时不发送。最长等待 24 小时。', descriptionEn: 'Manually wait for all current-account ' + currentClientName() + ' conversations, then create a cloud report conversation as the primary account without switching. Skip if no primary or already primary. Abort on changed account, failure or unknown status. Maximum 24 hours.', example: { op: 'notify.afterAllTasks', timeoutMs: 86400000 } },
 ];
 
 // Additive v1 contract. Deprecated operations remain executable for saved tasks.
@@ -77,7 +97,7 @@ for (const [id, zh, en, example, descriptionZh, descriptionEn] of [
   ['logic.forEach', '循环列表', 'Iterate list', {op:'logic.forEach',items:'{{vars.items}}',steps:[]}, '遍历最多 1000 项，使用 vars.item 和 vars.index，退出后恢复上下文。', 'Iterate up to 1000 entries via vars.item and vars.index; restore context on exit.'],
   ['logic.break', '退出循环', 'Break loop', {op:'logic.break'}, '退出最近一层列表、重复或账号循环。', 'Exit the nearest list, repeat or account loop.'],
   ['logic.waitUntil', '等待条件', 'Wait for condition', {op:'logic.waitUntil',timeoutMs:10000,intervalMs:250,steps:[],condition:{left:'{{vars.ready}}',operator:'truthy'}}, '立即执行查询步骤并检查条件；超时失败，可取消。', 'Immediately run polling steps and check a condition; cancellable with timeout.'],
-  ['session.create', '新建会话并发送', 'Create and send', {op:'session.create',message:'你好',model:'deepseek-v4.1-flash',cwd:'/Users/me/project',saveAs:'receipt'}, '保存现有新建页草稿后发送第一条消息；V2 可选 model（精确模型 ID），发送后恢复原新建任务模型偏好；V2 可选 cwd（绝对路径）或 workspace（侧栏工作区名）指定新会话的工作目录，不指定则落在 WorkBuddy 默认目录（~/WorkBuddy/<时间戳>）；工作区不存在或绑定校验不通过时拒绝发送，不会退回默认目录。返回绑定账号、会话和请求的回执。', 'Preserve a New Task draft and send the first message. V2 accepts an optional model ID and restores the New Task model preference after sending. V2 also accepts an optional cwd (absolute path) or workspace (sidebar workspace name) to bind the new conversation to that working directory; without it the conversation lands in the WorkBuddy default directory (~/WorkBuddy/<timestamp>). A missing workspace or a failed binding check aborts the send instead of falling back to the default directory. Returns an account/conversation/request receipt.'],
+  ['session.create', '新建会话并发送', 'Create and send', {op:'session.create',message:'你好',model:'deepseek-v4.1-flash',cwd:'/Users/me/project',saveAs:'receipt'}, '保存现有新建页草稿后发送第一条消息；V2 可选 model（精确模型 ID），发送后恢复原新建任务模型偏好；V2 可选 cwd（绝对路径）或 workspace（侧栏工作区名）指定新会话的工作目录，不指定则落在 ' + currentClientName() + ' 默认目录（~/WorkBuddy/<时间戳>）；工作区不存在或绑定校验不通过时拒绝发送，不会退回默认目录。返回绑定账号、会话和请求的回执。', 'Preserve a New Task draft and send the first message. V2 accepts an optional model ID and restores the New Task model preference after sending. V2 also accepts an optional cwd (absolute path) or workspace (sidebar workspace name) to bind the new conversation to that working directory; without it the conversation lands in the ' + currentClientName() + ' default directory (~/WorkBuddy/<timestamp>). A missing workspace or a failed binding check aborts the send instead of falling back to the default directory. Returns an account/conversation/request receipt.'],
   ['session.send', '向指定可见会话发送', 'Send to visible session', {op:'session.send',conversationId:'{{vars.receipt.conversationId}}',message:'继续',model:'deepseek-v4.1-flash',saveAs:'receipt'}, '仅发送到已挂载且选中的指定会话；V2 可选 model（精确模型 ID），切换后会话保留该模型。草稿非空时拒绝，未确认发送不会自动重发。', 'Send only to a selected mounted conversation. V2 accepts an optional model ID, which remains selected in the conversation. Reject occupied drafts and never automatically resend unconfirmed sends.'],
   ['session.wait', '等待指定回复完成', 'Wait for bound reply', {op:'session.wait',receipt:'{{vars.receipt}}',timeoutMs:180000}, '按回执绑定账号、会话和请求等待完成；失败、取消或身份变化时退出。', 'Wait by account/conversation/request receipt; fail on errors, cancellation or identity changes.'],
   ['state.checkpoint', '保存检查点', 'Save checkpoint', {op:'state.checkpoint',key:'progress',value:{done:'{{vars.done}}'}}, '显式保存进度，使用 state.get 恢复；不会自动重放发送或其他副作用。', 'Explicitly save progress; restore with state.get. Never automatically replay sends or other side effects.'],
@@ -102,7 +122,7 @@ function safeId(value) {
 
 function automationIntegrityError(file, error, detail) {
   const wrapped = new Error(
-    detail + '：' + file + '。请先备份并修复或恢复该文件；WorkDaddy 已停止本次操作，未覆盖原文件。'
+    detail + '：' + file + '。请先备份并修复或恢复该文件；' + currentAppName() + ' 已停止本次操作，未覆盖原文件。'
   );
   wrapped.code = error && error.code ? error.code : 'EAUTOMATIONINVALID';
   wrapped.path = file;
@@ -655,8 +675,9 @@ function safeLogParam(value) {
     .slice(0, 100);
 }
 
-function capabilityText(language = 'zh') {
+function capabilityText(language = 'zh', profileId) {
   const zh = language !== 'en';
+  const appName = currentAppName(profileId);
   const available = CAPABILITIES.filter((item) => item.available !== false);
   const reserved = CAPABILITIES.filter((item) => item.available === false);
   const triggers = available.filter((item) => item.id.startsWith('event.'));
@@ -668,7 +689,7 @@ function capabilityText(language = 'zh') {
     groups[group].push(item.id + (item.available === false ? (zh ? '（预留）' : ' (reserved)') : ''));
   });
   const lines = zh ? [
-    'WorkDaddy 自动化任务协议 v3（兼容 v1、v2）',
+    appName + ' 自动化任务协议 v3（兼容 v1、v2）',
     '',
     '任务 JSON：',
     JSON.stringify({ schemaVersion: 3, id: 'example-task', name: '任务名称', description: '', enabled: true, concurrency: { policy: 'skip' }, trigger: { type: 'manual', oncePerNavigation: true }, variables: {}, steps: [], onSuccess: [], onFailure: [] }, null, 2),
@@ -681,12 +702,12 @@ function capabilityText(language = 'zh') {
     '通用步骤字段：op 必填；saveAs 可把该步骤返回值保存到 {{vars.<name>}}；每个步骤的返回值也会覆盖 {{step.*}}。嵌套步骤仍按顺序执行。',
     '模板变量：V2 提供 {{runtime.time.iso}}、{{runtime.time.epochMs}}、{{runtime.time.localDate}}、{{runtime.run.id}}、{{runtime.trigger.type}}；并兼容 {{now}}、{{event.type}}、{{account.uid}}、{{vars.name}}、{{response.json}}、{{step.*}}。对象与数组递归展开模板；完整字符串模板保留原始数值/对象/数组类型，混合文本模板会转成字符串。',
     '条件运算符：equals、notEquals、contains、matches、truthy、falsy、gt、gte、lt、lte。matches 的 right 是正则表达式字符串。',
-    '账号作用域：account.forEach 默认只改变嵌套步骤的账号上下文；设置 switch:true 才会真实切换登录账号，等待会话同步成功后再执行步骤，并在循环结束后安全恢复原账号；V3 支持 prepare 只读准备与 condition 切换前筛选。account.status 和 http.requestAsAccount 使用当前上下文；DOM 与当前会话步骤操作切换后的可见 WorkBuddy 页面。',
+    '账号作用域：account.forEach 默认只改变嵌套步骤的账号上下文；设置 switch:true 才会真实切换登录账号，等待会话同步成功后再执行步骤，并在循环结束后安全恢复原账号；V3 支持 prepare 只读准备与 condition 切换前筛选。account.status 和 http.requestAsAccount 使用当前上下文；DOM 与当前会话步骤操作切换后的可见 ' + currentClientName(profileId) + ' 页面。',
     '元素定位 locator：{kind,value}。kind 支持 css、xpath、text、role、ariaLabel、placeholder、attribute。coordinates 仅保留协议格式，当前不可用于 DOM 步骤。',
     'DOM 等待：dom.wait 可使用 seconds 做固定等待；或使用 locator、until:{state:"visible"|"hidden"|"attached"|"detached"|"clickable"}、timeoutMs 等待元素状态。until 还支持 text 包含匹配或 attribute/value 相等。locators 数组提供依次回退的定位器；readText 最多 100000 字符。iframe 内目前只支持读取，不支持点击与输入。DOM 读取结果可用 saveAs 保存。',
     'HTTP 输入：method、url、query、headers、body、timeoutMs（500-60000）、saveAs。响应：{ok,status,headers,text,json}，正文最多 1 MiB。http.request 不允许自定义 Authorization/Cookie；http.requestAsAccount 只对当前客户端官方 HTTPS origin 注入账号登录态；禁止跨域、非默认端口、URL 用户名密码。重定向不会自动跟随。body/query/headers 支持递归模板。默认非 2xx 返回 ok:false 供分支判断；throwOnHttpError:true 抛错以配合 retry（支持 backoff，默认 1）。停止会中止 HTTP 和等待。',
     '运行日志：log.write 使用固定 message 和 params 命名标量参数，例如 {account} 对应 params.account:"{{account.uid}}"。会脱敏手机号和常见令牌格式，拒绝敏感字段路径；不要在 message 中写凭据。运行日志不弹通知，单次运行不按条数截断；daemon 重启后内存中的运行记录会清空。',
-    '会话：session.create 新建并发送第一条消息；session.send 仅向选中且无草稿的指定 conversationId 发送。V2 两者均可选 model（精确模型 ID，支持模板），切换未确认则拒绝发送；create 发送后恢复新建任务模型偏好，send 保留会话模型。V2 的 create 还可选 cwd（绝对路径，支持模板）或 workspace（侧栏工作区显示名）把新会话落到指定工作目录；两者都不给时落在 WorkBuddy 默认目录 ~/WorkBuddy/<时间戳>。指定工作目录时会在发送前校验新建任务页绑定是否一致，工作区不存在或绑定不符会直接失败，绝不退回默认目录。返回 {accountUid,conversationId,userMessageId,requestId,baselineAssistantId} 回执，saveAs 保存。session.wait 接受 receipt（默认 vars.session）、timeoutMs（最长 300000）、contains，按回执监听。未知发送结果不会自动重发；发送不能嵌套 retry。session.sendCurrent/waitReply 是兼容别名，前者实际上新建会话。仅支持挂载的可见会话，不支持后台任意会话发送。',
+    '会话：session.create 新建并发送第一条消息；session.send 仅向选中且无草稿的指定 conversationId 发送。V2 两者均可选 model（精确模型 ID，支持模板），切换未确认则拒绝发送；create 发送后恢复新建任务模型偏好，send 保留会话模型。V2 的 create 还可选 cwd（绝对路径，支持模板）或 workspace（侧栏工作区显示名）把新会话落到指定工作目录；两者都不给时落在 ' + currentClientName(profileId) + ' 默认目录 ~/WorkBuddy/<时间戳>。指定工作目录时会在发送前校验新建任务页绑定是否一致，工作区不存在或绑定不符会直接失败，绝不退回默认目录。返回 {accountUid,conversationId,userMessageId,requestId,baselineAssistantId} 回执，saveAs 保存。session.wait 接受 receipt（默认 vars.session）、timeoutMs（最长 300000）、contains，按回执监听。未知发送结果不会自动重发；发送不能嵌套 retry。session.sendCurrent/waitReply 是兼容别名，前者实际上新建会话。仅支持挂载的可见会话，不支持后台任意会话发送。',
     'V3 账号循环：account.forEach 可选 prepare 数组（仅 account.status、state.get、vars.set、time.now、value.number、log.write），先在每个账号上下文执行，再判断 condition={left,operator,right}；条件不满足则不切换、不执行 steps。V1/V2/V3 的 switch:true 均等待前序同步、页面刷新和本次同步成功才执行 steps；失败/部分成功/未解决冲突终止，大小提醒不影响成功。运行接口继续立即返回 202；run-status 的 phase/sync 展示等待和进度；停止请求以 stopRequested 标记，安全收尾完成后才变为 cancelled。',
     '状态作用域：state.get/state.set 的 scope 支持 task（默认）或 account；所有状态首先按任务 ID 隔离；account scope 再按 uid 隔离。V2 state.set 可设置 ttlMs，过期后 state.get 返回空值并清理。key 必填；state.get 可配 saveAs。',
     '通知：notify.toast 使用 react-hot-toast，从窗口底部向上弹出；level 支持 info、success、warning、error、loading。可选 duration（1000–60000 毫秒）、id、saveAs；相同 id 更新提示，notify.dismiss 用 id 关闭。id 按本次运行隔离，任务结束自动清理 loading。notify.afterAllTasks 已废弃，仅兼容旧任务；新任务不要使用。',
@@ -694,7 +715,7 @@ function capabilityText(language = 'zh') {
     '',
     '基础接口总目录：',
   ] : [
-    'WorkDaddy Automation Task Protocol v3 (backward compatible with v1 and v2)',
+    appName + ' Automation Task Protocol v3 (backward compatible with v1 and v2)',
     '',
     'Task JSON:',
     JSON.stringify({ schemaVersion: 3, id: 'example-task', name: 'Task name', description: '', enabled: true, concurrency: { policy: 'skip' }, trigger: { type: 'manual', oncePerNavigation: true }, variables: {}, steps: [], onSuccess: [], onFailure: [] }, null, 2),
@@ -706,12 +727,12 @@ function capabilityText(language = 'zh') {
     'Common step fields: op is required; saveAs stores the returned value at {{vars.<name>}}; each result also replaces {{step.*}}. Nested steps execute sequentially.',
     'Template values: V2 provides {{runtime.time.iso}}, {{runtime.time.epochMs}}, {{runtime.time.localDate}}, {{runtime.run.id}}, and {{runtime.trigger.type}}; {{now}}, {{event.type}}, {{account.uid}}, {{vars.name}}, {{response.json}}, and {{step.*}} remain compatible. Objects and arrays recursively resolve templates.',
     'Condition operators: equals, notEquals, contains, matches, truthy, falsy, gt, gte, lt, lte. matches treats right as a regular-expression string.',
-    'Account scope: account.forEach only changes nested context by default. Set switch:true to physically switch the logged-in account and restore the original account after the loop. account.status and http.requestAsAccount use the current context; DOM and current-session steps operate the visible WorkBuddy page after switching.',
+    'Account scope: account.forEach only changes nested context by default. Set switch:true to physically switch the logged-in account and restore the original account after the loop. account.status and http.requestAsAccount use the current context; DOM and current-session steps operate the visible ' + currentClientName(profileId) + ' page after switching.',
     'Locator: {kind,value}. kind supports css, xpath, text, role, ariaLabel, placeholder, and attribute. coordinates is reserved and unavailable to current DOM steps.',
     'DOM waits: use seconds for a fixed delay, or locator plus until:{state:"visible"|"hidden"|"attached"|"detached"|"clickable"} and timeoutMs. until also accepts text containment or attribute/value equality. locators supplies ordered fallbacks; readText is capped at 100000 characters. Iframes support reads only, not clicks or input. DOM read results can be stored with saveAs.',
     'HTTP input: method, url, query, headers, body, timeoutMs (500-60000), saveAs. Response: {ok,status,headers,text,json}; body is capped at 1 MiB. http.request rejects Authorization/Cookie; http.requestAsAccount injects credentials only for current-profile official HTTPS origins, rejecting foreign origins, ports and URL credentials. Redirects are not followed. body/query/headers resolve recursive templates. Non-2xx returns ok:false by default; throwOnHttpError:true enables retry (backoff defaults to 1). Cancellation aborts HTTP and waits.',
     'Run logs: log.write takes a fixed message and named scalar params; {account} reads params.account:"{{account.uid}}". Phone and common token patterns are redacted, and sensitive paths are rejected. Never put credentials in message. Run logs do not show notifications and are not truncated by entry count; in-memory runs are cleared on daemon restart.',
-    'Sessions: session.create creates by sending the first message; session.send targets only a selected conversationId with an empty composer. In V2 both accept an optional model (exact model ID, templates supported) and refuse to send if the switch is unconfirmed. create restores the New Task model preference after sending; send keeps the model selected in the conversation. V2 session.create also accepts an optional cwd (absolute path, templates supported) or workspace (sidebar workspace display name) to bind the new conversation to that working directory; without either it lands in the WorkBuddy default directory ~/WorkBuddy/<timestamp>. When a working directory is requested the New Task binding is verified right before sending: a missing workspace or a mismatched binding aborts the send instead of falling back to the default directory. Returns {accountUid,conversationId,userMessageId,requestId,baselineAssistantId}; saveAs persists the receipt in variables. session.wait accepts receipt (default vars.session), timeoutMs (up to 300000), contains. Unconfirmed sends are never automatically retried; sends cannot be nested in retry. sendCurrent/waitReply are legacy aliases; sendCurrent creates a new conversation. Only mounted visible sessions are supported.',
+    'Sessions: session.create creates by sending the first message; session.send targets only a selected conversationId with an empty composer. In V2 both accept an optional model (exact model ID, templates supported) and refuse to send if the switch is unconfirmed. create restores the New Task model preference after sending; send keeps the model selected in the conversation. V2 session.create also accepts an optional cwd (absolute path, templates supported) or workspace (sidebar workspace display name) to bind the new conversation to that working directory; without either it lands in the ' + currentClientName(profileId) + ' default directory ~/WorkBuddy/<timestamp>. When a working directory is requested the New Task binding is verified right before sending: a missing workspace or a mismatched binding aborts the send instead of falling back to the default directory. Returns {accountUid,conversationId,userMessageId,requestId,baselineAssistantId}; saveAs persists the receipt in variables. session.wait accepts receipt (default vars.session), timeoutMs (up to 300000), contains. Unconfirmed sends are never automatically retried; sends cannot be nested in retry. sendCurrent/waitReply are legacy aliases; sendCurrent creates a new conversation. Only mounted visible sessions are supported.',
     'V3 account loops: account.forEach accepts prepare (only account.status, state.get, vars.set, time.now, value.number, log.write) and condition={left,operator,right}, evaluated in each account context before any physical switch. A false condition skips switching and steps. switch:true in V1/V2/V3 waits for prior sync, page reload and successful inbound sync. Partial/failed/unresolved sync stops execution; size warnings do not. Run requests still return 202; run-status exposes phase/sync progress and stopRequested while cancellation drains safely.',
     'State scope: state.get/state.set scope is task (default) or account. State is isolated by task ID and account scope adds the uid. V2 state.set accepts ttlMs; expired values are removed and state.get returns empty. key is required; state.get accepts saveAs.',
     'Notifications: notify.toast uses react-hot-toast at bottom-center. level is info, success, warning, error, or loading. Optional duration (1000–60000 ms), id, and saveAs; reuse id to update, notify.dismiss with id to dismiss. IDs are scoped to a run; unfinished loading notifications are cleared when the run ends. notify.afterAllTasks is deprecated and retained only for saved tasks. Do not generate it for new tasks.',
@@ -763,7 +784,7 @@ function atomicWriteText(file, text) {
 
 function agentGuideText(paths, profileId) {
   return [
-    'WorkDaddy automation agent bridge',
+    currentAppName(profileId) + ' automation agent bridge',
     '',
     'Profile: ' + String(profileId || 'unknown'),
     'Chinese protocol: ' + paths.protocolZh,
@@ -784,8 +805,8 @@ function ensureAgentBridge(dataDir, options = {}) {
   const paths = agentBridgePaths(dataDir);
   fs.mkdirSync(paths.inboxDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(paths.resultsDir, { recursive: true, mode: 0o700 });
-  atomicWriteText(paths.protocolZh, capabilityText('zh') + '\n');
-  atomicWriteText(paths.protocolEn, capabilityText('en') + '\n');
+  atomicWriteText(paths.protocolZh, capabilityText('zh', options.profileId) + '\n');
+  atomicWriteText(paths.protocolEn, capabilityText('en', options.profileId) + '\n');
   atomicWriteText(paths.guide, agentGuideText(paths, options.profileId));
   return paths;
 }
@@ -808,21 +829,22 @@ function createAgentRequest(dataDir, options = {}) {
   const resultFile = path.join(paths.resultsDir, requestId + '.json');
   const protocolPath = language === 'en' ? paths.protocolEn : paths.protocolZh;
   const taskPrompt = custom ? options.prompt.trim() : language === 'en' ? example.promptEn : example.promptZh;
+  const appName = currentAppName(options.profileId);
   const instructions = language === 'en' ? [
-    'WorkDaddy has prepared a restricted local bridge for this request.',
+    appName + ' has prepared a restricted local bridge for this request.',
     '1. Read the complete automation protocol at: ' + protocolPath,
     '2. Design one declarative task using only supported capabilities. Do not include tokens, cookies, passwords, shell commands, or JavaScript.',
     '3. Use your file-writing tool to write the final task JSON object, and nothing else, to this exact path: ' + inboxFile,
     '4. Do not edit automations.json directly and do not merely paste the JSON into your reply.',
-    '5. Wait for WorkDaddy to create this result file and read it: ' + resultFile,
+    '5. Wait for ' + appName + ' to create this result file and read it: ' + resultFile,
     '6. Only report success when that result contains "ok": true. If rejected, fix the task and write it again using a new id in the task JSON.',
   ] : [
-    'WorkDaddy 已为本次请求准备了受约束的本地桥接通道。',
+    appName + ' 已为本次请求准备了受约束的本地桥接通道。',
     '1. 先读取完整自动化协议：' + protocolPath,
     '2. 只使用协议支持的声明式能力设计一个任务。不要写入 Token、Cookie、密码、Shell 命令或 JavaScript。',
     '3. 使用你的文件写入工具，把最终的单个任务 JSON 对象（不要附带 Markdown）写入这个精确路径：' + inboxFile,
     '4. 不要直接修改 automations.json，也不要只在回复中粘贴 JSON。',
-    '5. 等待 WorkDaddy 生成并读取结果文件：' + resultFile,
+    '5. 等待 ' + appName + ' 生成并读取结果文件：' + resultFile,
     '6. 只有结果包含 "ok": true 才算完成；如果被拒绝，请修正任务，并在任务 JSON 中使用新的 id 后重新写入。',
   ];
   return {
@@ -897,7 +919,7 @@ function locatorExpression(locator) {
 
 async function executeTask(taskInput, options = {}) {
   const task = validateTask(taskInput);
-  if (!isTaskCompatible(task)) throw new Error('任务与当前 WorkDaddy 不兼容，请升级或使用适配版本');
+  if (!isTaskCompatible(task)) throw new Error('任务与当前 ' + currentAppName(options.profileId) + ' 不兼容，请升级或使用适配版本');
   const clock = typeof options.now === 'function' ? options.now : Number.isFinite(Number(options.now)) ? () => Number(options.now) : Date.now;
   const startedAt = clock();
   const startedDate = new Date(startedAt);
@@ -1174,6 +1196,8 @@ module.exports = {
   CAPABILITIES,
   SUPPORTED_OPS,
   AGENT_EXAMPLES,
+  currentAppName,
+  currentClientName,
   capabilityText,
   agentBridgePaths,
   ensureAgentBridge,

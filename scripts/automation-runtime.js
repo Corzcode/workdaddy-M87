@@ -104,12 +104,71 @@ function probeSessionReceipt(expectedReceipt) {
     };
   } catch (_) { return null; }
 }
-function receiptComplete(receipt, snapshot) {
-  if (!snapshot || snapshot.conversationId !== receipt.conversationId) throw new Error('目标会话不再可见，已停止等待');
-  const snapshotRequestId = snapshot.requestId || snapshot.assistantRequestId || '';
-  if (snapshot.userMessageId !== receipt.userMessageId && snapshotRequestId !== receipt.requestId) throw new Error('会话已有其他请求，已停止等待');
-  if (snapshot.error || snapshot.cancelled) throw new Error('会话回复失败或已取消');
-  if (receipt.requestId && snapshot.assistantRequestId && snapshot.assistantRequestId !== receipt.requestId) return false;
-  return !!snapshot.assistantId && snapshot.assistantId !== receipt.baselineAssistantId && snapshot.complete && !snapshot.busy;
+// CodeDaddy 的 Agents 页面不向注入端暴露会话 controller（findConversationControllers
+// 恒返回空），但消息节点带有稳定的 data-* 标识。这里只按这些标识读取当前会话、
+// 本轮用户消息、最后一条助手消息与「正在生成」指示器，不返回任何正文。
+// 消息必须限定在当前可见的 .agents-split-pane 内：同一个窗口会同时挂载多个会话，
+// 直接查 document 会把隐藏会话的消息混进来。
+// CodeDaddy 没有 per-request controller，complete 用「停止按钮可见」和助手正文
+// 非空近似；调用方还需要连续两次读到同一快照才认作完成（避免首帧误判）。
+function probeCodeBuddySessionReceipt(expectedReceipt) {
+  const container = document.querySelector('#codebuddy-agents-container');
+  if (!container) return null;
+  const main = container.querySelector('[data-cb-composer-main]');
+  const pane = (main && main.closest && main.closest('.agents-split-pane[data-conversation-id]')) ||
+    document.querySelector('.agents-split-pane[data-conversation-id]');
+  const selected = document.querySelector('.agents-conversation-row.is-selected[data-conversation-id]');
+  const conversationId = String(
+    (pane && pane.getAttribute('data-conversation-id')) ||
+    (selected && selected.getAttribute('data-conversation-id')) || '',
+  );
+  const scope = pane || null;
+  const users = scope ? Array.from(scope.querySelectorAll('[data-discussion-message-type="user"][data-discussion-message-id]')) : [];
+  const assistants = scope ? Array.from(scope.querySelectorAll('[data-discussion-message-type="assistant"][data-discussion-message-id]')) : [];
+  const expectedUserMessageId = String(expectedReceipt && expectedReceipt.userMessageId || '');
+  const expectedRequestId = String(expectedReceipt && expectedReceipt.requestId || '');
+  const user = (expectedUserMessageId || expectedRequestId)
+    ? users.find(m => String(m.getAttribute('data-discussion-message-id') || '') === expectedUserMessageId ||
+        (!!expectedRequestId && String(m.getAttribute('data-message-request-id') || '') === expectedRequestId)) ||
+      users[users.length - 1]
+    : users[users.length - 1];
+  const last = assistants[assistants.length - 1] || null;
+  const streaming = !!(scope && Array.from(scope.querySelectorAll('[aria-label*="点击停止"]')).some(el => {
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }));
+  let textLength = 0;
+  try { textLength = last ? String(last.innerText || last.textContent || '').length : 0; } catch (_) { textLength = 0; }
+  const requestId = String(last && last.getAttribute('data-message-request-id') || '');
+  return {
+    conversationId,
+    userMessageId: String(user && user.getAttribute('data-discussion-message-id') || ''),
+    requestId,
+    assistantId: String(last && last.getAttribute('data-discussion-message-id') || ''),
+    assistantRequestId: requestId,
+    textLength,
+    complete: !!last && !streaming && textLength > 0,
+    cancelled: false,
+    error: false,
+    busy: streaming,
+  };
 }
-module.exports = {assertAccountRequestUrl,createTaskState,cancellableWait,createRendererGate,probeSessionReceipt,receiptComplete};
+
+// 判定一次回执快照的状态，供等待循环区分「还没好」和「已经不能等」。
+// 空快照表示渲染进程暂时读不到会话（账号切换、路由切换、重新挂载都会出现），
+// 这是可重试的过渡态，不能当成失败：否则一次瞬时读空就会让整个多账号任务中断。
+function receiptState(receipt, snapshot) {
+  if (!snapshot) return { ok: false, reason: 'pending' };
+  if (snapshot.conversationId !== receipt.conversationId) return { ok: false, reason: 'conversation-changed', message: '目标会话不再可见，已停止等待' };
+  const snapshotRequestId = snapshot.requestId || snapshot.assistantRequestId || '';
+  if (snapshot.userMessageId !== receipt.userMessageId && snapshotRequestId !== receipt.requestId) return { ok: false, reason: 'other-request', message: '会话已有其他请求，已停止等待' };
+  if (snapshot.error || snapshot.cancelled) return { ok: false, reason: 'failed', message: '会话回复失败或已取消' };
+  if (receipt.requestId && snapshot.assistantRequestId && snapshot.assistantRequestId !== receipt.requestId) return { ok: false, reason: 'pending' };
+  return { ok: !!snapshot.assistantId && snapshot.assistantId !== receipt.baselineAssistantId && snapshot.complete && !snapshot.busy, reason: 'pending' };
+}
+function receiptComplete(receipt, snapshot) {
+  const state = receiptState(receipt, snapshot);
+  if (state.message) throw new Error(state.message);
+  return state.ok;
+}
+module.exports = {assertAccountRequestUrl,createTaskState,cancellableWait,createRendererGate,probeSessionReceipt,probeCodeBuddySessionReceipt,receiptState,receiptComplete};

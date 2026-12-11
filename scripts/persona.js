@@ -6,7 +6,17 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { replaceFileWithRetry } = require('./atomic-file-write');
+const { PROFILES } = require('./profiles.js');
 const IDENTITY_FILES = ['IDENTITY.md', 'USER.md', 'SOUL.md', 'MEMORY.md'];
+
+// 产品显示名的唯一来源是 PROFILES[id].appName；个性化设置的回滚提示必须叫出当前产品，
+// 否则 CodeDaddy 用户会被指向 WorkDaddy 的目录。优先级：显式 profileId →
+// WBSWITCH_PROFILE → workbuddy-cn（未知 profile 回退到缺省产品）。
+function currentAppName(profileId) {
+  const id = String(profileId || process.env.WBSWITCH_PROFILE || '').trim();
+  const profile = PROFILES[id] || PROFILES['workbuddy-cn'];
+  return profile.appName;
+}
 const PERSONA_FILES = [...IDENTITY_FILES, 'workspace-state.json', 'BOOTSTRAP.md'];
 const MAX_FILE_SIZE = 20 * 1024 * 1024;
 const PERSONA_MODES = ['unset', 'shared', 'independent'];
@@ -136,7 +146,7 @@ function readPersonaSettings(backupRoot) {
     return normalizePersonaSettings(JSON.parse(fs.readFileSync(file, 'utf8')));
   } catch (error) {
     if (error.code === 'ENOENT') return { mode: 'unset', noticeDismissed: false, activeUid: null };
-    throw new Error('个性化设置无法读取，请检查 WorkDaddy 的 persona 目录');
+    throw new Error('个性化设置无法读取，请检查 ' + currentAppName() + ' 的 persona 目录');
   }
 }
 function writePersonaSettings(backupRoot, value) {
@@ -215,7 +225,7 @@ function applySharedPersona(options, sourceFiles, settings) {
         if (oldSettings === null) fs.rmSync(settingsFile, { force: true });
         else replaceFileWithRetry(settingsFile, oldSettings, 0o600);
       }
-    } catch (_) { throw new Error('共享失败且回滚未完成，请从 WorkDaddy 的 persona/backups 目录恢复'); }
+    } catch (_) { throw new Error('共享失败且回滚未完成，请从 ' + currentAppName() + ' 的 persona/backups 目录恢复'); }
   }
   try {
     for (const plan of plans) {
@@ -302,13 +312,13 @@ function copyPersona(options) {
         else fs.rmSync(path.join(target, name), { force: true });
       }
       if (!existed) fs.rmdirSync(target);
-    } catch (_) { throw new Error('复制失败且回滚未完成，请从 WorkDaddy 的 persona 备份目录恢复'); }
+    } catch (_) { throw new Error('复制失败且回滚未完成，请从 ' + currentAppName() + ' 的 persona 备份目录恢复'); }
     throw error;
   }
   return { status: 'copied', files: Object.keys(writes).length - 1, backupDir };
 }
 module.exports = {
-  PERSONA_FILES, PERSONA_MODES, personaDir, inspectPersona, copyPersona,
+  PERSONA_FILES, PERSONA_MODES, currentAppName, personaDir, inspectPersona, copyPersona,
   personaSettingsFile, readPersonaSettings, writePersonaSettings,
   sharedPersonaDir, listPersonaSources, configurePersona, dismissPersonaNotice, syncSharedPersonaForSwitch,
 };
