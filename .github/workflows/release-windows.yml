@@ -436,8 +436,9 @@ jobs:
                 kill "$smoke_pid" 2>/dev/null || true
                 exit 1
               fi
+              smoke_token="$(cat "$smoke_data/.api-token" 2>/dev/null || true)"
               for endpoint in sessions automations update-status; do
-                code="$(curl -sS --noproxy '*' -m 20 -o "$smoke_data/${endpoint}.json" -w '%{http_code}' "http://127.0.0.1:${smoke_port}/api/${endpoint}")"
+                code="$(curl -sS --noproxy '*' -m 20 -H "X-WorkDaddy-Token: $smoke_token" -o "$smoke_data/${endpoint}.json" -w '%{http_code}' "http://127.0.0.1:${smoke_port}/api/${endpoint}")"
                 echo "/api/${endpoint} http=${code}"
                 if [ "$code" != "200" ]; then
                   echo "macOS 包内接口 /api/${endpoint} 失败"
@@ -466,7 +467,7 @@ jobs:
 
   smoke-linux:
     name: Linux deb smoke test
-    needs: build-linux
+    needs: [plan, build-linux]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -515,8 +516,9 @@ jobs:
             exit 1
           fi
           node -e "const fs=require('fs');const s=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));if(!s.version)throw new Error('status 缺少 version');console.log('daemon version='+s.version)" "$DATA_DIR/status.json"
+          TOKEN="$(cat "$DATA_DIR/.api-token" 2>/dev/null || true)"
           for endpoint in sessions automations update-status; do
-            code="$(curl -sS --noproxy '*' -m 20 -o "$DATA_DIR/${endpoint}.json" -w '%{http_code}' "http://127.0.0.1:${PORT}/api/${endpoint}")"
+            code="$(curl -sS --noproxy '*' -m 20 -H "X-WorkDaddy-Token: $TOKEN" -o "$DATA_DIR/${endpoint}.json" -w '%{http_code}' "http://127.0.0.1:${PORT}/api/${endpoint}")"
             echo "/api/${endpoint} http=${code}"
             if [ "$code" != "200" ]; then
               echo "接口 /api/${endpoint} 失败"
