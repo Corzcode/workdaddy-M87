@@ -375,6 +375,7 @@ jobs:
           WORKDADDY_BUILD_VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
+          exec > >(tee -a "$PWD/mac-verify.log") 2>&1
           shopt -s nullglob
           dmgs=(release/macos/*-"${WORKDADDY_BUILD_VERSION}".dmg)
           if [ "${#dmgs[@]}" -ne 4 ]; then
@@ -389,6 +390,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          exec > >(tee -a "$PWD/mac-verify.log") 2>&1
           shopt -s nullglob
           dmgs=(release/macos/*.dmg)
           for dmg in "${dmgs[@]}"; do
@@ -450,6 +452,10 @@ jobs:
             hdiutil detach "$mnt" >/dev/null 2>&1 || hdiutil detach -force "$mnt" >/dev/null
           done
 
+      - name: Report macOS verify failure
+        if: failure()
+        run: node scripts/ci-annotate-log.js mac-verify.log "macOS verify failed"
+
       - name: Upload macOS packages
         uses: actions/upload-artifact@v4
         with:
@@ -486,6 +492,7 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
+          exec > >(tee "$PWD/deb-smoke.log") 2>&1
           sudo apt-get update -qq
           sudo apt-get install -y -qq zenity
           sudo dpkg -i "artifacts/WorkDaddy_${VERSION}_amd64.deb"
@@ -517,6 +524,10 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Report deb smoke failure
+        if: failure()
+        run: node scripts/ci-annotate-log.js deb-smoke.log "Linux deb smoke failed"
 
   release:
     name: Build and publish
@@ -671,6 +682,7 @@ jobs:
         env:
           VERSION: ${{ steps.plan.outputs.version }}
         run: |
+          Start-Transcript -Path verify-win.log -Force | Out-Null
           $dir = Join-Path $env:GITHUB_WORKSPACE 'release\windows'
           $version = $env:VERSION
           $matrixJson = (node scripts/check-build-matrix.js --version $version --json) | Out-String
@@ -757,6 +769,11 @@ jobs:
             }
           }
           Write-Host "产物校验通过：12 个安装包，别名哈希一致，$($zips.Count) 个便携包内容完整且 profile-id 与包名一致"
+
+      - name: Report Windows verify failure
+        if: failure()
+        shell: pwsh
+        run: node scripts/ci-annotate-log.js verify-win.log "Windows verify failed"
 
       - name: Download Linux packages
         if: steps.plan.outputs.release == 'true'

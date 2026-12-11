@@ -483,9 +483,13 @@ if ! /usr/bin/open -a "$TARGET_APP_BUNDLE" "${OPEN_ARGS[@]}"; then
   notify "WorkDaddy" "无法启动 WorkBuddy，请重试"
   exit 1
 fi'''
-if old not in s and new not in s:
-    raise SystemExit('macOS launcher 缺少应用启动锚点')
-p.write_text(s.replace(old, new))
+# 模板壳可能已自带 /usr/bin/open 启动块，并在其中加入额外逻辑（如 CodeBuddy
+# 工作区复用）；只要启动锚点已存在就视为已修复，不能再按旧文本整段比对。
+if '/usr/bin/open -a "$TARGET_APP_BUNDLE"' not in s:
+    if old not in s:
+        raise SystemExit('macOS launcher 缺少应用启动锚点')
+    s = s.replace(old, new)
+p.write_text(s)
 PY
 # 注入完成后把目标 WorkBuddy 置前台，避免复用已有 CDP 时 Dock 仍停留在启动器上。
 python3 - "$PACKAGE_APP/Contents/MacOS/launcher" <<'PY'
