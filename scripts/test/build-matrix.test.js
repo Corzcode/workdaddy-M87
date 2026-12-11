@@ -49,6 +49,14 @@ test('非法版本直接判定失败，而不是产出半套资产', () => {
   assert.ok(result.errors.some((error) => error.includes('版本号无效')));
 });
 
+test('干净检出没有 release 暂存树时不误报（CI verify 场景）', () => {
+  // release/ 被 .gitignore 忽略，CI 在构建前没有暂存树；此时要求暂存副本存在
+  // 会让每次推送都卡在构建矩阵校验，发布永远无法开始。
+  const missing = path.join(repoRoot, 'release', '.no-staged-tree-' + process.pid);
+  const result = checkBuildMatrix({ stagedScriptsDir: missing });
+  assert.equal(result.ok, true, result.errors.join('; '));
+});
+
 test('BUILD_RUNTIME_FILES 覆盖运行时传递依赖', () => {
   const result = checkBuildMatrix();
   assert.equal(result.ok, true, result.errors.join('; '));

@@ -182,15 +182,20 @@ function checkBuildMatrix(options = {}) {
   for (const required of ['apply-update.sh', 'install.sh', 'relaunch-with-cdp.sh', 'uninstall.sh']) {
     if (!runtimeFiles.has(required)) errors.push(`BUILD_RUNTIME_FILES 缺少 macOS 运行脚本 ${required}`);
   }
-  for (const name of STAGED_MIRROR_FILES) {
-    const sourcePath = path.join(ROOT, 'scripts', name);
-    const stagedPath = path.join(ROOT, 'release', 'windows', 'scripts', name);
-    if (!fs.existsSync(stagedPath)) {
-      errors.push(`暂存树缺少 ${name}（release/windows/scripts）`);
-      continue;
-    }
-    if (!fs.readFileSync(sourcePath).equals(fs.readFileSync(stagedPath))) {
-      errors.push(`暂存树落后于源码: release/windows/scripts/${name} 与 scripts/${name} 不一致`);
+  // release/ 不入库：CI 的 verify 在构建前没有暂存树，打包脚本会从源码重新生成。
+  // 只有暂存树已经存在（本地构建过）时才比对，避免干净检出被误判为构建失败。
+  const stagedScriptsDir = options.stagedScriptsDir || path.join(ROOT, 'release', 'windows', 'scripts');
+  if (fs.existsSync(stagedScriptsDir)) {
+    for (const name of STAGED_MIRROR_FILES) {
+      const sourcePath = path.join(ROOT, 'scripts', name);
+      const stagedPath = path.join(stagedScriptsDir, name);
+      if (!fs.existsSync(stagedPath)) {
+        errors.push(`暂存树缺少 ${name}（${path.relative(ROOT, stagedScriptsDir)}）`);
+        continue;
+      }
+      if (!fs.readFileSync(sourcePath).equals(fs.readFileSync(stagedPath))) {
+        errors.push(`暂存树落后于源码: ${path.relative(ROOT, stagedPath)} 与 scripts/${name} 不一致`);
+      }
     }
   }
 
