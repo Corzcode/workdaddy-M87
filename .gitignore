@@ -58,3 +58,7 @@ scripts/WorkDaddy.ico
 # 推送前钩子（pre-push 执行版本检查与单元测试）
 !.githooks/
 !.githooks/**
+
+# Markdown 文档：仅 README 入库；spec、审查/修复报告等本地文档不纳入版本控制
+*.md
+!README.md

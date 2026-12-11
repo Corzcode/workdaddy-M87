@@ -110,7 +110,7 @@ node scripts/check-test-inventory.js
 node --test --test-timeout=120000 scripts/test/*.test.js
 ```
 
-当前基线：528 项测试、51 个测试文件。只有 `scripts/test/` 顶层的 `*.test.js` 会被收集。
+当前基线：627 项测试、58 个测试文件。只有 `scripts/test/` 顶层的 `*.test.js` 会被收集。
 
 推送前可在本地启用门禁：
 
