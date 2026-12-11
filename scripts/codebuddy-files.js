@@ -9,7 +9,13 @@ const validId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,200}$/.t
 // CodeBuddy's extension owns per-account history trees. Expose their files in
 // the existing archive/snapshot vocabulary so panel and sync transactions stay
 // shared; never synthesize an empty WorkBuddy transcript for a native session.
-function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journalPath: configuredJournalPath}) {
+function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journalPath: configuredJournalPath, indexLockTimeoutMs, indexLockStaleMs}) {
+  // CodeBuddy 的 HistoryManager 用目录锁保护工作区索引。进程被重启/终止时锁
+  // 目录会残留：此时直接 mkdir 永远 EEXIST，切回账号/归属迁移会一直失败。
+  // 过期锁按 mtime 判定（官方锁每 5 秒续期，20 秒未续期即视为死锁）并回收；
+  // 正常占用则短暂轮询等待，超时给出可重试的明确错误，而不是裸 EEXIST。
+  const INDEX_LOCK_TIMEOUT_MS = Number.isFinite(indexLockTimeoutMs) ? Math.max(0, indexLockTimeoutMs) : 20000;
+  const INDEX_LOCK_STALE_MS = Number.isFinite(indexLockStaleMs) ? Math.max(1, indexLockStaleMs) : 20000;
   const rows = new Map();
   function parseIndex(text) {
     try { return JSON.parse(text); } catch (_) { throw Error('CodeBuddy 会话索引格式不兼容'); }
@@ -195,6 +201,37 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journ
       snapshot(null,newId);
     }catch(e){for(const file of written)await fs.promises.unlink(file).catch(()=>{});throw e;}
   }
+  function indexLockError() {
+    const error = new Error('工作区会话索引正在更新，请稍后重试');
+    error.code = 'CODEBUDDY_INDEX_LOCKED';
+    return error;
+  }
+  function indexLockExpired(lock) {
+    let stat;
+    try { stat = fs.statSync(lock); } catch (error) { return !error || error.code === 'ENOENT'; }
+    return Date.now() - stat.mtimeMs > INDEX_LOCK_STALE_MS;
+  }
+  function tryTakeIndexLock(lock) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try { fs.mkdirSync(lock, {mode:0o700}); return true; } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        if (!indexLockExpired(lock)) return false;
+        try { fs.rmdirSync(lock); } catch (_) { return false; }
+      }
+    }
+    return false;
+  }
+  async function takeIndexLock(lock) {
+    const deadline = Date.now() + INDEX_LOCK_TIMEOUT_MS;
+    for (;;) {
+      if (tryTakeIndexLock(lock)) return;
+      if (Date.now() >= deadline) throw indexLockError();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+  }
+  function releaseIndexLock(lock) {
+    try { fs.rmdirSync(lock); } catch (_) {}
+  }
   async function publish(id,sourceId,metadata) {
     const row=rows.get(id);if(!row)throw Error('未找到会话归属');
     const indexFile=safe(path.posix.dirname(bases(id)[0][1])+'/index.json');
@@ -202,7 +239,7 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journ
     // Match the official proper-lockfile directory lock; never replace a
     // workspace index while its HistoryManager is updating it.
     const lock=indexFile+'.lock';
-    try{fs.mkdirSync(lock,{mode:0o700});}catch(e){if(e.code==='EEXIST')throw Error('工作区会话索引正在更新，请稍后重试');throw e;}
+    await takeIndexLock(lock);
     let created;
     try {
       let index={conversations:[],current:''};
@@ -219,34 +256,45 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journ
       index.conversations.push(created);
       const temp=indexFile+'.codedaddy-'+crypto.randomUUID();
       try{fs.writeFileSync(temp,JSON.stringify(index),{flag:'wx',mode:0o600});fs.renameSync(temp,indexFile);}finally{if(fs.existsSync(temp))fs.unlinkSync(temp);}
-    }finally{fs.rmdirSync(lock);}
+    }finally{releaseIndexLock(lock);}
     return async()=>{
-      fs.mkdirSync(lock,{mode:0o700});
+      await takeIndexLock(lock);
       try{const index=parseIndex(fs.readFileSync(indexFile,'utf8'));const i=index.conversations.findIndex(c=>c.id===id && JSON.stringify(c)===JSON.stringify(created));
         if(i>=0){index.conversations.splice(i,1);const temp=indexFile+'.codedaddy-'+crypto.randomUUID();fs.writeFileSync(temp,JSON.stringify(index),{flag:'wx',mode:0o600});fs.renameSync(temp,indexFile);}
-      }finally{fs.rmdirSync(lock);}
+      }finally{releaseIndexLock(lock);}
     };
   }
-  function removeIndex(id) {
+  function stripIndexEntry(indexFile,id) {
+    const before=fs.readFileSync(indexFile,'utf8');const index=parseIndex(before);
+    if(!Array.isArray(index.conversations))throw Error('工作区会话索引格式不兼容');
+    index.conversations=index.conversations.filter(c=>c.id!==id);
+    if(index.current===id)index.current='';
+    const after=JSON.stringify(index);const temp=indexFile+'.codedaddy-'+crypto.randomUUID();
+    fs.writeFileSync(temp,after,{flag:'wx',mode:0o600});fs.renameSync(temp,indexFile);
+    return {before,after};
+  }
+  function restoreIndexEntry(indexFile,before,after) {
+    if(fs.readFileSync(indexFile,'utf8')!==after)throw Error('会话索引已变化，恢复未确认');
+    const temp=indexFile+'.codedaddy-'+crypto.randomUUID();fs.writeFileSync(temp,before,{flag:'wx',mode:0o600});fs.renameSync(temp,indexFile);
+  }
+  async function removeIndex(id) {
     const indexFile=safe(path.posix.dirname(bases(id)[0][1])+'/index.json');
     if(!fs.existsSync(indexFile))return ()=>{};
-    const lock=indexFile+'.lock';fs.mkdirSync(lock,{mode:0o700});
-    let before,after;
-    try {
-      before=fs.readFileSync(indexFile,'utf8');const index=parseIndex(before);
-      if(!Array.isArray(index.conversations))throw Error('工作区会话索引格式不兼容');
-      index.conversations=index.conversations.filter(c=>c.id!==id);
-      if(index.current===id)index.current='';
-      after=JSON.stringify(index);const temp=indexFile+'.codedaddy-'+crypto.randomUUID();
-      fs.writeFileSync(temp,after,{flag:'wx',mode:0o600});fs.renameSync(temp,indexFile);
-    } finally {fs.rmdirSync(lock);}
-    return ()=>{
-      fs.mkdirSync(lock,{mode:0o700});
-      try {
-        if(fs.readFileSync(indexFile,'utf8')!==after)throw Error('会话索引已变化，恢复未确认');
-        const temp=indexFile+'.codedaddy-'+crypto.randomUUID();fs.writeFileSync(temp,before,{flag:'wx',mode:0o600});fs.renameSync(temp,indexFile);
-      }finally{fs.rmdirSync(lock);}
+    const lock=indexFile+'.lock';
+    await takeIndexLock(lock);
+    let removed;
+    try { removed=stripIndexEntry(indexFile,id); } finally {releaseIndexLock(lock);}
+    return async()=>{
+      await takeIndexLock(lock);
+      try {restoreIndexEntry(indexFile,removed.before,removed.after);} finally {releaseIndexLock(lock);}
     };
+  }
+  function removeIndexSync(id) {
+    const indexFile=safe(path.posix.dirname(bases(id)[0][1])+'/index.json');
+    if(!fs.existsSync(indexFile))return;
+    const lock=indexFile+'.lock';
+    if(!tryTakeIndexLock(lock))throw indexLockError();
+    try {stripIndexEntry(indexFile,id);} finally {releaseIndexLock(lock);}
   }
   const journalPath = configuredJournalPath ? path.resolve(configuredJournalPath) : path.join(root, '.codedaddy-migration.json');
   function saveJournal(journal) {
@@ -316,7 +364,7 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journ
         }
       } else if (status === 'not_committed') {
         if (record.targetPublished) {
-          register(record.after); removeIndex(record.id);
+          register(record.after); await removeIndex(record.id);
           record.targetPublished = false;
         }
         for (const move of [...record.moves].reverse()) {
@@ -369,7 +417,7 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journ
         let metadata;
         if(fs.existsSync(sourceIndex))metadata=parseIndex(fs.readFileSync(sourceIndex,'utf8')).conversations?.find(c=>c.id===change.id);
         if (record) { record.metadata = metadata || null; record.sourceIndexExisted = !!metadata; saveJournal(journal); }
-        const restoreIndex=removeIndex(change.id);undo.push(restoreIndex);
+        const restoreIndex=await removeIndex(change.id);undo.push(restoreIndex);
         register(after);undo.push(()=>register(before));const targets=bases(change.id);
         for(let i=0;i<sourceBases.length;i++) {
           const source=safe(sourceBases[i][1]),target=safe(targets[i][1]);
@@ -430,7 +478,7 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journ
     const undo=[],staged=[];
     try {
       for(const id of ids) {
-        undo.push(removeIndex(id));
+        undo.push(await removeIndex(id));
         for(const [,relative] of bases(id)) {
           const original=safe(relative);
           if(!fs.existsSync(original))continue;
@@ -450,7 +498,7 @@ function createCodeBuddyFiles({root, sync, resolveAccountUid = uid => uid, journ
     for(const file of staged)await fs.promises.rm(file,{recursive:true,force:true}).catch(()=>{});
     return staged.length;
   }
-  function remove(id) {removeIndex(id);let count=0;for(const [,relative] of bases(id)){const file=safe(relative);if(fs.existsSync(file)){fs.rmSync(file,{recursive:true});count++;}}return count;}
+  function remove(id) {removeIndexSync(id);let count=0;for(const [,relative] of bases(id)){const file=safe(relative);if(fs.existsSync(file)){fs.rmSync(file,{recursive:true});count++;}}return count;}
   return {register,collect,tokenOptions,restore,remove,snapshot,publish,commit,deleteSessions,recoverMigrations,inspectMigration,
     get journalPath(){return journalPath;},
     sync:{...sync,readSnapshot:snapshot,readSnapshotAsync:async(...args)=>snapshot(...args),

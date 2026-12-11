@@ -29,6 +29,14 @@ const READ_RETRY_DELAYS_MS = [50, 150, 400];
 // 只读连接默认 busy_timeout=0，客户端正在写库时读会立刻 SQLITE_BUSY。
 // node:sqlite 是同步驱动，等待期间会阻塞 daemon 事件循环，因此只给较短窗口。
 const READ_BUSY_TIMEOUT_MS = 2000;
+// 写路径（run/transaction）必须给同一个锁等待预算：官方客户端占库时，写操作
+// 应当等它释放再成功，而不是立刻 SQLITE_BUSY 把整次写入退化成失败。
+const WRITE_BUSY_TIMEOUT_MS = 8000;
+// 读路径的重试是同步等待（node:sqlite 与 sqlite3 CLI 都是阻塞式），累计等待
+// 必须压在一个很短的总预算内；否则一次库故障就会把 daemon 事件循环卡住数秒。
+const READ_RETRY_BUDGET_MS = 1000;
+// ACL 拒绝（EACCES/EPERM）是确定性失败：库不会自己变得可写，重试只会白等。
+const ACL_DENIED_CODES = new Set(['EACCES', 'EPERM']);
 
 function wait(ms) {
   return new Promise((resolve) => { setTimeout(resolve, ms); });
@@ -41,6 +49,26 @@ function wait(ms) {
  */
 function classifyStatError(code) {
   return code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'unreadable';
+}
+
+function isAclDeniedCode(code) {
+  return ACL_DENIED_CODES.has(String(code || ''));
+}
+
+/**
+ * 写路径还要额外探测目标是否可写：stat 成功但 ACL 拒绝写入时，SQLite 只会给出
+ * 笼统的 unable to open database file，无法区分「被占用」和「没权限」。
+ * 只有 EACCES/EPERM 才算确定性拒绝，其余 errno（EBUSY/EMFILE 等）仍按瞬时处理。
+ */
+function probeWriteAccess(dbPath, probe) {
+  const target = probe.state === 'missing' ? path.dirname(dbPath) : dbPath;
+  try {
+    fs.accessSync(target, fs.constants.W_OK);
+    return '';
+  } catch (error) {
+    const code = String(error && error.code || '');
+    return isAclDeniedCode(code) ? code : '';
+  }
 }
 
 /**
@@ -78,7 +106,9 @@ function translateDbError(error, dbPath, action, options = {}) {
   if (DB_OPEN_FAILURE.test(message) || corrupt ||
       (options.transientUnreadable === true && DB_TRANSIENT_FAILURE.test(message))) {
     const probe = probeDbPath(dbPath);
-    if (probe.state === 'missing') {
+    // 写路径的 ACL 拒绝只能靠额外探测发现：stat 本身通常是成功的。
+    const aclErrno = options.checkWritable === true ? probeWriteAccess(dbPath, probe) : '';
+    if (probe.state === 'missing' && !aclErrno) {
       const missing = new Error(`会话数据库尚未生成：${dbPath}`);
       missing.code = SESSION_DB_MISSING;
       missing.dbPath = dbPath;
@@ -86,21 +116,29 @@ function translateDbError(error, dbPath, action, options = {}) {
     }
     const detail = probe.state === 'blocked'
       ? '路径被其他文件或目录占用'
-      : probe.state === 'unreadable'
-        ? `无法读取（${probe.errno || '未知系统错误'}）`
+      : (probe.state === 'unreadable' || aclErrno)
+        ? `无法读取（${probe.errno || aclErrno || '未知系统错误'}）`
         : '文件被其他程序占用或没有读取权限';
     const blocked = new Error(`会话数据库无法打开：${dbPath}（${detail}）`);
     blocked.code = SESSION_DB_UNREADABLE;
     blocked.dbPath = dbPath;
-    // 路径被目录/其它文件占用、库文件损坏都是确定性状态，重试只会白等。
-    blocked.retryable = !corrupt && probe.state !== 'blocked';
+    // ACL 拒绝是确定性失败，不能进多轮同步重试。
+    blocked.aclDenied = !!(aclErrno || isAclDeniedCode(probe.errno));
+    // 路径被目录/其它文件占用、库文件损坏、ACL 拒绝都是确定性状态，重试只会白等。
+    blocked.retryable = !corrupt && probe.state !== 'blocked' && !blocked.aclDenied;
     // 保留 stat 的 errno（EACCES/EPERM/EBUSY 等）与原始错误码，排障时不能丢。
-    blocked.errno = probe.errno;
+    blocked.errno = probe.errno || aclErrno;
     blocked.causeCode = String(error && error.code || '');
     blocked.causeMessage = message;
     return blocked;
   }
-  return new Error(`sqlite ${action}失败: ${message}`);
+  const failure = new Error(`sqlite ${action}失败: ${message}`);
+  // 通用失败同样要保留底层错误码与 sqlite errcode，否则只能靠文案猜原因。
+  failure.causeCode = String(error && error.code || '');
+  failure.causeMessage = message;
+  const errcode = Number(error && error.errcode);
+  if (Number.isFinite(errcode)) failure.sqliteErrcode = errcode;
+  return failure;
 }
 
 function loadNodeSqlite() {
@@ -486,6 +524,88 @@ function runCli(command, args, input) {
   });
 }
 
+// ---- 只读连接复用 ----
+//
+// 会话列表一次请求要跑多条只读查询，每次都 new DatabaseSync 等于反复打开文件、
+// 重新解析 schema，客户端占库时还更容易撞上打不开。这里按「解析后的真实 dbPath」
+// 缓存只读连接。三条硬约束：
+//   1. 不缓存任何预编译语句：官方客户端升级会新增列，只有重新 prepare 才能让
+//      schema cookie 生效；缓存语句会让新增列永远读不到。
+//   2. 不引入长事务 / WAL 快照复用：每条查询仍是独立的隐式读事务，外部进程写入
+//      并提交后，复用连接的下一次查询必须能读到新数据。
+//   3. 库文件被整体替换（恢复备份、回滚 undo、用户直接换文件）时必须调用
+//      invalidateReadCache()，否则旧连接会一直返回替换前的数据。
+//
+// 只在「长期存活的宿主会话库」上启用复用：dbPath 传函数表示该路径在运行期会被
+// 重新解析（daemon 的 SESSION_DB），这是唯一需要复用的场景。固定字符串路径多为
+// 一次性的导入库/辅助库（如第三方客户端库），长期持有句柄会锁住用户自己的文件
+// ——Windows 上连临时目录都删不掉。需要时可以用 cacheReadConnections 显式覆盖。
+const READ_CONNECTION_CACHE = new Map();
+// 上限只防句柄泄漏：路径在运行期可能变化（用户迁移数据目录），旧连接要及时淘汰。
+const READ_CONNECTION_CACHE_LIMIT = 8;
+
+function normalizeReadCacheKey(dbPath) {
+  const raw = String(dbPath || '').trim();
+  if (!raw) return '';
+  const resolved = path.resolve(raw);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function closeReadConnection(conn) {
+  if (!conn) return;
+  try { conn.close(); } catch (_) {}
+}
+
+function dropReadConnection(key) {
+  if (!key) return false;
+  const conn = READ_CONNECTION_CACHE.get(key);
+  if (!conn) return false;
+  READ_CONNECTION_CACHE.delete(key);
+  closeReadConnection(conn);
+  return true;
+}
+
+/**
+ * 失效只读连接缓存。
+ * 恢复备份/回滚覆盖主库之后必须调用，否则复用连接仍会读到替换前的数据。
+ * @param {string} [dbPath] 不传（或空串）时清空全部缓存；传入时只失效该路径。
+ * @returns {number} 实际关闭的连接数。
+ */
+function invalidateReadCache(dbPath) {
+  if (dbPath === undefined || dbPath === null || !String(dbPath).trim()) {
+    const keys = Array.from(READ_CONNECTION_CACHE.keys());
+    for (const key of keys) dropReadConnection(key);
+    return keys.length;
+  }
+  return dropReadConnection(normalizeReadCacheKey(dbPath)) ? 1 : 0;
+}
+
+function acquireReadConnection(sqliteModule, dbPath) {
+  const key = normalizeReadCacheKey(dbPath);
+  const cached = key ? READ_CONNECTION_CACHE.get(key) : null;
+  if (cached) {
+    // 库被删除/路径被占用时不能继续复用旧连接，否则「缺库空态」会被旧数据掩盖。
+    if (probeDbPath(dbPath).state === 'file') {
+      // 刷新插入顺序，让上限淘汰的是最久未用的连接。
+      READ_CONNECTION_CACHE.delete(key);
+      READ_CONNECTION_CACHE.set(key, cached);
+      return { conn: cached, key, reused: true };
+    }
+    dropReadConnection(key);
+  }
+  const conn = new sqliteModule.DatabaseSync(dbPath, { readOnly: true });
+  try { conn.exec(`PRAGMA busy_timeout = ${READ_BUSY_TIMEOUT_MS}`); } catch (_) {}
+  if (key) {
+    READ_CONNECTION_CACHE.set(key, conn);
+    while (READ_CONNECTION_CACHE.size > READ_CONNECTION_CACHE_LIMIT) {
+      const oldest = READ_CONNECTION_CACHE.keys().next();
+      if (oldest.done) break;
+      dropReadConnection(oldest.value);
+    }
+  }
+  return { conn, key, reused: false };
+}
+
 function createSessionDb(options = {}) {
   // dbPath 既支持固定字符串，也支持函数：宿主数据目录可能在运行期间被迁移，
   // daemon 需要在每次查询时取最新路径，而不是永远绑定启动时的值。
@@ -498,31 +618,69 @@ function createSessionDb(options = {}) {
     ? null
     : (Object.prototype.hasOwnProperty.call(options, 'nodeSqlite') ? options.nodeSqlite : loadNodeSqlite());
   const sqliteCommand = options.sqliteCommand || process.env.WORKDADDY_SQLITE3 || 'sqlite3';
+  // CLI 执行的唯一入口：默认走 runCli，测试可注入假 CLI，避免依赖本机是否装了 sqlite3。
+  const runCommand = typeof options.cliRunner === 'function' ? options.cliRunner : runCli;
+  const readRetryDelays = Array.isArray(options.readRetryDelaysMs) ? options.readRetryDelaysMs : READ_RETRY_DELAYS_MS;
+  // 只读连接复用：显式 cacheReadConnections 优先，否则只在 dbPath 是函数
+  // （长期存活、路径运行期可变的宿主会话库）时启用。
+  const cacheReadConnections = options.cacheReadConnections === undefined || options.cacheReadConnections === null
+    ? typeof dbPathOption === 'function'
+    : options.cacheReadConnections === true;
 
   if (sqliteModule && typeof sqliteModule.DatabaseSync === 'function') {
     return {
       backend: 'node:sqlite',
       async all(sql, params = []) {
         const values = normalizeParameters(sql, params);
-        const retryDelays = Array.isArray(options.readRetryDelaysMs) ? options.readRetryDelaysMs : READ_RETRY_DELAYS_MS;
+        const collect = (conn) => conn.prepare(sql).all(...values)
+          .map((row) => Object.fromEntries(Object.entries(row)));
+        // 同步等待总预算：整次查询的累计阻塞时间不能超过 READ_RETRY_BUDGET_MS。
+        const startedAt = Date.now();
         for (let attempt = 0; ; attempt += 1) {
           // 每次重试都重新解析路径：宿主数据目录可能在查询之间被迁移。
           const dbPath = resolveDbPath();
-          let db;
+          let failure = null;
           try {
-            db = new sqliteModule.DatabaseSync(dbPath, { readOnly: true });
-            try { db.exec(`PRAGMA busy_timeout = ${READ_BUSY_TIMEOUT_MS}`); } catch (_) {}
-            return db.prepare(sql).all(...values).map((row) => Object.fromEntries(Object.entries(row)));
+            if (!cacheReadConnections) {
+              // 不复用的库：每次查询单独开一个只读连接，读完立刻关闭，
+              // 不把用户的一次性库文件长期锁在进程里。
+              const conn = new sqliteModule.DatabaseSync(dbPath, { readOnly: true });
+              try {
+                try { conn.exec(`PRAGMA busy_timeout = ${READ_BUSY_TIMEOUT_MS}`); } catch (_) {}
+                return collect(conn);
+              } finally {
+                closeReadConnection(conn);
+              }
+            }
+            const opened = acquireReadConnection(sqliteModule, dbPath);
+            try {
+              return collect(opened.conn);
+            } catch (error) {
+              // 复用的连接可能已经被关闭，或库文件已被整体替换：关闭并从缓存删除，
+              // 重建一次后把结果直接返回给调用方。
+              dropReadConnection(opened.key);
+              if (!opened.reused) throw error;
+              const rebuilt = acquireReadConnection(sqliteModule, dbPath);
+              try {
+                return collect(rebuilt.conn);
+              } catch (retryError) {
+                dropReadConnection(rebuilt.key);
+                throw retryError;
+              }
+            }
           } catch (error) {
-            const translated = translateDbError(error, dbPath, '查询', { transientUnreadable: true });
-            // 库存在、只是这一瞬间打不开（客户端 checkpoint / 迁移）才重试；
-            // 真·缺库/路径被占用/库损坏要立刻返回，不能让面板每次轮询都白等。
-            if (translated.code !== SESSION_DB_UNREADABLE || translated.retryable === false ||
-                attempt >= retryDelays.length) throw translated;
-            await wait(retryDelays[attempt]);
-          } finally {
-            if (db) { try { db.close(); } catch (_) {} }
+            failure = error;
           }
+          const translated = translateDbError(failure, dbPath, '查询', { transientUnreadable: true });
+          // 库存在、只是这一瞬间打不开（客户端 checkpoint / 迁移）才重试；
+          // 真·缺库/路径被占用/库损坏/ACL 拒绝要立刻返回，不能让面板每次轮询都白等。
+          const delay = readRetryDelays[attempt];
+          const remaining = READ_RETRY_BUDGET_MS - (Date.now() - startedAt);
+          if (translated.code !== SESSION_DB_UNREADABLE || translated.retryable === false ||
+              attempt >= readRetryDelays.length || delay > remaining) {
+            throw translated;
+          }
+          await wait(delay);
         }
       },
       async run(sql, params = []) {
@@ -532,10 +690,13 @@ function createSessionDb(options = {}) {
         let db;
         try {
           db = new sqliteModule.DatabaseSync(dbPath);
+          // 与 transaction 使用同一个锁等待预算：官方客户端占库时，写在预算内
+          // 等它释放再成功，而不是立刻抛 SQLITE_BUSY 退化成写入失败。
+          db.exec(`PRAGMA busy_timeout = ${WRITE_BUSY_TIMEOUT_MS}`);
           const result = db.prepare(sql).run(...values);
           return { changes: Number(result.changes), lastInsertRowid: result.lastInsertRowid };
         } catch (error) {
-          throw translateDbError(error, dbPath, '写入');
+          throw translateDbError(error, dbPath, '写入', { checkWritable: true });
         } finally {
           if (db) { try { db.close(); } catch (_) {} }
         }
@@ -549,7 +710,7 @@ function createSessionDb(options = {}) {
           db = new sqliteModule.DatabaseSync(dbPath);
           // 官方客户端可能正在写库；默认 busy_timeout=0 会让 BEGIN IMMEDIATE 立刻
           // 抛 SQLITE_BUSY，把整组写入退化成随机失败。
-          db.exec('PRAGMA busy_timeout = 8000');
+          db.exec(`PRAGMA busy_timeout = ${WRITE_BUSY_TIMEOUT_MS}`);
           db.exec('BEGIN IMMEDIATE');
           const results = preparedStatements.map((statement) => {
             const result = db.prepare(statement.sql).run(...statement.params);
@@ -559,7 +720,7 @@ function createSessionDb(options = {}) {
           return results;
         } catch (error) {
           if (db) { try { db.exec('ROLLBACK'); } catch (_) {} }
-          throw translateDbError(error, dbPath, '事务');
+          throw translateDbError(error, dbPath, '事务', { checkWritable: true });
         } finally {
           if (db) { try { db.close(); } catch (_) {} }
         }
@@ -570,29 +731,47 @@ function createSessionDb(options = {}) {
   return {
     backend: 'sqlite3-cli',
     async all(sql, params = []) {
-      const dbPath = resolveDbPath();
       const compiled = bindCliSql(sql, params);
-      let stdout;
-      try {
-        // CLI 回退同样要给锁等待窗口；否则客户端写库时读查询会立刻 SQLITE_BUSY。
-        stdout = await runCli(sqliteCommand, ['-readonly', '-json', dbPath], `.timeout ${READ_BUSY_TIMEOUT_MS}\n${compiled}\n`);
-      } catch (error) {
-        throw translateDbError(error, dbPath, '查询');
-      }
-      if (!stdout.trim()) return [];
-      try {
-        const rows = JSON.parse(stdout);
-        if (!Array.isArray(rows)) throw new Error('结果不是数组');
-        return rows;
-      } catch (error) {
-        throw new Error(`sqlite3 CLI 不支持可靠的 -json 结构化输出: ${error.message}`);
+      const startedAt = Date.now();
+      for (let attempt = 0; ; attempt += 1) {
+        const dbPath = resolveDbPath();
+        let stdout = '';
+        try {
+          // CLI 回退同样要给锁等待窗口；否则客户端写库时读查询会立刻 SQLITE_BUSY。
+          stdout = await runCommand(sqliteCommand, ['-readonly', '-json', dbPath], `.timeout ${READ_BUSY_TIMEOUT_MS}\n${compiled}\n`);
+        } catch (error) {
+          // 回退实现必须和 node:sqlite 一样把「库被锁」映射成不可读（而不是 500），
+          // 并复用同一套重试次数与同步等待总预算。
+          const translated = translateDbError(error, dbPath, '查询', { transientUnreadable: true });
+          const delay = readRetryDelays[attempt];
+          const remaining = READ_RETRY_BUDGET_MS - (Date.now() - startedAt);
+          if (translated.code !== SESSION_DB_UNREADABLE || translated.retryable === false ||
+              attempt >= readRetryDelays.length || delay > remaining) {
+            throw translated;
+          }
+          await wait(delay);
+          continue;
+        }
+        if (!stdout.trim()) return [];
+        try {
+          const rows = JSON.parse(stdout);
+          if (!Array.isArray(rows)) throw new Error('结果不是数组');
+          return rows;
+        } catch (error) {
+          throw new Error(`sqlite3 CLI 不支持可靠的 -json 结构化输出: ${error.message}`);
+        }
       }
     },
     async run(sql, params = []) {
       const dbPath = resolveDbPath();
       const compiled = bindCliSql(sql, params);
       ensureDbDirectory(dbPath);
-      await runCli(sqliteCommand, [dbPath], `${compiled}\n`);
+      try {
+        // 与 node:sqlite 写路径保持同一个锁等待预算。
+        await runCommand(sqliteCommand, [dbPath], `.timeout ${WRITE_BUSY_TIMEOUT_MS}\n${compiled}\n`);
+      } catch (error) {
+        throw translateDbError(error, dbPath, '写入', { checkWritable: true });
+      }
       return { changes: null, lastInsertRowid: null };
     },
     async transaction(statements) {
@@ -603,7 +782,11 @@ function createSessionDb(options = {}) {
         const compiled = bindCliSql(statement.sql, statement.params);
         return statement.hasTrailingSemicolon ? compiled : compiled + '\n;';
       }).join('\n');
-      await runCli(sqliteCommand, ['-bail', dbPath], `.timeout 8000\nBEGIN IMMEDIATE;\n${sql}\nCOMMIT;\n`);
+      try {
+        await runCommand(sqliteCommand, ['-bail', dbPath], `.timeout ${WRITE_BUSY_TIMEOUT_MS}\nBEGIN IMMEDIATE;\n${sql}\nCOMMIT;\n`);
+      } catch (error) {
+        throw translateDbError(error, dbPath, '事务', { checkWritable: true });
+      }
       return preparedStatements.map(() => ({ changes: null, lastInsertRowid: null }));
     },
   };
@@ -613,6 +796,7 @@ module.exports = {
   bindCliSql,
   classifyStatError,
   createSessionDb,
+  invalidateReadCache,
   normalizeSessionIdBatch,
   parameterCount,
   dbPathState,

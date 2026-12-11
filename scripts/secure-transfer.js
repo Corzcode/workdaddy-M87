@@ -3,6 +3,16 @@
 const crypto = require('node:crypto');
 const path = require('node:path');
 const zlib = require('node:zlib');
+const { PROFILES } = require('./profiles.js');
+
+// 产品显示名的唯一来源是 PROFILES[id].appName。加密导出的报文标识（wbsExport、
+// exportType 前缀）必须保持不变，只有提示语跟随产品名。
+// 优先级：显式 profileId → WBSWITCH_PROFILE → workbuddy-cn（未知 profile 回退缺省产品）。
+function currentAppName(profileId) {
+  const id = String(profileId || process.env.WBSWITCH_PROFILE || '').trim();
+  const profile = PROFILES[id] || PROFILES['workbuddy-cn'];
+  return profile.appName;
+}
 
 const MAX_PASSWORD_LENGTH = 1024;
 const EXPORT_KDF = 'aes-256-gcm+scrypt';
@@ -83,13 +93,13 @@ function createEncryptedExport(kind, payload, password, createdAt) {
   });
 }
 
-function openEncryptedExport(content, expectedKind, password) {
+function openEncryptedExport(content, expectedKind, password, profileId) {
   const normalizedKind = normalizeExportKind(expectedKind);
   let envelope;
   try { envelope = JSON.parse(String(content || '')); }
   catch (_) { throw new Error('文件不是有效的导出 JSON'); }
   if (!envelope || envelope.wbsExport !== 'WorkDaddy' || ![2, EXPORT_VERSION].includes(Number(envelope.version))) {
-    throw new Error('不是有效的 WorkDaddy 加密导出文件');
+    throw new Error('不是有效的 ' + currentAppName(profileId) + ' 加密导出文件');
   }
   if (envelope.exportType && envelope.exportType !== normalizedKind) throw new Error('导出文件类型不匹配');
   let payload;
@@ -143,6 +153,7 @@ module.exports = {
   EXPORT_COMPRESSION,
   MAX_PASSWORD_LENGTH,
   createEncryptedExport,
+  currentAppName,
   decryptExport,
   encryptExport,
   openEncryptedExport,

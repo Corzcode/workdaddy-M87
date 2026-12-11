@@ -2138,6 +2138,26 @@ function removeAutoCopySession(dataDir, uid, sessionId) {
   return true;
 }
 
+// 会话行被真正删掉之后，成员表与 sessionIndex 都要摘除（留着会让复制计划误以为
+// 目标账号还持有活副本），但 lineage 本身必须留下一条墓碑：记录「这个物理会话
+// 属于我，只是已被删除」。恢复入口（回收站/备份/恢复接口）只能靠这条墓碑按
+// lineage 解除排除；没有它，删除就是不可逆的锁死，恢复只是假成功。
+// 墓碑只增不减会让 meta.json 随删除历史缓慢膨胀，这里设一个远高于真实设备
+// 会话规模的上限，超出时丢弃最旧记录；被丢弃的旧会话已不可能再被恢复。
+const MAX_DELETED_LINEAGE_MEMBERS = 500;
+function rememberDeletedLineageMember(lineage, uid, id) {
+  if (!lineage || !uid || !id) return false;
+  const tombstones = Array.isArray(lineage.deletedMembers) ? lineage.deletedMembers : [];
+  const known = tombstones.some((member) => member
+    && String(member.uid || '').trim() === uid && String(member.id || '').trim() === id);
+  if (known) return false;
+  const next = tombstones.concat([{ uid, id, at: Date.now() }]);
+  lineage.deletedMembers = next.length > MAX_DELETED_LINEAGE_MEMBERS
+    ? next.slice(next.length - MAX_DELETED_LINEAGE_MEMBERS)
+    : next;
+  return true;
+}
+
 // 删除即同步（1.1.47 起）：会话在任一账号被删除，就在所有账号一起消失，所以
 // 每次删除都要给涉及账号写「已删除」排除，既挡住下一次全量同步把副本复制回来，
 // 也让 lineage 的成员信息留在元数据里供恢复时使用。真正的副本删除由调用方
@@ -2173,10 +2193,19 @@ function recordSessionDeletion(dataDir, rows, options = {}) {
       }
     }
     if (!uid || options.preserveMembers) continue;
-    for (const lineage of Object.values(config.sessions)) {
-      lineage.members = (lineage.members || []).filter(member => !(member.uid === uid && member.id === id));
+    const deletedLineages = new Set(lineageIds);
+    for (const [lineageId, lineage] of Object.entries(config.sessions)) {
+      const members = Array.isArray(lineage.members) ? lineage.members : [];
+      if (!members.some(member => member && member.uid === uid && member.id === id)) continue;
+      lineage.members = members.filter(member => !(member && member.uid === uid && member.id === id));
+      deletedLineages.add(lineageId);
     }
-    if (config.sessionIndex[uid]) delete config.sessionIndex[uid][id];
+    if (config.sessionIndex[uid] && config.sessionIndex[uid][id]) {
+      deletedLineages.add(config.sessionIndex[uid][id]);
+      delete config.sessionIndex[uid][id];
+    }
+    // 成员与索引摘掉之后再补墓碑，恢复时才能顺着墓碑找回原 lineage。
+    for (const lineageId of deletedLineages) rememberDeletedLineageMember(config.sessions[lineageId], uid, id);
     for (const [key, mapping] of Object.entries(config.copies)) {
       if (mapping && String(mapping.targetId || '') === id) delete config.copies[key];
     }
@@ -2224,6 +2253,74 @@ function clearAutoCopyDeletionExclusions(dataDir, rows, options = {}) {
   }
   if (changed) writeMeta(dataDir, meta);
   return cleared;
+}
+
+// 恢复入口（/api/sessions/restore、回收站还原、备份还原）专用：给定被恢复会话的
+// uid + id，找回它原本所属的 lineage，按 lineage 解除全部删除排除，并把这条会话
+// 重新挂回成员表与 sessionIndex，让下一次同步能为其它账号重新生成副本。
+// 面板删除已经把成员与索引摘掉，这里只能顺着删除时写下的墓碑（deletedMembers）
+// 定位；与删除一样只按来源关系判断，绝不根据标题或工作目录推断归属。
+// 幂等：已解除过时不再写盘，返回值保持稳定；没有任何对应 lineage 时返回
+// { released: false, lineageId: null, members: [] }。
+function releaseSessionDeletionLineage(dataDir, uid, sessionId) {
+  const empty = { released: false, lineageId: null, members: [] };
+  const sourceUid = String(uid || '').trim();
+  const id = String(sessionId || '').trim();
+  if (!id) return empty;
+  const meta = readMeta(dataDir);
+  const config = ensureAutoCopyMeta(meta);
+  const indexed = sourceUid && config.sessionIndex[sourceUid] ? config.sessionIndex[sourceUid][id] : null;
+  let lineageId = indexed && config.sessions[indexed] ? String(indexed) : '';
+  if (!lineageId) {
+    for (const [candidateId, lineage] of Object.entries(config.sessions)) {
+      if (!lineage || !Array.isArray(lineage.deletedMembers)) continue;
+      const hit = lineage.deletedMembers.some((member) => member && String(member.id || '').trim() === id
+        && (!sourceUid || String(member.uid || '').trim() === sourceUid));
+      if (hit) { lineageId = candidateId; break; }
+    }
+  }
+  if (!lineageId) return empty;
+  const lineage = config.sessions[lineageId];
+  let changed = false;
+  if (Array.isArray(lineage.excludedUids) && lineage.excludedUids.length) {
+    lineage.excludedUids = [];
+    changed = true;
+  }
+  if (lineage.deletedMembers !== undefined) {
+    delete lineage.deletedMembers;
+    changed = true;
+  }
+  if (lineage.enabled !== true) {
+    lineage.enabled = true;
+    changed = true;
+  }
+  if (sourceUid) {
+    if (!config.sessionIndex[sourceUid]) config.sessionIndex[sourceUid] = {};
+    if (config.sessionIndex[sourceUid][id] !== lineageId) {
+      config.sessionIndex[sourceUid][id] = lineageId;
+      changed = true;
+    }
+    const hasMember = (Array.isArray(lineage.members) ? lineage.members : [])
+      .some((member) => member && member.uid === sourceUid && member.id === id);
+    if (!hasMember) {
+      addLineageMember(lineage, sourceUid, id);
+      config.duplicates = collectAutoCopyDuplicates(config);
+      changed = true;
+    }
+  }
+  if (changed) writeMeta(dataDir, meta);
+  const members = [];
+  const seen = new Set();
+  for (const member of (Array.isArray(lineage.members) ? lineage.members : [])) {
+    const memberUid = String(member && member.uid || '').trim();
+    const memberId = String(member && member.id || '').trim();
+    if (!memberUid || !memberId) continue;
+    const key = memberUid + '::' + memberId;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    members.push({ uid: memberUid, id: memberId });
+  }
+  return { released: true, lineageId, members };
 }
 
 // 删除的唯一范围：按 lineage 扩展到全部已关联物理副本（删除即同步）。
@@ -3216,6 +3313,7 @@ module.exports = {
   recordSessionDeletion,
   isAutoCopyTargetExcluded,
   clearAutoCopyDeletionExclusions,
+  releaseSessionDeletionLineage,
   getAutoCopyMapping,
   getAutoCopyMappings,
   migrateAutoCopyTargetRevisions,

@@ -546,8 +546,19 @@ function createCodeBuddyNative({profile,WebSocketCtor}) {
     if(ws?.readyState===1 && service) return;
     if(connecting) return connecting;
     connecting=(async()=>{
-      const list=await (await fetch('http://127.0.0.1:'+profile.nativeDebugPort+'/json/list',{signal:AbortSignal.timeout(3000)})).json();
-      const target=list.find(p=>p.type==='node');
+      // 客户端刚启动/刚更新完时主进程可能还没注册认证 handler，或调试端口还没起来。
+      // 直接报「未找到原生认证入口」会让切号与备份整段失效，这里做有界重试。
+      let list;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          list = await (await fetch('http://127.0.0.1:'+profile.nativeDebugPort+'/json/list',{signal:AbortSignal.timeout(3000)})).json();
+          break;
+        } catch (error) {
+          if (attempt === 2) throw error;
+          await new Promise(resolve => setTimeout(resolve, 300 * (attempt + 1)));
+        }
+      }
+      const target=(list || []).find(p=>p.type==='node');
       if(!target) throw new Error('未发现 CodeBuddy 主进程调试入口');
       const url=new URL(target.webSocketDebuggerUrl);
       if(url.protocol!=='ws:' || url.hostname!=='127.0.0.1' || Number(url.port)!==profile.nativeDebugPort) throw new Error('主进程调试地址无效');
@@ -575,7 +586,14 @@ function createCodeBuddyNative({profile,WebSocketCtor}) {
       };
       const expectedExe=process.platform==='darwin'?path.join(profile.appPath,'Contents/MacOS/Electron'):profile.appPath;
       if(!found || !(process.platform==='win32' ? isCodeBuddyBinary(found.exe,profile.id) : normalize(found.exe)===normalize(expectedExe)) || normalize(found.userData)!==normalize(profile.userDataRoot)) throw new Error('主进程不属于当前 CodeBuddy 安装或用户目录');
-      service=await findAuthService(send);
+      for (let attempt = 0; ; attempt++) {
+        try { service=await findAuthService(send); break; }
+        catch (error) {
+          const retryable = /未找到原生认证入口|结构不兼容/.test(String(error && error.message || ''));
+          if (!retryable || attempt >= 3) throw error;
+          await new Promise(resolve => setTimeout(resolve, 300 * (attempt + 1)));
+        }
+      }
     })().catch(error=>{close();throw new Error('无法连接 CodeBuddy 认证服务：'+error.message);}).finally(()=>{connecting=null;});
     return connecting;
   }

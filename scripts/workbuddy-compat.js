@@ -198,7 +198,8 @@
       var item = list[i] || {};
       var classes = String(item.className || '') + ' ' + String(item.childClassName || '');
       if (item.ariaSelected === true || item.ariaSelected === 'true' ||
-          /(^|\s)active(\s|$)/.test(classes) || /_selected_/.test(classes)) {
+          /(^|\s)active(\s|$)/.test(classes) || /_selected_/.test(classes) ||
+          /(^|\s)is-selected(\s|$)/.test(classes)) {
         var id = String(item.conversationId || '').trim();
         if (id) return id;
       }
@@ -209,7 +210,9 @@
   function getModernSelectedConversationId(doc) {
     if (!doc || typeof doc.querySelectorAll !== 'function') return null;
     try {
-      var nodes = doc.querySelectorAll('.conversation-item[data-conversation-id]');
+      var nodes = doc.querySelectorAll(
+        '.conversation-item[data-conversation-id],.agents-conversation-row[data-conversation-id]'
+      );
       var candidates = [];
       for (var i = 0; i < nodes.length; i++) {
         var child = nodes[i].firstElementChild;
@@ -238,6 +241,8 @@
         '[data-conversation-id][aria-selected="true"],' +
         '.conversation-item.active,' +
         '[data-conversation-id][class*="active"],' +
+        '[data-conversation-id].is-selected,' +
+        '.agents-conversation-row.is-selected,' +
         '.conv-item.active,' +
         '[class*="conversation"][class*="active"]'
       );
@@ -428,6 +433,18 @@
   // never by geometry or position (our composer buttons share that toolbar).
   function findCodeBuddySendButton(doc) {
     if (!doc) return null;
+    // Agents 页面（5.x agentManager）的 composer 结构完全不同：输入区是
+    // [data-cb-composer-main]，发送控件是带 aria-label「发送 · Enter」的 DIV。
+    // 只在这个容器内按 aria-label 取，避免命中面板或消息操作栏的按钮。
+    var agentComposer = doc.querySelector('[data-cb-composer-main]');
+    if (agentComposer) {
+      var labelled = Array.from(agentComposer.querySelectorAll('[role="button"],button')).filter(function (el) {
+        if (el.closest('.wbs-root,.wbs-stash-inline')) return false;
+        var label = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+        return /发送|Send/.test(label);
+      });
+      return labelled.length ? labelled[0] : null;
+    }
     var selector = '[class*="_inputBox_"]';
     var active = doc.activeElement;
     var box = active && active.closest ? active.closest(selector) : null;
@@ -662,7 +679,17 @@
 
   function modelStateNumber(values) {
     for (var i = 0; i < values.length; i++) {
-      var number = Number(values[i]);
+      var raw = values[i];
+      // 宿主有时给 '600K' / '1M' 字符串而不是 token 数字，Number() 会得到 NaN，
+      // 上下文上限直接丢失（卡片显示 0K、滑条退化成单档）。
+      if (typeof raw === 'string') {
+        var text = raw.trim().match(/^(\d+(?:\.\d+)?)\s*([kKmM])?/);
+        if (text) {
+          var scaled = Number(text[1]) * (text[2] ? (text[2].toLowerCase() === 'm' ? 1000000 : 1000) : 1);
+          if (isFinite(scaled) && scaled > 0) return scaled;
+        }
+      }
+      var number = Number(raw);
       if (isFinite(number) && number > 0) return number;
     }
     return 0;
@@ -684,6 +711,14 @@
     var limit = modelStateNumber([
       full && full.selectedContextWindow,
       selected && selected.selectedContextWindow,
+      // 国际版把当前档位直接挂在选择器/provider props 上（不在 selectedModel 里），
+      // 漏读会让 contextLimit 变成 0，卡片分母只能显示已用 token。
+      source.selectedContextWindow,
+      source.selectedContextLength,
+      source.defaultContextWindow,
+      source.defaultContextLength,
+      full && full.selectedContextLength,
+      selected && selected.selectedContextLength,
       full && full.maxInputTokens,
       selected && selected.maxInputTokens,
       source.contextWindow,

@@ -17,8 +17,9 @@ const MAX_FILES = 20000;
 // 256MB 上限一致，chunked 请求也必须在此中止。
 const MAX_SESSION_UPLOAD_BYTES = 256 * 1024 * 1024;
 // 上传体积是压缩后的 256MB；gzip 解压比可以很高，恶意归档能在解压阶段
-// 写满磁盘。按实际写出的附件字节设一个宽松上限，正常归档不受影响。
-const MAX_DECOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024;
+// 写满磁盘。按实际写出的附件字节设上限：正常归档（含大量附件）远低于 512MB，
+// 超过即中止，不再沿用 2GB 这种接近磁盘容量的宽松值。
+const MAX_DECOMPRESSED_BYTES = 512 * 1024 * 1024;
 
 function sessionUploadTooLargeError(maxBytes) {
   const error = new Error('会话归档超过 ' + Math.round(maxBytes / 1048576) + 'MB 上限');
@@ -179,7 +180,8 @@ async function readSessionTransfer(file, password, staging) {
           if (entry.type !== 'file' || !Number.isSafeInteger(entry.size) || entry.size < 0) throw new Error('会话归档包含无效附件');
           extractedBytes += entry.size;
           if (extractedBytes > MAX_DECOMPRESSED_BYTES) {
-            const error = new Error('会话归档解压后超过 2GB 上限，已中止导入');
+            // 文案必须与实际常量一致：上限调整后仍写死旧数值会误导用户判断归档大小。
+            const error = new Error('会话归档解压后超过 ' + Math.round(MAX_DECOMPRESSED_BYTES / 1048576) + 'MB 上限，已中止导入');
             error.code = 'SESSION_ARCHIVE_TOO_LARGE';
             error.statusCode = 413;
             throw error;
