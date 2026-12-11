@@ -19,7 +19,7 @@ case "$DEB_ARCH" in
     ELF_MACHINE_HEX=b700
     ;;
   *)
-    echo "不支持的 Linux 架构: $DEB_ARCH（仅支持 amd64/arm64）" >&2
+    echo "不支持的 Linux 架构: ${DEB_ARCH}（仅支持 amd64/arm64）" >&2
     exit 2
     ;;
 esac
@@ -157,7 +157,7 @@ build_package() {
   mkdir -p "$doc_dir"
   for license_file in NOTICE LICENSE LICENSE.AGPL-3.0.txt; do
     if [ ! -s "$license_file" ]; then
-      echo "错误：缺少许可文件 $license_file（分发物必须携带）" >&2
+      echo "错误：缺少许可文件 ${license_file}（分发物必须携带）" >&2
       exit 2
     fi
     cp "$license_file" "$doc_dir/$license_file"
@@ -314,8 +314,10 @@ PY
       grep -q "usr/share/doc/$package_name/$license_name$" "$TEMP/manifest-$profile"
     done
     grep -q "usr/share/icons/hicolor/1024x1024/apps/$package_name.png$" "$TEMP/manifest-$profile"
-    dpkg-deb --info "$out" | grep -q './postinst'
-    dpkg-deb --info "$out" | grep -q './postrm'
+    # dpkg-deb --info 的控制文件清单不带 ./ 前缀（与 --contents 不同），
+    # 这里按裸文件名匹配，否则每次打包都会在这里静默退出 1。
+    dpkg-deb --info "$out" | grep -q 'postinst'
+    dpkg-deb --info "$out" | grep -q 'postrm'
     if grep -q '安装失败自主解决提示词\|\.zip$' "$TEMP/manifest-$profile"; then
       echo '发行包包含禁止交付的文件' >&2
       exit 2

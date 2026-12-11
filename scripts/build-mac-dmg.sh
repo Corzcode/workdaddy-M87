@@ -57,7 +57,7 @@ trap 'rm -rf -- "$SHELL_STAGE"' EXIT
 if [ -d "$APP" ]; then
   cp -R "$APP" "$SHELL_STAGE/WorkDaddy.app"
 else
-  echo "==> 未找到预置 $APP，使用 scripts/macos-app-shell 生成应用壳"
+  echo "==> 未找到预置 ${APP}，使用 scripts/macos-app-shell 生成应用壳"
   mkdir -p "$SHELL_STAGE/WorkDaddy.app/Contents/MacOS" "$SHELL_STAGE/WorkDaddy.app/Contents/Resources/scripts"
   cp "$SHELL_TEMPLATE/Info.plist" "$SHELL_STAGE/WorkDaddy.app/Contents/Info.plist"
   cp "$SHELL_TEMPLATE/launcher" "$SHELL_STAGE/WorkDaddy.app/Contents/MacOS/launcher"
@@ -183,7 +183,7 @@ printf '%s\n' "$PROFILE" > "$APP/Contents/Resources/scripts/profile-id.txt"
 # 2.4) 分发合规：NOTICE 的第三方 MIT 归属要求随每份分发物携带。
 for license_file in NOTICE LICENSE LICENSE.AGPL-3.0.txt; do
   if [ ! -s "$license_file" ]; then
-    echo "错误：缺少许可文件 $license_file（分发物必须携带）" >&2
+    echo "错误：缺少许可文件 ${license_file}（分发物必须携带）" >&2
     exit 1
   fi
   cp "$license_file" "$APP/Contents/Resources/$license_file"

@@ -226,7 +226,7 @@ printf '%s\n' "$PROFILE" > "$STAGE/scripts/profile-id.txt"
 #       distributed copy」，便携包与安装包都必须带，不能只放在源码仓库。
 for license_file in NOTICE LICENSE LICENSE.AGPL-3.0.txt; do
   if [ ! -s "$license_file" ]; then
-    echo "错误：缺少许可文件 $license_file（分发物必须携带）" >&2
+    echo "错误：缺少许可文件 ${license_file}（分发物必须携带）" >&2
     exit 2
   fi
   cp "$license_file" "$STAGE/$license_file"

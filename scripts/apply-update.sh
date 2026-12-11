@@ -56,7 +56,7 @@ stop_daemons() {
   while read -r pid; do
     [ -n "$pid" ] || continue
     log "发送 TERM 到 daemon pid=$pid"
-    kill -TERM "$pid" 2>&1 || log "TERM 失败 pid=$pid（可能已退出）"
+    kill -TERM "$pid" 2>&1 || log "TERM 失败 pid=${pid}（可能已退出）"
   done <<EOF
 $pids
 EOF
