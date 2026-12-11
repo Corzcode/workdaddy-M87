@@ -303,7 +303,13 @@ jobs:
         env:
           WORKDADDY_BUILD_ARCH: ${{ matrix.arch }}
           WORKDADDY_BUILD_VERSION: ${{ needs.plan.outputs.version }}
-        run: bash scripts/build-linux-deb.sh
+        run: |
+          set -o pipefail
+          bash scripts/build-linux-deb.sh 2>&1 | tee build-linux.log
+
+      - name: Report Linux build failure
+        if: failure()
+        run: node scripts/ci-annotate-log.js build-linux.log "Linux build failed ${{ matrix.arch }}"
 
       - name: Verify .deb packages
         shell: bash
@@ -355,7 +361,13 @@ jobs:
         env:
           WORKDADDY_BUILD_VERSION: ${{ needs.plan.outputs.version }}
           WORKDADDY_SKIP_FINDER: '1'
-        run: bash scripts/build-mac-dmg.sh
+        run: |
+          set -o pipefail
+          bash scripts/build-mac-dmg.sh 2>&1 | tee build-macos.log
+
+      - name: Report macOS build failure
+        if: failure()
+        run: node scripts/ci-annotate-log.js build-macos.log "macOS build failed"
 
       - name: Verify dmg packages
         shell: bash
@@ -645,8 +657,13 @@ jobs:
             -GitBashPath $bash `
             -PythonPath $python `
             -GoPath $go `
-            -IsccPath $iscc
+            -IsccPath $iscc 2>&1 | Tee-Object -FilePath build-win.log
           if ($LASTEXITCODE -ne 0) { throw "构建失败（退出码 $LASTEXITCODE）" }
+
+      - name: Report Windows build failure
+        if: failure()
+        shell: pwsh
+        run: node scripts/ci-annotate-log.js build-win.log "Windows build failed"
 
       - name: Verify built packages and legacy aliases
         if: steps.plan.outputs.release == 'true'
