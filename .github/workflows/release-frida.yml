@@ -23,18 +23,22 @@ jobs:
             os: windows-latest
             platform: windows
             arch: x64
+            wd_asset: WorkDaddy-CN-Portable-5.2.0.21.zip
           - name: linux-x64
             os: ubuntu-latest
             platform: linux
             arch: x64
+            wd_asset: WorkDaddy-CN_5.2.0.21_amd64.deb
           - name: macos-x64
             os: macos-15-intel
             platform: macos
             arch: x64
+            wd_asset: workdaddy-cn-5.2.0.21.dmg
           - name: macos-arm64
             os: macos-latest
             platform: macos
             arch: arm64
+            wd_asset: workdaddy-cn-5.2.0.21.dmg
 
     steps:
       - name: Checkout
@@ -55,6 +59,58 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: Download WorkDaddy v5.2.0.21 original package
+        shell: bash
+        env:
+          WD_ASSET: ${{ matrix.wd_asset }}
+        run: |
+          set -euo pipefail
+          mkdir -p ci-assets
+          curl -fL --retry 3 --retry-delay 3 -o "ci-assets/$WD_ASSET" \
+            "https://github.com/M87shaonv/workdaddy-M87/releases/download/v5.2.0.21/$WD_ASSET"
+          ls -lh "ci-assets/$WD_ASSET"
+
+      - name: Prepare WorkDaddy runtime (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dst = 'poc-frida-inject\workdaddy-cn-5.2.0.21'
+          if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          Expand-Archive -LiteralPath "ci-assets\${{ matrix.wd_asset }}" -DestinationPath $dst -Force
+          if (-not (Test-Path -LiteralPath (Join-Path $dst 'WorkDaddyLauncher.exe'))) {
+            throw 'WorkDaddy portable 包解压后缺少 WorkDaddyLauncher.exe'
+          }
+
+      - name: Prepare WorkDaddy runtime (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf ci-assets/deb-unpack poc-frida-inject/workdaddy-cn-5.2.0.21
+          mkdir -p ci-assets/deb-unpack poc-frida-inject/workdaddy-cn-5.2.0.21
+          dpkg-deb -x "ci-assets/${{ matrix.wd_asset }}" ci-assets/deb-unpack
+          daemon="$(find ci-assets/deb-unpack -type f -path '*/opt/workdaddy/scripts/daemon.js' -print -quit)"
+          if [ -z "$daemon" ]; then echo 'deb 中未找到 /opt/workdaddy/scripts/daemon.js'; exit 1; fi
+          root="${daemon%/scripts/daemon.js}"
+          cp -a "$root/." poc-frida-inject/workdaddy-cn-5.2.0.21/
+          test -f poc-frida-inject/workdaddy-cn-5.2.0.21/scripts/daemon.js
+          test -x poc-frida-inject/workdaddy-cn-5.2.0.21/scripts/runtime/node/node
+
+      - name: Prepare WorkDaddy runtime (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf ci-assets/dmg-mount poc-frida-inject/workdaddy-cn-5.2.0.21
+          mkdir -p ci-assets/dmg-mount poc-frida-inject/workdaddy-cn-5.2.0.21
+          hdiutil attach -nobrowse -readonly -mountpoint "$PWD/ci-assets/dmg-mount" "ci-assets/${{ matrix.wd_asset }}" >/dev/null
+          trap 'hdiutil detach "$PWD/ci-assets/dmg-mount" >/dev/null 2>&1 || true' EXIT
+          app="$(find ci-assets/dmg-mount -maxdepth 2 -name 'WorkDaddy.app' -print -quit)"
+          if [ -z "$app" ]; then echo 'dmg 中未找到 WorkDaddy.app'; exit 1; fi
+          ditto "$app" "poc-frida-inject/workdaddy-cn-5.2.0.21/WorkDaddy.app"
+          test -f "poc-frida-inject/workdaddy-cn-5.2.0.21/WorkDaddy.app/Contents/Resources/scripts/daemon.js"
 
       - name: Install Frida PoC dependencies
         working-directory: poc-frida-inject

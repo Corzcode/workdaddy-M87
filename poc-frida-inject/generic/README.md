@@ -20,8 +20,9 @@
 
 ## 使用
 
-- **Windows**：双击 `poc-frida-inject\Start-WorkDaddy-Frida.cmd`（默认后台运行，注入成功后可关闭窗口）；停止双击 `poc-frida-inject\Stop-WorkDaddy-Frida.cmd`。
-- **macOS / Linux**：运行 `poc-frida-inject/Start-WorkDaddy-Frida.sh`（macOS 也可双击 `Start-WorkDaddy-Frida.command`，同样默认后台运行）；停止运行 `Stop-WorkDaddy-Frida.sh`（或双击 `Stop-WorkDaddy-Frida.command`）。
+- **GitHub Actions 构建产物**：下载对应的 `WorkDaddy-Frida-<平台>-<架构>.zip`（例如 `WorkDaddy-Frida-windows-x64.zip`），解压后直接运行根目录的 `Start-WorkDaddy-Frida` 脚本即可。压缩包已内置 `workdaddy-cn-5.2.0.21/` 原版运行时（并覆盖了本分支的 `scripts/inject.js` 修复），无需再单独下载 WorkDaddy 5.2.0.21 便携包。
+- **Windows**：双击 `Start-WorkDaddy-Frida.cmd`（默认后台运行，注入成功后可关闭窗口）；停止双击 `Stop-WorkDaddy-Frida.cmd`。
+- **macOS / Linux**：运行解压目录下的 `Start-WorkDaddy-Frida.sh`（macOS 也可双击 `Start-WorkDaddy-Frida.command`，同样默认后台运行）；停止运行 `Stop-WorkDaddy-Frida.sh`（或双击 `Stop-WorkDaddy-Frida.command`）。
 - 停止脚本会结束本项目的 `WorkDaddy-Frida` 与假 CDP 代理（释放 9222），并停止 daemon/watchdog；WorkBuddy 本身保持运行。
 - 如果后台服务已在运行（`/json/list` 就绪），再次运行 Start 会提示无需重复启动；如需重启先 Stop 再 Start。
 - **工作目录与查找范围**：
