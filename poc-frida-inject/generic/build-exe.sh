@@ -21,8 +21,9 @@ if [[ ! -x "$STAGE_NODE_BIN" ]]; then
 fi
 STAGE_NODE_BIN="$(cd "$(dirname "$STAGE_NODE_BIN")" && pwd)/$(basename "$STAGE_NODE_BIN")"
 
-if [[ ! -f "$poc_dir/node_modules/frida/build/frida_binding.node" ]]; then
-  echo "ERROR: 缺少目标平台的 node_modules/frida/build/frida_binding.node；请先在 $poc_dir 执行 npm ci（交叉构建时设置 npm_config_arch=目标架构）" >&2
+FRIDA_BINDING="${FRIDA_BINDING_NODE:-$poc_dir/node_modules/frida/build/frida_binding.node}"
+if [[ ! -f "$FRIDA_BINDING" ]]; then
+  echo "ERROR: 缺少目标平台的 frida_binding.node: $FRIDA_BINDING（可设置 FRIDA_BINDING_NODE，交叉构建时也可先在目标架构/平台预下载）" >&2
   exit 1
 fi
 if ! command -v go >/dev/null 2>&1; then
@@ -52,7 +53,7 @@ chmod 755 "$stage/node/node"
 cp lib/inject.mjs lib/agent_runtime.bundle.js proxy-main.mjs "$stage/lib/"
 cp "$poc_dir/cdp-proxy/cdp-server.mjs" "$poc_dir/cdp-proxy/platform.mjs" "$poc_dir/cdp-proxy/agent_cdp.bundle.js" "$stage/lib/"
 cp "$poc_dir/node_modules/frida/package.json" "$stage/node_modules/frida/package.json"
-cp "$poc_dir/node_modules/frida/build/frida_binding.node" "$stage/node_modules/frida/build/frida_binding.node"
+cp "$FRIDA_BINDING" "$stage/node_modules/frida/build/frida_binding.node"
 cp "$poc_dir/node_modules/frida/build/src/frida.js" "$stage/node_modules/frida/build/src/frida.js"
 for d in bindings minimatch brace-expansion balanced-match file-uri-to-path ws; do
   cp -R "$poc_dir/node_modules/$d" "$stage/node_modules/$d"
@@ -83,4 +84,4 @@ mkdir -p "$here/dist"
 ( cd "$here/go" && CGO_ENABLED=0 GOOS="$TARGET_GOOS" GOARCH="$TARGET_GOARCH" go build -trimpath -ldflags "-s -w" -o "$here/dist/WorkDaddy-Frida" . )
 chmod 755 "$here/dist/WorkDaddy-Frida"
 ls -lh "$here/dist/WorkDaddy-Frida"
-echo "target: ${TARGET_GOOS}/${TARGET_GOARCH}, stage node: ${STAGE_NODE_BIN}"
+echo "target: ${TARGET_GOOS}/${TARGET_GOARCH}, stage node: ${STAGE_NODE_BIN}, frida binding: ${FRIDA_BINDING}"

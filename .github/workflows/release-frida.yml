@@ -24,25 +24,27 @@ jobs:
             platform: windows
             arch: x64
             goarch: amd64
-            npm_arch: x64
+            goos: windows
           - name: linux-x64
             os: ubuntu-latest
             platform: linux
             arch: x64
             goarch: amd64
-            npm_arch: x64
+            goos: linux
+          # macOS artifacts are cross-built on Linux so they never wait for
+          # GitHub-hosted macOS runners (macos-15-intel / macos-latest capacity).
           - name: macos-x64
-            os: macos-15-intel
+            os: ubuntu-latest
             platform: macos
             arch: x64
             goarch: amd64
-            npm_arch: x64
+            goos: darwin
           - name: macos-arm64
-            os: macos-15-intel
+            os: ubuntu-latest
             platform: macos
             arch: arm64
             goarch: arm64
-            npm_arch: arm64
+            goos: darwin
 
     steps:
       - name: Checkout
@@ -65,16 +67,46 @@ jobs:
           python-version: '3.12'
 
       - name: Cache WorkDaddy build toolchain
-        if: runner.os == 'Windows' || runner.os == 'macOS'
+        if: matrix.platform == 'windows'
         uses: actions/cache@v4
         with:
           path: |
             release/.cache
             scripts/node_modules
-          key: frida-wd-runtime-${{ runner.os }}-${{ hashFiles('scripts/build-win-zip.sh', 'scripts/build-mac-dmg.sh') }}
+          key: frida-wd-runtime-${{ runner.os }}-${{ hashFiles('scripts/build-win-zip.sh') }}
+
+      - name: Install Frida PoC dependencies
+        working-directory: poc-frida-inject
+        run: npm ci --no-audit --no-fund
+
+      - name: Prepare macOS cross-build inputs
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch="${{ matrix.arch }}"
+          frida_dir="ci-assets/frida-darwin-${arch}"
+          node_dir="ci-assets/node-darwin-${arch}"
+          rm -rf "$frida_dir" "$node_dir"
+          mkdir -p "$frida_dir" "$node_dir"
+          curl -fL --retry 3 --retry-delay 3 -o "${frida_dir}.tar.gz" \
+            "https://github.com/frida/frida/releases/download/17.32.3/frida-v17.32.3-napi-v8-darwin-${arch}.tar.gz"
+          tar -xzf "${frida_dir}.tar.gz" -C "$frida_dir"
+          binding="$(find "$frida_dir" -name 'frida_binding.node' -print -quit)"
+          test -n "$binding" || { echo 'Frida prebuild 中未找到 frida_binding.node'; exit 1; }
+          if [ "$binding" != "${frida_dir}/frida_binding.node" ]; then
+            cp "$binding" "${frida_dir}/frida_binding.node"
+          fi
+          test -s "${frida_dir}/frida_binding.node"
+          curl -fL --retry 3 --retry-delay 3 -o "${node_dir}.tar.gz" \
+            "https://nodejs.org/dist/v22.23.1/node-v22.23.1-darwin-${arch}.tar.gz"
+          tar -xzf "${node_dir}.tar.gz" -C "$node_dir" --strip-components=1
+          test -f "${node_dir}/bin/node" || { echo "Node darwin-${arch} 包中缺少 bin/node"; exit 1; }
+          chmod 755 "${node_dir}/bin/node"
+          ls -l "${frida_dir}/frida_binding.node" "${node_dir}/bin/node"
 
       - name: Build WorkDaddy v5.2.0.21 runtime (Windows)
-        if: runner.os == 'Windows'
+        if: matrix.platform == 'windows'
         shell: bash
         env:
           WORKDADDY_BUILD_PROFILE: workbuddy-cn
@@ -82,7 +114,7 @@ jobs:
         run: bash scripts/build-win-zip.sh
 
       - name: Build WorkDaddy v5.2.0.21 runtime (Linux)
-        if: runner.os == 'Linux'
+        if: matrix.platform == 'linux'
         shell: bash
         env:
           WORKDADDY_BUILD_PROFILE: cn
@@ -90,17 +122,8 @@ jobs:
           WORKDADDY_BUILD_VERSION: '5.2.0.21'
         run: bash scripts/build-linux-deb.sh
 
-      - name: Build WorkDaddy v5.2.0.21 runtime (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          WORKDADDY_BUILD_PROFILE: workbuddy-cn
-          WORKDADDY_BUILD_VERSION: '5.2.0.21'
-          WORKDADDY_SKIP_FINDER: '1'
-        run: bash scripts/build-mac-dmg.sh
-
-      - name: Prepare WorkDaddy runtime (Windows)
-        if: runner.os == 'Windows'
+      - name: Prepare WorkDaddy v5.2.0.21 runtime (Windows)
+        if: matrix.platform == 'windows'
         shell: pwsh
         run: |
           $zip = 'release\windows\workdaddy-cn-5.2.0.21-win64.zip'
@@ -113,8 +136,8 @@ jobs:
             throw 'WorkDaddy 便携包解压后缺少 WorkDaddyLauncher.exe'
           }
 
-      - name: Prepare WorkDaddy runtime (Linux)
-        if: runner.os == 'Linux'
+      - name: Prepare WorkDaddy v5.2.0.21 runtime (Linux)
+        if: matrix.platform == 'linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -129,30 +152,15 @@ jobs:
           test -f poc-frida-inject/workdaddy-cn-5.2.0.21/scripts/daemon.js
           test -x poc-frida-inject/workdaddy-cn-5.2.0.21/scripts/runtime/node/node
 
-      - name: Prepare WorkDaddy runtime (macOS)
-        if: runner.os == 'macOS'
+      - name: Prepare WorkDaddy v5.2.0.21 runtime (macOS, cross-built on Linux)
+        if: matrix.platform == 'macos'
         shell: bash
-        run: |
-          set -euo pipefail
-          dmg="release/macos/workdaddy-cn-5.2.0.21.dmg"
-          test -f "$dmg" || { echo "找不到构建产物: $dmg"; exit 1; }
-          rm -rf ci-assets/dmg-mount poc-frida-inject/workdaddy-cn-5.2.0.21
-          mkdir -p ci-assets/dmg-mount poc-frida-inject/workdaddy-cn-5.2.0.21
-          hdiutil attach -nobrowse -readonly -mountpoint "$PWD/ci-assets/dmg-mount" "$dmg" >/dev/null
-          trap 'hdiutil detach "$PWD/ci-assets/dmg-mount" >/dev/null 2>&1 || true' EXIT
-          app="$(find ci-assets/dmg-mount -maxdepth 2 -name 'WorkDaddy.app' -print -quit)"
-          if [ -z "$app" ]; then echo 'dmg 中未找到 WorkDaddy.app'; exit 1; fi
-          ditto "$app" "poc-frida-inject/workdaddy-cn-5.2.0.21/WorkDaddy.app"
-          test -f "poc-frida-inject/workdaddy-cn-5.2.0.21/WorkDaddy.app/Contents/Resources/scripts/daemon.js"
-
-      - name: Install Frida PoC dependencies
-        working-directory: poc-frida-inject
         env:
-          npm_config_arch: ${{ matrix.npm_arch }}
-        run: npm ci --no-audit --no-fund
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: bash poc-frida-inject/generic/build-workdaddy-macos-runtime.sh
 
       - name: Build single-file launcher (Windows)
-        if: runner.os == 'Windows'
+        if: matrix.platform == 'windows'
         shell: pwsh
         working-directory: poc-frida-inject
         run: |
@@ -160,17 +168,20 @@ jobs:
           pwsh -NoProfile -ExecutionPolicy Bypass -File generic/build-exe.ps1 -NodeExe $node
 
       - name: Build single-file launcher (macOS/Linux)
-        if: runner.os != 'Windows'
+        if: matrix.platform != 'windows'
         shell: bash
         working-directory: poc-frida-inject
         env:
+          TARGET_GOOS: ${{ matrix.goos }}
           TARGET_GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
-          if [ "${{ matrix.name }}" = "macos-arm64" ]; then
-            export STAGE_NODE_BIN="$PWD/workdaddy-cn-5.2.0.21/WorkDaddy.app/Contents/Resources/scripts/runtime/node-arm64/node"
-            test -x "$STAGE_NODE_BIN" || { echo "缺少 arm64 Node 运行时: $STAGE_NODE_BIN"; exit 1; }
-            file node_modules/frida/build/frida_binding.node || true
+          if [ "${{ matrix.platform }}" = "macos" ]; then
+            repo_root="$(cd .. && pwd)"
+            export STAGE_NODE_BIN="$repo_root/ci-assets/node-darwin-${{ matrix.arch }}/bin/node"
+            export FRIDA_BINDING_NODE="$repo_root/ci-assets/frida-darwin-${{ matrix.arch }}/frida_binding.node"
+            test -x "$STAGE_NODE_BIN" || { echo "缺少 macOS Node 运行时: $STAGE_NODE_BIN"; exit 1; }
+            test -s "$FRIDA_BINDING_NODE" || { echo "缺少 macOS Frida 绑定: $FRIDA_BINDING_NODE"; exit 1; }
           fi
           bash generic/build-exe.sh
 

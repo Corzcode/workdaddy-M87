@@ -67,7 +67,7 @@ def require_file(base, rel, label):
     return path
 
 
-def validate_workdaddy(workdaddy_dir, platform_name):
+def validate_workdaddy(workdaddy_dir, platform_name, arch="x64"):
     if not os.path.isdir(workdaddy_dir):
         raise SystemExit(
             "missing WorkDaddy v5.2.0.21 runtime directory: %s\n"
@@ -75,12 +75,11 @@ def validate_workdaddy(workdaddy_dir, platform_name):
             % (workdaddy_dir, os.path.join(POC_DIR, WD_DIR_NAME))
         )
     if platform_name == "macos":
-        app = "WorkDaddy.app/Contents/Resources"
-        require_file(workdaddy_dir, app + "/scripts/daemon.js", platform_name)
-        require_file(workdaddy_dir, app + "/scripts/inject.js", platform_name)
-        require_file(workdaddy_dir, app + "/scripts/profiles.js", platform_name)
-        require_file(workdaddy_dir, app + "/scripts/runtime/node-arm64/node", platform_name)
-        require_file(workdaddy_dir, app + "/scripts/runtime/node-x64/node", platform_name)
+        # Flat runtime layout assembled on Ubuntu CI (no WorkDaddy.app shell required for Frida flow)
+        require_file(workdaddy_dir, "scripts/daemon.js", platform_name)
+        require_file(workdaddy_dir, "scripts/inject.js", platform_name)
+        require_file(workdaddy_dir, "scripts/profiles.js", platform_name)
+        require_file(workdaddy_dir, "scripts/runtime/node-%s/node" % arch, platform_name)
     elif platform_name == "windows":
         require_file(workdaddy_dir, "WorkDaddyLauncher.exe", platform_name)
         require_file(workdaddy_dir, "scripts/daemon.js", platform_name)
@@ -130,7 +129,7 @@ def main():
         raise SystemExit("built binary looks too small (%d bytes): %s" % (exe_size, exe_src))
 
     workdaddy_dir = os.path.abspath(args.workdaddy_dir)
-    validate_workdaddy(workdaddy_dir, platform_name)
+    validate_workdaddy(workdaddy_dir, platform_name, args.arch)
 
     os.makedirs(args.output_dir, exist_ok=True)
     zip_name = "WorkDaddy-Frida-%s-%s.zip" % (platform_name, args.arch)

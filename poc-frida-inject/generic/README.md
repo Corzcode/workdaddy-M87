@@ -20,7 +20,7 @@
 
 ## 使用
 
-- **GitHub Actions 构建产物**：下载对应的 `WorkDaddy-Frida-<平台>-<架构>.zip`（例如 `WorkDaddy-Frida-windows-x64.zip`），解压后直接运行根目录的 `Start-WorkDaddy-Frida` 脚本即可。压缩包已内置由当前分支源码现场构建的 `workdaddy-cn-5.2.0.21/` 运行时（含本分支修复），无需再单独下载 WorkDaddy 5.2.0.21 便携包。
+- **GitHub Actions 构建产物**：下载对应的 `WorkDaddy-Frida-<平台>-<架构>.zip`（例如 `WorkDaddy-Frida-windows-x64.zip`），解压后直接运行根目录的 `Start-WorkDaddy-Frida` 脚本即可。压缩包已内置由当前分支源码现场构建的 `workdaddy-cn-5.2.0.21/` 运行时（含本分支修复），无需再单独下载 WorkDaddy 5.2.0.21 便携包。macOS x64/arm64 产物在 `ubuntu-latest` 上交叉构建（下载官方 darwin Node 与 Frida prebuild、Go 交叉编译，并按 `profiles.js` 的运行时清单平铺组装 `scripts/`），不依赖 GitHub 托管 macOS runner；包内为平铺结构，不含 `WorkDaddy.app` 壳，Frida 流程直接运行 `scripts/daemon.js`。
 - **Windows**：双击 `Start-WorkDaddy-Frida.cmd`（默认后台运行，注入成功后可关闭窗口）；停止双击 `Stop-WorkDaddy-Frida.cmd`。
 - **macOS / Linux**：运行解压目录下的 `Start-WorkDaddy-Frida.sh`（macOS 也可双击 `Start-WorkDaddy-Frida.command`，同样默认后台运行）；停止运行 `Stop-WorkDaddy-Frida.sh`（或双击 `Stop-WorkDaddy-Frida.command`）。
 - 停止脚本会结束本项目的 `WorkDaddy-Frida` 与假 CDP 代理（释放 9222），并停止 daemon/watchdog；WorkBuddy 本身保持运行。
