@@ -30,6 +30,10 @@ export function createCdpProxy(opts = {}) {
   const agentSrc = opts.agentSrc || fs.readFileSync(agentPath, "utf8");
   const onEvent = typeof opts.onEvent === "function" ? opts.onEvent : null;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Active daemon page WebSockets; the page id changes when WorkBuddy restarts,
+  // so on Frida detach/re-attach the old agent session ids are dead and these
+  // sockets must be closed to force the daemon to reconnect and open a fresh session.
+  const pageSockets = new Set();
 
   const log = (...a) => out(...a);
   const dbg = (...a) => { if (debug) log(...a); };
@@ -136,6 +140,10 @@ export function createCdpProxy(opts = {}) {
           this.session = null;
           this.script = null;
           this.wsBySid.clear();
+          for (const ws of [...pageSockets]) {
+            try { ws.close(1012, "frida bridge disconnected"); } catch {}
+          }
+          pageSockets.clear();
         }
       });
 
@@ -302,6 +310,7 @@ export function createCdpProxy(opts = {}) {
     let sid = null;
     let closed = false;
     let chain = Promise.resolve();
+    pageSockets.add(ws);
 
     const openPromise = (async () => {
       if (!bridge.ready) throw new Error("frida bridge not ready");
@@ -348,6 +357,7 @@ export function createCdpProxy(opts = {}) {
 
     ws.on("close", () => {
       closed = true;
+      pageSockets.delete(ws);
       const finish = async () => {
         let s = sid;
         if (!s) {

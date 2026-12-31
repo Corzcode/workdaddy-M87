@@ -133,6 +133,11 @@ function probeExistingProxy(port) {
   });
 }
 
+function killStaleProxyOwner(port) {
+  const out = ps(`$conn = Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if(-not $conn){ exit 0 }; $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$($conn.OwningProcess)" -ErrorAction SilentlyContinue; if($proc -and $proc.Name -eq 'node.exe' -and ($proc.CommandLine -match 'WorkDaddyFridaRuntime' -or $proc.CommandLine -match 'proxy-main\\.mjs')){ $pp = Get-CimInstance Win32_Process -Filter "ProcessId=$($proc.ParentProcessId)" -ErrorAction SilentlyContinue; if($pp -and $pp.Name -eq 'WorkDaddy-Frida.exe'){ Stop-Process -Id $pp.ProcessId -Force -ErrorAction SilentlyContinue }; Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue; Write-Output ('killed:' + $proc.ProcessId) }`);
+  return out.startsWith("killed:");
+}
+
 // Tail daemon.log from the current end so we can surface CDP connection /
 // injection confirmation lines without dumping the whole log.
 function startDaemonLogWatcher() {
@@ -192,18 +197,27 @@ async function main() {
   if (await probeExistingProxy(port)) {
     const wbNow = getWorkBuddyMain();
     log(`检测到端口 ${port} 上已有 WorkDaddy-Frida 实例在运行` + (wbNow ? `（WorkBuddy PID=${wbNow.pid}）` : "（当前未检测到 WorkBuddy 主进程）"));
-    if (!wbNow) {
-      const launcher = path.join(wdDir, "WorkDaddyLauncher.exe");
-      if (fs.existsSync(launcher)) {
-        log("正在拉起 WorkDaddy / WorkBuddy，已有实例会自动接管（约 1 分钟内生效）...");
-        try {
-          const child = spawn(launcher, [], { cwd: wdDir, detached: true, stdio: "ignore" });
-          child.unref();
-        } catch {}
-      }
+    if (wbNow) {
+      log("已有实例正在管理 WorkBuddy，无需重复启动。");
+      return 0;
     }
-    log("无需重复启动；请保持已有实例窗口开启（如需重启，请先关闭已有实例再运行）。");
-    return 0;
+    // 旧实例仍占着假 CDP 端口但 WorkBuddy 已退出：若直接拉起启动器，launcher 会因
+    // 9222 被占改选 9226 并写 cdp-port.json，daemon 与旧 proxy 都无法接管。先回收旧实例。
+    log("旧实例未能自动恢复，正在清理旧代理进程并重新启动 ...");
+    if (!killStaleProxyOwner(port)) {
+      log(`ERROR: 无法自动结束占用端口 ${port} 的旧实例；请关闭旧的 WorkDaddy-Frida 窗口后重试。`);
+      return 1;
+    }
+    let freed = false;
+    for (let i = 0; i < 30; i++) {
+      await sleep(200);
+      if (!(await probeExistingProxy(port))) { freed = true; break; }
+    }
+    if (!freed) {
+      log(`ERROR: 端口 ${port} 仍被旧实例占用，请手动结束后重试。`);
+      return 1;
+    }
+    log("旧实例已清理，继续启动 ...");
   }
 
   let wb = getWorkBuddyMain();
