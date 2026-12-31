@@ -19,8 +19,6 @@ import zipfile
 from datetime import datetime
 
 POC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-REPO_DIR = os.path.dirname(POC_DIR)
-REPO_SCRIPTS = os.path.join(REPO_DIR, "scripts")
 WD_DIR_NAME = "workdaddy-cn-5.2.0.21"
 
 WINDOWS_FILES = [
@@ -98,7 +96,6 @@ def validate_workdaddy(workdaddy_dir, platform_name):
 
 def add_workdaddy_tree(zf, workdaddy_dir, arc_prefix):
     file_count = 0
-    overlaid = []
     for root, dirs, files in os.walk(workdaddy_dir):
         dirs[:] = sorted(d for d in dirs if d not in (".git", "WorkDaddyFridaRuntime"))
         for name in sorted(files):
@@ -110,26 +107,9 @@ def add_workdaddy_tree(zf, workdaddy_dir, arc_prefix):
                 add_symlink(zf, os.readlink(full), arcname)
                 file_count += 1
                 continue
-
-            source = full
-            parts = rel.split("/")
-            # Overlay the fork's latest top-level scripts/*.js (e.g. the session
-            # open fix for WorkBuddy 5.14.2) onto the upstream v5.2.0.21 package.
-            if len(parts) >= 2 and parts[-2] == "scripts" and name.endswith(".js"):
-                repo_src = os.path.join(REPO_SCRIPTS, name)
-                if os.path.isfile(repo_src):
-                    try:
-                        with open(full, "rb") as a, open(repo_src, "rb") as b:
-                            same = a.read() == b.read()
-                    except OSError:
-                        same = False
-                    if not same:
-                        overlaid.append(rel)
-                    source = repo_src
-
-            add_file(zf, source, arcname, mode_override=st.st_mode)
+            add_file(zf, full, arcname, mode_override=st.st_mode)
             file_count += 1
-    return file_count, overlaid
+    return file_count
 
 
 def main():
@@ -173,7 +153,7 @@ def main():
                 add_file(zf, src, name, mode_override=0o755)
         # Bundled original WorkDaddy v5.2.0.21 runtime at the location expected
         # by Start-WorkDaddy-Frida scripts (<pocDir>/workdaddy-cn-5.2.0.21)
-        wd_files, overlaid = add_workdaddy_tree(zf, workdaddy_dir, WD_DIR_NAME)
+        wd_files = add_workdaddy_tree(zf, workdaddy_dir, WD_DIR_NAME)
         # Docs
         add_file(zf, os.path.join(POC_DIR, "generic", "README.md"), "README.md", mode_override=0o644)
         notes = os.path.join(POC_DIR, "INJECT-NOTES.md")
@@ -181,10 +161,7 @@ def main():
             add_file(zf, notes, "INJECT-NOTES.md", mode_override=0o644)
 
     print("packaged: %s (%d bytes)" % (zip_path, os.path.getsize(zip_path)))
-    print("bundled WorkDaddy runtime: %d files%s" % (
-        wd_files,
-        (" (overlaid fork scripts: %s)" % ", ".join(overlaid)) if overlaid else "",
-    ))
+    print("bundled WorkDaddy runtime: %d files" % wd_files)
     return 0
 
 
