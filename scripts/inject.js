@@ -42814,8 +42814,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // for those versions, with the same five-second readiness budget.
       // 优先点宿主侧栏的会话行按钮：行本身只是 draggable 容器、没有 onClick，
       // 点它什么都不会发生；CodeDaddy Agents 页真正的切换入口是行内的
-      // .agents-conversation-main 按钮。会话主体节点同样带 data-conversation-id，
-      // 点它也不会切换。
+      // .agents-conversation-main 按钮。WorkBuddy 5.14.2 的侧栏改版后，
+      // .conversation-item 外层同样只剩拖拽容器，真正带 onClick 的是内层
+      // role="button" 的 .conversation-agent-card 卡片；会话主体节点同样带
+      // data-conversation-id，点它也不会切换。
       var rowNodes = document.querySelectorAll('.agents-conversation-row[data-conversation-id],.conversation-item[data-conversation-id]');
       var nodes = rowNodes && rowNodes.length ? rowNodes : document.querySelectorAll('[data-conversation-id]');
       for (var i = 0; i < nodes.length; i++) {
@@ -42823,7 +42825,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var clickable = nodes[i];
         if (typeof clickable.querySelector === 'function') {
           var mainBtn = clickable.querySelector('.agents-conversation-main');
-          if (mainBtn) clickable = mainBtn;
+          if (mainBtn) {
+            clickable = mainBtn;
+          } else {
+            var agentCard = clickable.querySelector('.conversation-agent-card[role="button"], .conversation-agent-card, .cb-agent-card[role="button"], [data-conversation-id][role="button"]');
+            if (agentCard) clickable = agentCard;
+          }
         }
         var rect = clickable.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0) {
