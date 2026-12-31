@@ -925,23 +925,53 @@ jobs:
 
       - name: Publish GitHub Release
         if: steps.plan.outputs.release == 'true'
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          tag_name: ${{ steps.plan.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          name: WorkDaddy ${{ steps.plan.outputs.version }}
-          body_path: ${{ steps.notes.outputs.body_path }}
-          generate_release_notes: ${{ steps.notes.outputs.body_path == '' }}
-          fail_on_unmatched_files: true
-          overwrite_files: true
-          files: |
-            release/windows/*-Setup-*.exe
-            release/windows/*-Portable-*.zip
-            release/windows/*-Runtime-*.zip
-            release/linux/*.deb
-            release/macos/*.dmg
-            release/windows/SHA256SUMS.txt
-            release/windows/update-manifest.json
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          BODY_PATH: ${{ steps.notes.outputs.body_path }}
+        run: |
+          # 仓库策略只允许 GitHub 官方 action，发布改用 runner 自带的 gh CLI。
+          # 行为与原 softprops/action-gh-release 对齐：存在 Release 时更新标题/正文并
+          # 覆盖上传同名资产；不存在时创建 Release（缺少正文时生成自动说明）；
+          # 任一资产模式匹配不到文件即失败。
+          $tag = $env:TAG
+          $name = "WorkDaddy $env:VERSION"
+          $assetSpecs = @(
+            @{ Dir = 'release/windows'; Filter = '*-Setup-*.exe' },
+            @{ Dir = 'release/windows'; Filter = '*-Portable-*.zip' },
+            @{ Dir = 'release/windows'; Filter = '*-Runtime-*.zip' },
+            @{ Dir = 'release/linux'; Filter = '*.deb' },
+            @{ Dir = 'release/macos'; Filter = '*.dmg' },
+            @{ Dir = 'release/windows'; Filter = 'SHA256SUMS.txt' },
+            @{ Dir = 'release/windows'; Filter = 'update-manifest.json' }
+          )
+          $files = @()
+          foreach ($spec in $assetSpecs) {
+            $matched = @(Get-ChildItem -LiteralPath $spec.Dir -File -Filter $spec.Filter -ErrorAction SilentlyContinue)
+            if ($matched.Count -eq 0) { throw "未匹配到发布资产: $($spec.Dir)/$($spec.Filter)" }
+            $files += $matched.FullName
+          }
+
+          gh release view $tag --json tagName 2>$null | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          if (-not $exists) {
+            $createArgs = @('release', 'create', $tag, '--target', $env:TARGET_SHA, '--title', $name)
+            if ($env:BODY_PATH) { $createArgs += @('--notes-file', $env:BODY_PATH) }
+            else { $createArgs += '--generate-notes' }
+            $createArgs += $files
+            gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw "创建 Release $tag 失败" }
+          } else {
+            $editArgs = @('release', 'edit', $tag, '--title', $name)
+            if ($env:BODY_PATH) { $editArgs += @('--notes-file', $env:BODY_PATH) }
+            gh @editArgs
+            if ($LASTEXITCODE -ne 0) { throw "更新 Release $tag 失败" }
+            gh release upload $tag @files --clobber
+            if ($LASTEXITCODE -ne 0) { throw "上传 Release $tag 资产失败" }
+          }
 
       - name: Verify published release assets
         if: steps.plan.outputs.release == 'true'
