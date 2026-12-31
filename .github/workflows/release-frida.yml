@@ -196,3 +196,51 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           path: poc-frida-inject/release-poc/WorkDaddy-Frida-${{ matrix.name }}.zip
+
+  publish:
+    name: Publish WorkDaddy-Frida release
+    needs: build-frida
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download built packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: WorkDaddy-Frida-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n "s/^const DAEMON_VERSION = '\([^']*\)';/\1/p" scripts/daemon.js | head -1)"
+          test -n "$version" || { echo 'daemon.js 中找不到 DAEMON_VERSION'; exit 1; }
+          tag="frida-v${version}"
+          title="WorkDaddy-Frida v${version}"
+          for name in windows-x64 linux-x64 macos-x64 macos-arm64; do
+            test -f "dist/WorkDaddy-Frida-${name}.zip" || { echo "缺少构建产物: WorkDaddy-Frida-${name}.zip"; exit 1; }
+          done
+          ls -lh dist
+          body="$(printf '%s\n' \
+            "WorkDaddy-Frida v${version} 自包含发布包（commit ${GITHUB_SHA}）。" \
+            "" \
+            "- windows-x64: WorkDaddy-Frida-windows-x64.zip" \
+            "- linux-x64: WorkDaddy-Frida-linux-x64.zip" \
+            "- macos-x64: WorkDaddy-Frida-macos-x64.zip" \
+            "- macos-arm64: WorkDaddy-Frida-macos-arm64.zip" \
+            "" \
+            "解压后运行 Start-WorkDaddy-Frida 脚本即可。")"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "$title" --notes "$body"
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --title "$title" --notes "$body"
+          fi
+          gh release upload "$tag" dist/WorkDaddy-Frida-*.zip --clobber
+          gh release view "$tag" --json url,assets --jq '{url: .url, assets: [.assets[].name]}'
