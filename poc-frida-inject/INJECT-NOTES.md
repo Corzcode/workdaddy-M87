@@ -47,8 +47,12 @@
 | `agent_inject_gen.mjs` → `agent_inject.bundle.js` | 内嵌 payload 的注入 agent（`npx frida-compile agent_inject_gen.mjs -o agent_inject.bundle.js`） |
 | `run_agent.mjs` / `run_inject_once.mjs` | `node run_agent.mjs <PID> agent_inject.bundle.js`，attach 并加载 agent；`run_inject_once.mjs` 单次注入并按结果返回退出码 |
 | `agent_verify.mjs` / `run_once.mjs` | 注入后读取 DOM 校验挂载状态 |
-| `Start-WorkDaddy-Frida.ps1` / `.cmd` | 一键启动 5.2.0.21 并自动重试注入、校验 |
-| `Stop-WorkDaddy-Frida.ps1` / `.cmd` | 一键停止假 CDP 桥（释放 9222）及项目内 WorkDaddy daemon/watchdog（WorkBuddy 保持运行） |
+| `Start-WorkDaddy-Frida.ps1` / `.cmd` | Windows 一键启动 5.2.0.21 并自动重试注入、校验 |
+| `Stop-WorkDaddy-Frida.ps1` / `.cmd` | Windows 一键停止假 CDP 桥（释放 9222）及项目内 WorkDaddy daemon/watchdog（WorkBuddy 保持运行） |
+| `Start-WorkDaddy-Frida.sh` / `.command` | macOS / Linux 一键启动（`.command` 供 macOS 双击） |
+| `Stop-WorkDaddy-Frida.sh` / `.command` | macOS / Linux 一键停止假 CDP 桥及 WorkDaddy daemon/watchdog |
+| `generic/build-exe.sh` | macOS / Linux 构建单文件 `dist/WorkDaddy-Frida`（Go + 内置 Node/frida 绑定） |
+| `cdp-proxy/platform.mjs` | 跨平台公共层：数据目录、进程/端口发现、启动 WorkDaddy/WorkBuddy |
 
 ## 复现步骤
 

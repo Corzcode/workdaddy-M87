@@ -10,9 +10,9 @@ import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
 import { fileURLToPath } from "node:url";
-import { execFileSync } from "node:child_process";
 import frida from "frida";
 import { WebSocketServer } from "ws";
+import { findWorkBuddyPid } from "./platform.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOST = "127.0.0.1";
@@ -52,16 +52,7 @@ export function createCdpProxy(opts = {}) {
 
     findMainPid() {
       try {
-        const raw = execFileSync(
-          "powershell.exe",
-          [
-            "-NoProfile",
-            "-Command",
-            "$p = @(Get-CimInstance Win32_Process -Filter \"Name='WorkBuddy-app.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -notmatch '--type=' })[0]; if($p){ Write-Output $p.ProcessId }",
-          ],
-          { encoding: "utf8", timeout: 5000, windowsHide: true }
-        ).trim();
-        const n = Number(raw);
+        const n = Number(findWorkBuddyPid());
         return Number.isFinite(n) && n > 0 ? n : 0;
       } catch {
         return 0;

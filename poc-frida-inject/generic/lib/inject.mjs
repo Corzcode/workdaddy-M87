@@ -5,119 +5,21 @@
 // Runtime.evaluate returns {"ok":true} -> print DOM verification.
 import fs from "node:fs";
 import path from "node:path";
-import net from "node:net";
-import os from "node:os";
 import { createRequire } from "node:module";
-import { execFileSync, spawn } from "node:child_process";
 import frida from "frida";
+import {
+  dataDir,
+  ensureWorkDaddyStarted,
+  findWorkBuddyInstallRoot,
+  findWorkDaddyDir,
+  getWorkBuddyMain,
+} from "./platform.mjs";
 
-const EXPECTED_VERSION = "5.2.0.21";
 const PROFILE_ID = "workbuddy-cn";
 const MAX_ATTEMPTS = 120;
 
 function log(s = "") { process.stdout.write(s + "\n"); }
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
-
-function ps(script) {
-  try {
-    return execFileSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script], {
-      encoding: "utf8", windowsHide: true, timeout: 20000
-    }).trim();
-  } catch { return ""; }
-}
-
-function readJson(p) { try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return null; } }
-
-function daemonVersionOf(wdDir) {
-  try {
-    const s = fs.readFileSync(path.join(wdDir, "scripts", "daemon.js"), "utf8");
-    const m = /const DAEMON_VERSION\s*=\s*'([^']+)'/.exec(s);
-    return m ? m[1] : null;
-  } catch { return null; }
-}
-
-function validateWorkDaddyDir(dir) {
-  if (!dir) return null;
-  try {
-    if (!fs.existsSync(path.join(dir, "scripts", "daemon.js"))) return null;
-    if (!fs.existsSync(path.join(dir, "scripts", "inject.js"))) return null;
-    if (!fs.existsSync(path.join(dir, "scripts", "profiles.js"))) return null;
-    return dir;
-  } catch { return null; }
-}
-
-function getRunningWorkDaddyDirs() {
-  const dirs = [];
-  const out = ps(`Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'WorkDaddy' } | ForEach-Object { $_.CommandLine }`);
-  for (const line of out.split(/\r?\n/)) {
-    const m = /([A-Za-z]:\\[^"]*?)\\scripts\\(?:daemon|watchdog)\.js/i.exec(line);
-    if (m && !dirs.includes(m[1])) dirs.push(m[1]);
-  }
-  return dirs;
-}
-
-function candidateWorkDaddyDirs() {
-  // Project-local only: never scan or touch WorkDaddy installs elsewhere on
-  // the machine unless the user explicitly passes --workdaddy / env override.
-  const out = [];
-  const argIdx = process.argv.indexOf("--workdaddy");
-  if (argIdx >= 0 && process.argv[argIdx + 1]) out.push(process.argv[argIdx + 1]);
-  if (process.env.WBS_WORKDADDY_DIR) out.push(process.env.WBS_WORKDADDY_DIR);
-
-  const scriptDir = path.dirname(process.argv[1] || process.execPath);
-  const exeDir = process.env.WBS_EXE_DIR || scriptDir;
-  const roots = [
-    scriptDir,
-    exeDir,
-    path.join(exeDir, ".."),
-    path.join(exeDir, "..", ".."),
-    path.join(exeDir, "..", "..", ".."),
-    path.join(scriptDir, ".."),
-    path.join(scriptDir, "..", ".."),
-  ];
-  const names = ["workdaddy-cn-5.2.0.21", "WorkDaddy-5.2.0.21", "WorkDaddy"];
-  for (const root of roots) {
-    for (const name of names) out.push(path.join(root, name));
-  }
-  return [...new Set(out.map(p => path.normalize(p)))];
-}
-
-function findWorkDaddyDir() {
-  let mismatch = null;
-  for (const cand of candidateWorkDaddyDirs()) {
-    const ok = validateWorkDaddyDir(cand);
-    if (!ok) continue;
-    const ver = daemonVersionOf(ok);
-    if (ver === EXPECTED_VERSION) return { dir: ok, version: ver };
-    mismatch = { dir: ok, version: ver };
-  }
-  return mismatch ? { error: `检测到 WorkDaddy ${mismatch.version || "未知版本"}（${mismatch.dir}），本工具只适配 v${EXPECTED_VERSION}` } : { error: "未找到 WorkDaddy v5.2.0.21 安装目录（可用 --workdaddy <目录> 或环境变量 WBS_WORKDADDY_DIR 指定）" };
-}
-
-function getWorkBuddyMain() {
-  const out = ps(`$p = @(Get-CimInstance Win32_Process -Filter "Name='WorkBuddy-app.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -notmatch '--type=' })[0]; if($p){ @{pid=[int]$p.ProcessId; path=[string]$p.ExecutablePath} | ConvertTo-Json -Compress }`);
-  if (!out) return null;
-  const j = readJsonText(out);
-  if (j && j.pid) return { pid: j.pid, path: j.path || "" };
-  return null;
-}
-
-function readJsonText(s) { try { return JSON.parse(s); } catch { return null; } }
-
-function dataDir() { return path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "WorkDaddy"); }
-function daemonPort() { const j = readJson(path.join(dataDir(), "ui-port.json")); return j && j.port ? Number(j.port) : 47832; }
-
-function tcpOpen(port) {
-  return new Promise(resolve => {
-    const s = net.connect({ port, host: "127.0.0.1" });
-    const done = v => { try { s.destroy(); } catch {} resolve(v); };
-    s.setTimeout(800);
-    s.once("connect", () => done(true));
-    s.once("timeout", () => done(false));
-    s.once("error", () => done(false));
-  });
-}
-
 function injectionTargetConfig(profile) {
   const domains = { "workbuddy-cn": ["workbuddy.cn"], "workbuddy-ai": ["workbuddy.ai"], "codebuddy-cn": ["codebuddy.cn"], "codebuddy-intl": ["codebuddy.ai"] };
   const allowedOrigins = profile.customTarget ? [profile.apiHost] : (domains[profile.id] || []).flatMap(d => ["https://" + d, "https://www." + d, "https://accounts." + d]);
@@ -245,32 +147,18 @@ async function main() {
   const wdDir = found.dir;
   log(`WorkDaddy: ${wdDir} (v${found.version})`);
 
-  let wb = getWorkBuddyMain();
-  let running = !!wb && await tcpOpen(daemonPort());
-  if (running) {
-    log(`[1/3] 已在运行: WorkBuddy PID=${wb.pid}, daemon 端口=${daemonPort()} —— 跳过启动`);
-  } else {
-    log("[1/3] 启动 WorkDaddyLauncher.exe ...");
-    const launcher = path.join(wdDir, "WorkDaddyLauncher.exe");
-    if (!fs.existsSync(launcher)) { log("ERROR: 找不到 " + launcher); return 1; }
-    const child = spawn(launcher, [], { cwd: wdDir, detached: true, stdio: "ignore" });
-    child.unref();
-    const deadline = Date.now() + 90000;
-    while (Date.now() < deadline) {
-      await sleep(800);
-      wb = getWorkBuddyMain();
-      if (wb && await tcpOpen(daemonPort())) { running = true; break; }
-    }
-    if (!running) {
-      log("ERROR: 等待超时（WorkBuddy 主进程或 daemon 端口未就绪；若 WorkDaddyLauncher 卡住，先结束它再重试）");
-      return 1;
-    }
-    log(`      已启动: WorkBuddy PID=${wb.pid}, daemon 端口=${daemonPort()}`);
-    await sleep(3000);
+  let started;
+  try {
+    started = await ensureWorkDaddyStarted(wdDir, { log, cdpPort: Number(process.env.CDP_PROXY_PORT || 9222) });
+  } catch (e) {
+    started = { ok: false, error: String((e && e.message) || e) };
   }
+  if (!started || !started.ok) { log("ERROR: " + ((started && started.error) || "启动失败")); return 1; }
+  const wb = getWorkBuddyMain();
+  if (!wb) { log("ERROR: WorkBuddy 主进程未检测到"); return 1; }
 
   // ---- Step 2: build payload + retry injection ----
-  const installRoot = wb.path ? path.dirname(wb.path) : "";
+  const installRoot = findWorkBuddyInstallRoot(wb);
   if (!installRoot || !fs.existsSync(path.join(installRoot, "resources", "app.asar"))) {
     log("ERROR: 无法确定 WorkBuddy 安装目录（" + (wb.path || "无路径") + "）");
     return 1;

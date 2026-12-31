@@ -38,7 +38,7 @@ if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path "$stage\node", "$stage\lib", "$stage\node_modules\frida\build\src" | Out-Null
 Copy-Item $NodeExe "$stage\node\node.exe" -Force
 Copy-Item "lib\inject.mjs", "lib\agent_runtime.bundle.js", "proxy-main.mjs" "$stage\lib\" -Force
-Copy-Item "..\cdp-proxy\cdp-server.mjs", "..\cdp-proxy\agent_cdp.bundle.js" "$stage\lib\" -Force
+Copy-Item "..\cdp-proxy\cdp-server.mjs", "..\cdp-proxy\platform.mjs", "..\cdp-proxy\agent_cdp.bundle.js" "$stage\lib\" -Force
 Copy-Item "..\node_modules\frida\package.json" "$stage\node_modules\frida\package.json" -Force
 Copy-Item "..\node_modules\frida\build\frida_binding.node" "$stage\node_modules\frida\build\frida_binding.node" -Force
 Copy-Item "..\node_modules\frida\build\src\frida.js" "$stage\node_modules\frida\build\src\frida.js" -Force

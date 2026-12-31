@@ -11,23 +11,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
-	"syscall"
 )
 
 //go:embed app.zip
 var appZip []byte
-
-func setConsoleUTF8() {
-	k32 := syscall.NewLazyDLL("kernel32.dll")
-	_ = k32.NewProc("SetConsoleOutputCP").Find()
-	if p := k32.NewProc("SetConsoleOutputCP"); p.Find() == nil {
-		p.Call(65001)
-	}
-	if p := k32.NewProc("SetConsoleCP"); p.Find() == nil {
-		p.Call(65001)
-	}
-}
 
 func extractZip(data []byte, dst string) error {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
@@ -66,6 +55,11 @@ func extractZip(data []byte, dst string) error {
 		if cpErr != nil {
 			return cpErr
 		}
+		// Zip entries created on another OS may lack Unix mode bits; directories
+		// and the node binary are normalised explicitly by the caller.
+		if mode := f.Mode().Perm(); runtime.GOOS != "windows" && mode != 0 {
+			_ = os.Chmod(target, mode)
+		}
 	}
 	return nil
 }
@@ -90,24 +84,51 @@ func chooseRuntimeBase(exeDir string, override string) (string, error) {
 	if v := os.Getenv("WORKDADDY_FRIDA_RUNTIME_DIR"); v != "" {
 		return v, nil
 	}
-	exeDrive := strings.ToUpper(filepath.VolumeName(exeDir))
-	if exeDrive != "" && exeDrive != "C:" {
-		cand := filepath.Join(exeDir, "WorkDaddyFridaRuntime")
+	if runtime.GOOS == "windows" {
+		exeDrive := strings.ToUpper(filepath.VolumeName(exeDir))
+		if exeDrive != "" && exeDrive != "C:" {
+			cand := filepath.Join(exeDir, "WorkDaddyFridaRuntime")
+			if writableDir(cand) {
+				return cand, nil
+			}
+		}
+		for c := byte('D'); c <= byte('Z'); c++ {
+			root := string(c) + ":\\"
+			if _, err := os.Stat(root); err != nil {
+				continue
+			}
+			cand := filepath.Join(root, "WorkDaddyFridaRuntime")
+			if writableDir(cand) {
+				return cand, nil
+			}
+		}
+		return "", fmt.Errorf("未找到可用的非 C 盘解压目录；请用 --runtime-dir <目录> 或环境变量 WORKDADDY_FRIDA_RUNTIME_DIR 指定")
+	}
+	// macOS / Linux: keep the unpacked runtime beside the executable when that
+	// directory is writable; otherwise fall back to the user's cache/data dir.
+	if cand := filepath.Join(exeDir, "WorkDaddyFridaRuntime"); writableDir(cand) {
+		return cand, nil
+	}
+	home, err := os.UserHomeDir()
+	if err == nil && home != "" {
+		var cand string
+		if runtime.GOOS == "darwin" {
+			cand = filepath.Join(home, "Library", "Application Support", "WorkDaddyFridaRuntime")
+		} else if cache, e := os.UserCacheDir(); e == nil && cache != "" {
+			cand = filepath.Join(cache, "WorkDaddyFridaRuntime")
+		} else {
+			cand = filepath.Join(home, ".cache", "WorkDaddyFridaRuntime")
+		}
 		if writableDir(cand) {
 			return cand, nil
 		}
 	}
-	for c := byte('D'); c <= byte('Z'); c++ {
-		root := string(c) + ":\\"
-		if _, err := os.Stat(root); err != nil {
-			continue
-		}
-		cand := filepath.Join(root, "WorkDaddyFridaRuntime")
-		if writableDir(cand) {
+	if cache, e := os.UserCacheDir(); e == nil && cache != "" {
+		if cand := filepath.Join(cache, "WorkDaddyFridaRuntime"); writableDir(cand) {
 			return cand, nil
 		}
 	}
-	return "", fmt.Errorf("未找到可用的非 C 盘解压目录；请用 --runtime-dir <目录> 或环境变量 WORKDADDY_FRIDA_RUNTIME_DIR 指定")
+	return "", fmt.Errorf("未找到可写的运行目录；请用 --runtime-dir <目录> 或环境变量 WORKDADDY_FRIDA_RUNTIME_DIR 指定")
 }
 
 func main() {
@@ -188,12 +209,19 @@ func main() {
 		}
 	}
 
-	nodeExe := filepath.Join(dir, "node", "node.exe")
+	nodeName := "node"
+	if runtime.GOOS == "windows" {
+		nodeName = "node.exe"
+	}
+	nodeExe := filepath.Join(dir, "node", nodeName)
 	script := filepath.Join(dir, "lib", scriptName)
 	if _, err := os.Stat(nodeExe); err != nil {
 		fmt.Println("缺少内置 Node 运行时:", err)
 		pause()
 		os.Exit(1)
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(nodeExe, 0o755)
 	}
 
 	fmt.Println("运行目录:", dir)
