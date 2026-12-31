@@ -23,18 +23,26 @@ jobs:
             os: windows-latest
             platform: windows
             arch: x64
+            goarch: amd64
+            npm_arch: x64
           - name: linux-x64
             os: ubuntu-latest
             platform: linux
             arch: x64
+            goarch: amd64
+            npm_arch: x64
           - name: macos-x64
             os: macos-15-intel
             platform: macos
             arch: x64
+            goarch: amd64
+            npm_arch: x64
           - name: macos-arm64
-            os: macos-latest
+            os: macos-15-intel
             platform: macos
             arch: arm64
+            goarch: arm64
+            npm_arch: arm64
 
     steps:
       - name: Checkout
@@ -139,6 +147,8 @@ jobs:
 
       - name: Install Frida PoC dependencies
         working-directory: poc-frida-inject
+        env:
+          npm_config_arch: ${{ matrix.npm_arch }}
         run: npm ci --no-audit --no-fund
 
       - name: Build single-file launcher (Windows)
@@ -153,8 +163,15 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         working-directory: poc-frida-inject
+        env:
+          TARGET_GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
+          if [ "${{ matrix.name }}" = "macos-arm64" ]; then
+            export STAGE_NODE_BIN="$PWD/workdaddy-cn-5.2.0.21/WorkDaddy.app/Contents/Resources/scripts/runtime/node-arm64/node"
+            test -x "$STAGE_NODE_BIN" || { echo "缺少 arm64 Node 运行时: $STAGE_NODE_BIN"; exit 1; }
+            file node_modules/frida/build/frida_binding.node || true
+          fi
           bash generic/build-exe.sh
 
       - name: Package release zip

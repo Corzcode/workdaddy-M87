@@ -14,15 +14,23 @@ if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then
   exit 1
 fi
 NODE_BIN="$(cd "$(dirname "$NODE_BIN")" && pwd)/$(basename "$NODE_BIN")"
+STAGE_NODE_BIN="${STAGE_NODE_BIN:-$NODE_BIN}"
+if [[ ! -x "$STAGE_NODE_BIN" ]]; then
+  echo "ERROR: STAGE_NODE_BIN 不可执行: $STAGE_NODE_BIN" >&2
+  exit 1
+fi
+STAGE_NODE_BIN="$(cd "$(dirname "$STAGE_NODE_BIN")" && pwd)/$(basename "$STAGE_NODE_BIN")"
 
 if [[ ! -f "$poc_dir/node_modules/frida/build/frida_binding.node" ]]; then
-  echo "ERROR: 缺少当前平台的 node_modules/frida/build/frida_binding.node；请先在 $poc_dir 执行 npm ci" >&2
+  echo "ERROR: 缺少目标平台的 node_modules/frida/build/frida_binding.node；请先在 $poc_dir 执行 npm ci（交叉构建时设置 npm_config_arch=目标架构）" >&2
   exit 1
 fi
 if ! command -v go >/dev/null 2>&1; then
   echo "ERROR: 找不到 go 工具链" >&2
   exit 1
 fi
+TARGET_GOOS="${TARGET_GOOS:-$(go env GOOS)}"
+TARGET_GOARCH="${TARGET_GOARCH:-$(go env GOARCH)}"
 
 compile_agent() {
   local src="$1" dst="$2"
@@ -39,7 +47,7 @@ compile_agent "cdp-proxy/agent_cdp.mjs" "cdp-proxy/agent_cdp.bundle.js"
 stage="$here/stage"
 rm -rf "$stage"
 mkdir -p "$stage/node" "$stage/lib" "$stage/node_modules/frida/build/src"
-cp "$NODE_BIN" "$stage/node/node"
+cp "$STAGE_NODE_BIN" "$stage/node/node"
 chmod 755 "$stage/node/node"
 cp lib/inject.mjs lib/agent_runtime.bundle.js proxy-main.mjs "$stage/lib/"
 cp "$poc_dir/cdp-proxy/cdp-server.mjs" "$poc_dir/cdp-proxy/platform.mjs" "$poc_dir/cdp-proxy/agent_cdp.bundle.js" "$stage/lib/"
@@ -70,8 +78,9 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
 PY
 fi
 
-# 4) build single executable for the current platform
+# 4) build single executable for the target platform (native or cross GOARCH)
 mkdir -p "$here/dist"
-( cd "$here/go" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$here/dist/WorkDaddy-Frida" . )
+( cd "$here/go" && CGO_ENABLED=0 GOOS="$TARGET_GOOS" GOARCH="$TARGET_GOARCH" go build -trimpath -ldflags "-s -w" -o "$here/dist/WorkDaddy-Frida" . )
 chmod 755 "$here/dist/WorkDaddy-Frida"
 ls -lh "$here/dist/WorkDaddy-Frida"
+echo "target: ${TARGET_GOOS}/${TARGET_GOARCH}, stage node: ${STAGE_NODE_BIN}"
