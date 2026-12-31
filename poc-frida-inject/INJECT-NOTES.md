@@ -48,6 +48,7 @@
 | `run_agent.mjs` / `run_inject_once.mjs` | `node run_agent.mjs <PID> agent_inject.bundle.js`，attach 并加载 agent；`run_inject_once.mjs` 单次注入并按结果返回退出码 |
 | `agent_verify.mjs` / `run_once.mjs` | 注入后读取 DOM 校验挂载状态 |
 | `Start-WorkDaddy-Frida.ps1` / `.cmd` | 一键启动 5.2.0.21 并自动重试注入、校验 |
+| `Stop-WorkDaddy-Frida.ps1` / `.cmd` | 一键停止假 CDP 桥（释放 9222）及项目内 WorkDaddy daemon/watchdog（WorkBuddy 保持运行） |
 
 ## 复现步骤
 

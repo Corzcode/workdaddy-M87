@@ -19,6 +19,7 @@
 ## 使用
 
 - 直接双击 `poc-frida-inject\Start-WorkDaddy-Frida.cmd`（或 `generic\dist\WorkDaddy-Frida.exe`）。
+- 停止：双击 `poc-frida-inject\Stop-WorkDaddy-Frida.cmd`，会结束本项目 `WorkDaddy-Frida.exe` 与假 CDP 代理（释放 9222），并调用项目内 `WorkDaddyLauncher.exe --stop-lifecycle` 停止 daemon/watchdog；WorkBuddy 本身保持运行。
 - **项目内自包含**：WorkDaddy v5.2.0.21 便携版存放在 `poc-frida-inject\workdaddy-cn-5.2.0.21\`（来自 `WorkDaddy-CN-Portable-5.2.0.21.zip` 解压）。启动脚本会自动把 `--workdaddy <该目录>` 传给 exe；exe 只在该项目目录及相对路径内查找 WorkDaddy，不会扫描/调用机器上其它位置的 WorkDaddy 安装。
 - 可选参数：
   - `--port 9222` 指定假 CDP 端口（默认 9222）
