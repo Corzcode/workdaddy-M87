@@ -11,6 +11,7 @@
   "license": "ISC",
   "dependencies": {
     "frida-compile": "^19.1.0",
-    "frida-electron-bridge": "^1.0.3"
+    "frida-electron-bridge": "^1.0.3",
+    "ws": "^8.21.3"
   }
 }
