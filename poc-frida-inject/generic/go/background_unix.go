@@ -9,6 +9,8 @@ import (
 	"syscall"
 )
 
+func applyChildNoWindow(cmd *exec.Cmd) {}
+
 func spawnBackground(exe string, args []string, env []string, logFile string) (int, error) {
 	if err := os.MkdirAll(filepath.Dir(logFile), 0o755); err != nil {
 		return 0, err

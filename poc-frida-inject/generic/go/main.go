@@ -306,6 +306,9 @@ func main() {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Env = append(os.Environ(), "WBS_EXE_DIR="+exeDir)
+	if os.Getenv("WORKDADDY_FRIDA_BG_CHILD") == "1" {
+		applyChildNoWindow(cmd)
+	}
 
 	code := 0
 	if err := cmd.Run(); err != nil {

@@ -12,7 +12,18 @@ import (
 const (
 	createDetachedProcess = 0x00000008
 	createNewProcessGroup = 0x00000200
+	createNoWindow        = 0x08000000
 )
+
+// applyChildNoWindow prevents the embedded node.exe (a console-subsystem
+// binary) from allocating its own visible console window when the Go wrapper
+// itself is running detached without a console.
+func applyChildNoWindow(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindow,
+	}
+}
 
 func spawnBackground(exe string, args []string, env []string, logFile string) (int, error) {
 	if err := os.MkdirAll(filepath.Dir(logFile), 0o755); err != nil {
