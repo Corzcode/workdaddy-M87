@@ -1,0 +1,28 @@
+# 第三方依赖 / 可重新下载的运行时（npm install、便携包解压、构建暂存）
+node_modules/
+workdaddy-cn-5.2.0.21/
+generic/stage/
+payload/
+
+# 本地构建产物
+generic/dist/
+generic/go/app.zip
+*.exe
+*.zip
+*.log
+*.png
+*.bundle.js
+/agent_inject_gen.mjs
+
+# 一次性逆向/探测脚本与旧直连注入实验脚本：只留在本地参考，不纳入版本控制
+/probe_*
+/inspect_*
+/trace_*
+/agent*.mjs
+/build_payload.mjs
+/run_*.mjs
+/run_*.py
+
+# 项目文档（根仓库默认忽略 *.md，这里显式保留 PoC 说明）
+!INJECT-NOTES.md
+!generic/README.md

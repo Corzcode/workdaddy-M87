@@ -1,0 +1,234 @@
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+)
+
+//go:embed app.zip
+var appZip []byte
+
+func setConsoleUTF8() {
+	k32 := syscall.NewLazyDLL("kernel32.dll")
+	_ = k32.NewProc("SetConsoleOutputCP").Find()
+	if p := k32.NewProc("SetConsoleOutputCP"); p.Find() == nil {
+		p.Call(65001)
+	}
+	if p := k32.NewProc("SetConsoleCP"); p.Find() == nil {
+		p.Call(65001)
+	}
+}
+
+func extractZip(data []byte, dst string) error {
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return err
+	}
+	cleanDst := filepath.Clean(dst)
+	for _, f := range zr.File {
+		name := filepath.FromSlash(f.Name)
+		target := filepath.Join(cleanDst, name)
+		rel, err := filepath.Rel(cleanDst, target)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			return fmt.Errorf("非法压缩包路径: %s", f.Name)
+		}
+		if f.FileInfo().IsDir() {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+		if err != nil {
+			rc.Close()
+			return err
+		}
+		_, cpErr := io.Copy(out, rc)
+		out.Close()
+		rc.Close()
+		if cpErr != nil {
+			return cpErr
+		}
+	}
+	return nil
+}
+
+func writableDir(p string) bool {
+	probe := filepath.Join(p, ".probe")
+	if err := os.MkdirAll(probe, 0o755); err != nil {
+		return false
+	}
+	_ = os.Remove(probe)
+	return true
+}
+
+// chooseRuntimeBase picks the extraction root. It never defaults to C: —
+// first choice is next to the exe (when the exe itself is not on C:), then
+// the first writable non-C drive; an explicit --runtime-dir / env override
+// wins over everything.
+func chooseRuntimeBase(exeDir string, override string) (string, error) {
+	if override != "" {
+		return override, nil
+	}
+	if v := os.Getenv("WORKDADDY_FRIDA_RUNTIME_DIR"); v != "" {
+		return v, nil
+	}
+	exeDrive := strings.ToUpper(filepath.VolumeName(exeDir))
+	if exeDrive != "" && exeDrive != "C:" {
+		cand := filepath.Join(exeDir, "WorkDaddyFridaRuntime")
+		if writableDir(cand) {
+			return cand, nil
+		}
+	}
+	for c := byte('D'); c <= byte('Z'); c++ {
+		root := string(c) + ":\\"
+		if _, err := os.Stat(root); err != nil {
+			continue
+		}
+		cand := filepath.Join(root, "WorkDaddyFridaRuntime")
+		if writableDir(cand) {
+			return cand, nil
+		}
+	}
+	return "", fmt.Errorf("未找到可用的非 C 盘解压目录；请用 --runtime-dir <目录> 或环境变量 WORKDADDY_FRIDA_RUNTIME_DIR 指定")
+}
+
+func main() {
+	setConsoleUTF8()
+
+	exePath, _ := os.Executable()
+	exeDir := filepath.Dir(exePath)
+
+	// Parse launcher-only flags; forward the rest to the Node script.
+	runtimeOverride := ""
+	scriptName := "proxy-main.mjs"
+	passArgs := make([]string, 0, len(os.Args)-1)
+	allArgs := os.Args[1:]
+	for i := 0; i < len(allArgs); i++ {
+		a := allArgs[i]
+		if a == "--inject-only" {
+			scriptName = "inject.mjs"
+			continue
+		}
+		if a == "--runtime-dir" {
+			if i+1 < len(allArgs) {
+				runtimeOverride = allArgs[i+1]
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "--runtime-dir=") {
+			runtimeOverride = strings.TrimPrefix(a, "--runtime-dir=")
+			continue
+		}
+		passArgs = append(passArgs, a)
+	}
+
+	base, err := chooseRuntimeBase(exeDir, runtimeOverride)
+	if err != nil {
+		fmt.Println("运行目录选择失败:", err)
+		pause()
+		os.Exit(1)
+	}
+
+	sum := sha256.Sum256(appZip)
+	tag := hex.EncodeToString(sum[:4])
+	dir := filepath.Join(base, "app-"+tag)
+	marker := filepath.Join(dir, ".ok")
+
+	if _, err := os.Stat(marker); err != nil {
+		tmp := dir + ".tmp"
+		_ = os.RemoveAll(tmp)
+		if err := os.MkdirAll(tmp, 0o755); err != nil {
+			fmt.Println("创建目录失败:", err)
+			pause()
+			os.Exit(1)
+		}
+		if err := extractZip(appZip, tmp); err != nil {
+			fmt.Println("解包失败:", err)
+			pause()
+			os.Exit(1)
+		}
+		if err := os.WriteFile(filepath.Join(tmp, ".ok"), []byte(tag), 0o644); err != nil {
+			fmt.Println("写入标记失败:", err)
+			pause()
+			os.Exit(1)
+		}
+		_ = os.RemoveAll(dir)
+		if err := os.Rename(tmp, dir); err != nil {
+			fmt.Println("准备运行目录失败:", err)
+			pause()
+			os.Exit(1)
+		}
+		// 清理其它旧版本的解包目录（尽力而为）
+		if entries, err := os.ReadDir(base); err == nil {
+			for _, e := range entries {
+				n := e.Name()
+				if e.IsDir() && strings.HasPrefix(n, "app-") && n != "app-"+tag {
+					_ = os.RemoveAll(filepath.Join(base, n))
+				}
+			}
+		}
+	}
+
+	nodeExe := filepath.Join(dir, "node", "node.exe")
+	script := filepath.Join(dir, "lib", scriptName)
+	if _, err := os.Stat(nodeExe); err != nil {
+		fmt.Println("缺少内置 Node 运行时:", err)
+		pause()
+		os.Exit(1)
+	}
+
+	fmt.Println("运行目录:", dir)
+
+	cmdArgs := append([]string{script}, passArgs...)
+	cmd := exec.Command(nodeExe, cmdArgs...)
+	cmd.Dir = dir
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Env = append(os.Environ(), "WBS_EXE_DIR="+exeDir)
+
+	code := 0
+	if err := cmd.Run(); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		} else {
+			fmt.Println("启动失败:", err)
+			code = 1
+		}
+	} else {
+		code = 0
+	}
+	pause()
+	if code != 0 {
+		os.Exit(code)
+	}
+}
+
+func pause() {
+	fi, err := os.Stdin.Stat()
+	if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+		return
+	}
+	fmt.Print("\n按回车键退出...")
+	var b [1]byte
+	_, _ = os.Stdin.Read(b[:])
+}
