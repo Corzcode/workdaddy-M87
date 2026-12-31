@@ -67,7 +67,7 @@ function startDaemonLogWatcher() {
         if (/\[cdp\] 已连接/.test(line)) {
           log("  ✅ daemon 已通过假 CDP 连上 WorkBuddy，开始注入面板 ...");
         }
-        if (/\[cdp\] 注入结果确认/.test(line)) {
+        if (/\[cdp\] 注入结果确认|\[cdp\] inject ms=/.test(line)) {
           log("  ✅ 面板注入确认完成（WorkDaddy v5.2.0.21 已在 WorkBuddy 中生效）");
         }
       }
@@ -134,7 +134,11 @@ async function main() {
   const stopWatch = startDaemonLogWatcher();
   log("[3/3] 等待 WorkDaddy daemon 自动连接并注入（每 5 秒重试一次）...");
   log("");
-  log("服务已就绪，请保持本窗口开启（关闭窗口 / Ctrl+C 将停止 CDP 桥）。");
+  if (process.env.WORKDADDY_FRIDA_BG_CHILD === "1") {
+    log("服务已在后台运行，可以关闭启动窗口；停止请运行 Stop-WorkDaddy-Frida 脚本。");
+  } else {
+    log("服务已就绪，请保持本窗口开启（关闭窗口 / Ctrl+C 将停止 CDP 桥）。");
+  }
 
   const onSignal = async () => {
     log("\n正在停止 CDP 服务 ...");

@@ -5,4 +5,4 @@ setlocal
 cd /d "%~dp0"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Start-WorkDaddy-Frida.ps1" %*
 echo.
-pause
+if /i not "%WBSWITCH_NO_PAUSE%"=="1" pause

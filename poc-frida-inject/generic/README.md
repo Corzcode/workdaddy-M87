@@ -14,18 +14,22 @@
 2. 在 `127.0.0.1:9222` 启动本地假 CDP 端点（`/json/version`、`/json/list`、`/devtools/page/<id>`），通过 frida-electron-bridge 接管 WorkBuddy 主进程（概率成功，失败自动重试），把 CDP 命令代理到 `webContents.debugger`。
 3. WorkDaddy daemon 每 5 秒探测一次 CDP，自动连上 9222 后由 daemon 自己完成面板注入与全部 CDP 功能（主题同步、自动化等）。控制台会滚动显示 daemon 日志里的连接与注入确认。
 
-> **注意**：路线 2 的可执行程序是常驻进程，窗口需要保持开启；关闭窗口（或 Ctrl+C）即停止 CDP 桥，daemon 会回到 `CDP 未连接`。
+> **后台运行**：Windows / macOS / Linux 的 Start 脚本默认把 CDP 桥以**后台脱离进程**方式启动（`--background` / `-d`），窗口里只显示注入日志；看到 `✅ 注入成功，服务已在后台运行` 后即可关闭窗口，后台服务不受影响。停止请运行对应的 `Stop-WorkDaddy-Frida` 脚本（会结束后台桥与假 CDP 进程、释放 9222，并停止 daemon/watchdog）。如需调试前台模式，传 `--foreground`（旧行为：关闭窗口即停止桥）。
+>
+> 后台日志：Windows `%APPDATA%\WorkDaddy\workdaddy-frida.log`；macOS `~/Library/Application Support/WorkDaddy/workdaddy-frida.log`；Linux `~/.config/WorkDaddy/workdaddy-frida.log`。
 
 ## 使用
 
-- **Windows**：双击 `poc-frida-inject\Start-WorkDaddy-Frida.cmd`；停止双击 `poc-frida-inject\Stop-WorkDaddy-Frida.cmd`。
-- **macOS / Linux**：运行 `poc-frida-inject/Start-WorkDaddy-Frida.sh`（macOS 也可双击 `Start-WorkDaddy-Frida.command`）；停止运行 `Stop-WorkDaddy-Frida.sh`（或双击 `Stop-WorkDaddy-Frida.command`）。
+- **Windows**：双击 `poc-frida-inject\Start-WorkDaddy-Frida.cmd`（默认后台运行，注入成功后可关闭窗口）；停止双击 `poc-frida-inject\Stop-WorkDaddy-Frida.cmd`。
+- **macOS / Linux**：运行 `poc-frida-inject/Start-WorkDaddy-Frida.sh`（macOS 也可双击 `Start-WorkDaddy-Frida.command`，同样默认后台运行）；停止运行 `Stop-WorkDaddy-Frida.sh`（或双击 `Stop-WorkDaddy-Frida.command`）。
 - 停止脚本会结束本项目的 `WorkDaddy-Frida` 与假 CDP 代理（释放 9222），并停止 daemon/watchdog；WorkBuddy 本身保持运行。
+- 如果后台服务已在运行（`/json/list` 就绪），再次运行 Start 会提示无需重复启动；如需重启先 Stop 再 Start。
 - **工作目录与查找范围**：
   - Windows 仅使用项目内 `poc-frida-inject\workdaddy-cn-5.2.0.21\` 及相对路径，不扫描系统其它 WorkDaddy 安装。
   - macOS / Linux 优先使用 `--workdaddy` / 项目内目录，也支持已安装的 WorkDaddy：macOS `/Applications/WorkDaddy.app/Contents/Resources`、`~/Applications/...`，Linux `/opt/workdaddy`、`/usr/lib/workdaddy`、`~/.local/share/WorkDaddy` 等（要求 v5.2.0.21）。
 - 可选参数：
   - `--port 9222` 指定假 CDP 端口（默认 9222）
+  - `--foreground` 前台调试模式（关闭窗口即停止 CDP 桥；Start 脚本默认后台运行）
   - `--workdaddy <目录>` 或环境变量 `WBS_WORKDADDY_DIR` 显式指定其它 5.2.0.21 目录（覆盖默认）
   - `--runtime-dir <目录>` 指定解压目录
   - `--inject-only` 旧模式：不常驻，只做一次性的直连注入并退出（即之前的打包行为，使用 `lib/inject.mjs`）

@@ -131,11 +131,81 @@ func chooseRuntimeBase(exeDir string, override string) (string, error) {
 	return "", fmt.Errorf("未找到可写的运行目录；请用 --runtime-dir <目录> 或环境变量 WORKDADDY_FRIDA_RUNTIME_DIR 指定")
 }
 
+func backgroundLogFile() string {
+	if v := os.Getenv("WORKDADDY_FRIDA_LOG"); v != "" {
+		return v
+	}
+	home, _ := os.UserHomeDir()
+	var dir string
+	switch runtime.GOOS {
+	case "windows":
+		base := os.Getenv("APPDATA")
+		if base == "" && home != "" {
+			base = filepath.Join(home, "AppData", "Roaming")
+		}
+		if base != "" {
+			dir = filepath.Join(base, "WorkDaddy")
+		}
+	case "darwin":
+		if home != "" {
+			dir = filepath.Join(home, "Library", "Application Support", "WorkDaddy")
+		}
+	default:
+		base := os.Getenv("XDG_CONFIG_HOME")
+		if base == "" && home != "" {
+			base = filepath.Join(home, ".config")
+		}
+		if base != "" {
+			dir = filepath.Join(base, "WorkDaddy")
+		}
+	}
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	return filepath.Join(dir, "workdaddy-frida.log")
+}
+
 func main() {
 	setConsoleUTF8()
 
 	exePath, _ := os.Executable()
 	exeDir := filepath.Dir(exePath)
+
+	// Background mode: re-launch this executable detached (hidden console on
+	// Windows / new session on Unix) with stdout+stderr appended to a log file,
+	// then let the caller's window close without stopping the CDP bridge.
+	wantBackground := false
+	hasInjectOnly := false
+	for _, a := range os.Args[1:] {
+		if a == "--background" || a == "-d" {
+			wantBackground = true
+		} else if a == "--foreground" {
+			wantBackground = false
+		} else if a == "--inject-only" {
+			hasInjectOnly = true
+		}
+	}
+	if wantBackground && !hasInjectOnly && os.Getenv("WORKDADDY_FRIDA_BG_CHILD") != "1" {
+		childArgs := make([]string, 0, len(os.Args))
+		for _, a := range os.Args[1:] {
+			if a == "--background" || a == "-d" || a == "--foreground" {
+				continue
+			}
+			childArgs = append(childArgs, a)
+		}
+		logFile := backgroundLogFile()
+		env := append(os.Environ(), "WORKDADDY_FRIDA_BG_CHILD=1")
+		pid, err := spawnBackground(exePath, childArgs, env, logFile)
+		if err != nil {
+			fmt.Println("转入后台失败:", err)
+			pause()
+			os.Exit(1)
+		}
+		fmt.Printf("已转入后台运行 (PID=%d)\n", pid)
+		fmt.Println("日志文件:", logFile)
+		fmt.Println("可以关闭本窗口，不会停止后台 CDP 服务；停止请运行 Stop-WorkDaddy-Frida 脚本。")
+		return
+	}
 
 	// Parse launcher-only flags; forward the rest to the Node script.
 	runtimeOverride := ""
@@ -144,6 +214,9 @@ func main() {
 	allArgs := os.Args[1:]
 	for i := 0; i < len(allArgs); i++ {
 		a := allArgs[i]
+		if a == "--background" || a == "-d" || a == "--foreground" {
+			continue
+		}
 		if a == "--inject-only" {
 			scriptName = "inject.mjs"
 			continue

@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 # One-click stop for WorkDaddy-Frida (Route 2).
 # Stops:
-#   1. this project's WorkDaddy-Frida.exe and its local fake-CDP node proxy
+#   1. this project's WorkDaddy-Frida.exe (foreground or background) and its local fake-CDP node proxy
 #   2. the project-local WorkDaddy v5.2.0.21 daemon/watchdog lifecycle (native --stop-lifecycle)
 # WorkBuddy itself is left running so it can be reused after restarting the bridge.
 # Only processes belonging to poc-frida-inject are touched; WorkDaddy AI and other
