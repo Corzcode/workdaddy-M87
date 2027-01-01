@@ -11,7 +11,7 @@
 1. 检测 WorkDaddy v5.2.0.21：
    - Windows：未启动则拉起 `WorkDaddyLauncher.exe`，等 WorkBuddy 主进程 + daemon 端口就绪。
    - macOS / Linux：按需启动 WorkDaddy daemon（`scripts/daemon.js`）和 WorkBuddy（macOS `/Applications/WorkBuddy.app`，Linux `/opt/WorkBuddy/workbuddy` 等），等 WorkBuddy 主进程 + daemon 端口就绪。
-2. 在 `127.0.0.1:9222` 启动本地假 CDP 端点（`/json/version`、`/json/list`、`/devtools/page/<id>`），通过 frida-electron-bridge 接管 WorkBuddy 主进程（概率成功，失败自动重试），把 CDP 命令代理到 `webContents.debugger`。
+2. 在 `127.0.0.1:9222` 启动本地假 CDP 端点（`/json/version`、`/json/list`、`/devtools/page/<id>`），通过 frida-electron-bridge 接管 WorkBuddy 主进程（构建时应用 `generic/patch-frida-bridge.mjs` 补丁：优先命中 V8 `Function::Call` 有效 context 并校验主事件循环，失败仍自动重试），把 CDP 命令代理到 `webContents.debugger`。
 3. WorkDaddy daemon 每 5 秒探测一次 CDP，自动连上 9222 后由 daemon 自己完成面板注入与全部 CDP 功能（主题同步、自动化等）。控制台会滚动显示 daemon 日志里的连接与注入确认。
 
 > **后台运行**：Windows / macOS / Linux 的 Start 脚本默认把 CDP 桥以**后台脱离进程**方式启动（`--background` / `-d`），窗口里只显示注入日志；看到 `✅ 注入成功，服务已在后台运行` 后即可关闭窗口，后台服务不受影响。停止请运行对应的 `Stop-WorkDaddy-Frida` 脚本（会结束后台桥与假 CDP 进程、释放 9222，并停止 daemon/watchdog）。如需调试前台模式，传 `--foreground`（旧行为：关闭窗口即停止桥）。
@@ -43,7 +43,7 @@
 - WorkDaddy 必须为 **v5.2.0.21**（校验 `scripts/daemon.js` 的 `DAEMON_VERSION`）。
 - WorkBuddy 实测 **5.14.2 / Electron 37.10.3**（Windows）；其它平台需确认对应 WorkBuddy 版本与主进程路径。
 - payload 含当前用户的 daemon API token，只在运行时由 daemon 在内存中生成，不写入可执行文件、不外传。
-- frida-electron-bridge 接管 isolate 是概率性的（约 1/10~1/30，实测几十秒内成功）；失败自动重试，期间 WorkBuddy 一般不受影响。
+- frida-electron-bridge 接管 isolate 已通过 `generic/patch-frida-bridge.mjs` 优化（只 hook V8 `Function::Call`、恢复事件循环唤醒、校验主进程默认 loop）；本机 Windows + WorkBuddy 5.14.2 / Electron 37.10.3 实测 10/10 成功、约 0.25 秒完成接管；失败仍会自动重试，期间 WorkBuddy 一般不受影响。
 - 假 CDP 只代理主窗口页面级命令；浏览器级 `Target.createTarget` 未实现（仅自定义头像截图兜底会用到，daemon 已按失败兜底）。
 - 杀毒/EDR 可能拦截 Frida attach；仅作为 5.2.0.21 + WorkBuddy 5.14.2 的本地 PoC，注意第三方客户端服务条款风险，不建议公开分发。
 

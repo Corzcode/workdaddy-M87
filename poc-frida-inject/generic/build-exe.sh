@@ -40,6 +40,9 @@ compile_agent() {
   ( cd "$poc_dir" && "$NODE_BIN" node_modules/frida-compile/dist/cli.js "$src" -o "$dst" )
 }
 
+# 0) patch frida-electron-bridge (isolate adoption reliability)
+"$NODE_BIN" "$here/patch-frida-bridge.mjs"
+
 # 1) compile runtime agents (only when sources changed)
 compile_agent "generic/agent_runtime.mjs" "generic/lib/agent_runtime.bundle.js"
 compile_agent "cdp-proxy/agent_cdp.mjs" "cdp-proxy/agent_cdp.bundle.js"

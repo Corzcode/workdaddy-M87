@@ -1,6 +1,6 @@
 # WorkDaddy v5.2.0.21 + WorkBuddy 5.14.2 注入方案（frida-electron-bridge PoC）
 
-> 结论：WorkBuddy 5.14.2 虽然进程命令行还带 `--remote-debugging-port=9222`，但 9222 实际不监听，v5.2.0.21 daemon 的 CDP `Runtime.evaluate` 注入走不通。改用 **frida-electron-bridge** 从进程内拿到调试会话，对渲染页执行 `Runtime.evaluate`，把 v5.2.0.21 原本的注入脚本打进去，**实测可用**；但成功率概率性、强依赖 Electron 版本，仅作 PoC 参考，不适合作为长期方案。
+> 结论：WorkBuddy 5.14.2 虽然进程命令行还带 `--remote-debugging-port=9222`，但 9222 实际不监听，v5.2.0.21 daemon 的 CDP `Runtime.evaluate` 注入走不通。改用 **frida-electron-bridge** 从进程内拿到调试会话，对渲染页执行 `Runtime.evaluate`，把 v5.2.0.21 原本的注入脚本打进去，**实测可用**；但仍强依赖 Electron 版本，仅作 PoC 参考，不适合作为长期方案。
 
 ## 环境
 
@@ -34,8 +34,8 @@
 
 ## 局限 / 注意
 
-- **bridge 接管 isolate 是概率性的**：成功约 1/10～1/30 次；失败时在 `frida-electron-bridge/dist/api.js` 报 `access violation`，进程不崩，重试即可。成功时 `napi_module_register` 收到真实 V8 指针（context 形如 `0x43b4...`），失败时是 Frida 堆/野地址；怀疑与 `uv_run` hook 时机下 V8 HandleScope 状态有关，根因未完全定位。
-- **改过依赖源码**：PoC 中 `node_modules/frida-electron-bridge/dist/api.js` 做了三点调整：只 hook `uv_run`、禁用 wake、加 `send({dbg:'register'})` 日志；重装依赖可还原。
+- **bridge 接管 isolate 已优化为稳定命中**：原版 `frida-electron-bridge` 除了 V8 `Function::Call` 还会在 `uv_run` 入口尝试接管，此时 V8 context 常见为空/无效，导致 Windows 上约 1/10～1/30 成功率并报 `access violation`。现在构建时通过 `generic/patch-frida-bridge.mjs` 自动打补丁：只 hook `v8::Function::Call` 两个重载、恢复 `uv_run`/libuv 默认事件循环唤醒、并校验命中的是主进程默认 loop 的 isolate；本机 Windows + WorkBuddy 5.14.2（Electron 37.10.3）实测连续 10/10 成功，接管耗时约 0.25 秒，`Debugger.list()` 首次 ready 约几十毫秒。
+- **依赖补丁由脚本维护**：不再手改 `node_modules`；`npm ci` 的 `postinstall` 以及 `generic/build-exe.ps1` / `generic/build-exe.sh` 都会自动调用 `generic/patch-frida-bridge.mjs`，包版本或代码结构变化导致补丁匹配失败时会直接报错。
 - **版本强绑定**：依赖 Electron/V8 私有 ABI 符号和 napi 注册回调结构，WorkBuddy 升级 Electron 后可能失效；只在 Windows 实测。
 - **架构不兼容**：5.2.0.22 起 master 已改为独立应用 + `/panel` 票据鉴权，删除了 `injectWidget` / `cdpSend` / `renderer-api-bridge` 等；本方案只针对 `v5.2.0.21` 旧代码，不能直接合入新版。
 

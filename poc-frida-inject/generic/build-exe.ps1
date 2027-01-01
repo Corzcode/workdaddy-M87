@@ -28,6 +28,10 @@ function Compile-Agent([string]$src, [string]$dst) {
     if ($code -ne 0) { throw "frida-compile failed: $src ($code)" }
 }
 
+# 0) patch frida-electron-bridge (isolate adoption reliability)
+& $NodeExe (Join-Path $here "patch-frida-bridge.mjs")
+if ($LASTEXITCODE -ne 0) { throw "patch-frida-bridge failed ($LASTEXITCODE)" }
+
 # 1) compile runtime agents (only when sources changed)
 Compile-Agent "generic\agent_runtime.mjs" "generic\lib\agent_runtime.bundle.js"
 Compile-Agent "cdp-proxy\agent_cdp.mjs" "cdp-proxy\agent_cdp.bundle.js"
